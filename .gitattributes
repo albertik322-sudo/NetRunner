@@ -5,6 +5,7 @@
 *.ttf binary
 *.ico binary
 *.png binary
+*.gif binary
 *.ntpcm binary
 *.crate binary
 *.ntt binary

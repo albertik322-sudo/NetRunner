@@ -263,7 +263,23 @@ void flushArpWaiters(int i=0){
     for(auto it=a.arpWaiters.begin();it!=a.arpWaiters.end();){
         auto e=a.arpCache.find(it->nextHop);
         if(e!=a.arpCache.end()&&e->second.complete){
-            ethSend(e->second.mac,ETH_IPV4,it->ipPayload.data(),it->ipPayload.size(),i);
+            // Account for initial neighbour resolution only for our own
+            // pending Echo Request. Do not infer this interval from unrelated
+            // ARP traffic, and never subtract it from the real ping RTT.
+            const auto& ip=it->ipPayload;
+            if(eng&&!pings.empty()&&ip.size()>=Ipv4Hdr::LEN+8){
+                auto h=Ipv4Hdr::parse(ip.data(),ip.size());
+                const auto icmp=ip.data()+Ipv4Hdr::LEN;
+                if(h&&h->proto==PROTO_ICMP&&icmp[0]==ICMP_ECHO&&h->src==a.ip){
+                    auto found=pings.find(rd16(icmp+4));
+                    if(found!=pings.end()&&found->second.running&&found->second.dst==h->dst){
+                        auto& stamps=found->second.sentAt;
+                        auto st=stamps.find(rd16(icmp+6));
+                        if(st!=stamps.end())st->second.arp=eng->now()-st->second.sent;
+                    }
+                }
+            }
+            ethSend(e->second.mac,ETH_IPV4,ip.data(),ip.size(),i);
             it=a.arpWaiters.erase(it);
         }else ++it;
     }

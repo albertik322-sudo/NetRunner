@@ -141,7 +141,7 @@ Column {
             ColumnLayout{
                 Layout.fillWidth:true;spacing:1
                 Txt {text:(test.sample.time>=0?"+":"")+(test.sample.time||0).toFixed(1).replace(".",",")+" с от обрыва";Layout.alignment:Qt.AlignHCenter;small:true;muted:true}
-                Txt {text:test.sample.ok?"RTT  "+test.sample.rtt.toFixed(3).replace(".",",")+" мс":"Нет ответа";Layout.alignment:Qt.AlignHCenter;strong:true;color:test.sample.ok?Theme.green:Theme.red}
+                Txt {text:test.sample.ok?"RTT  "+Theme.nsLabel(test.sample.rtt*1000000):"Нет ответа";Layout.alignment:Qt.AlignHCenter;strong:true;color:test.sample.ok?Theme.green:Theme.red}
             }
             Btn {symbol:"caret-right";compact:true;enabled:app.probeIndex+1<chart.count;onClicked:chart.jump(app.probeIndex+1);help:"Следующая проба"}
         }

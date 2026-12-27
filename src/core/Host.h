@@ -62,10 +62,11 @@ public:
         uint16_t ident;
         int sent = 0, received = 0;
         int count = 4;          // как в Windows по умолчанию
-        Ns rttSum = 0;
+        Ns rttSum = 0,arpSum=0;
+        struct Stamp {Ns sent=0,arp=0;};
         bool running = true;
         uint32_t epoch = 0;
-        std::map<uint16_t, Ns> sentAt; // seq -> момент отправки
+        std::map<uint16_t, Stamp> sentAt; // time at application send + initial neighbour lookup
     };
     std::map<uint16_t, PingJob> pings;
     uint16_t nextIdent = 1;
@@ -347,14 +348,16 @@ public:
             if (it != pings.end() && it->second.running && it->second.dst==ip4.src) {
                 auto st = it->second.sentAt.find(seq);
                 if (st != it->second.sentAt.end() && eng) {
-                    Ns rtt = eng->now() - st->second;
+                    Ns rtt = eng->now() - st->second.sent;
+                    const Ns arp=st->second.arp;
+                    it->second.arpSum+=arp;
                     it->second.received++;
                     it->second.rttSum += rtt;
                     it->second.sentAt.erase(st);
                     if (log) log("Ответ от " + ip4.src.str() + ": число байт=" +
                                  std::to_string(len - 8) + " время=" +
-                                 std::to_string(rtt / double(MS)) + "мс TTL=" +
-                                 std::to_string(ip4.ttl));
+                                 durationRu(rtt) + " TTL=" +
+                                 std::to_string(ip4.ttl) + (arp?" (из них ARP "+durationRu(arp)+")":""));
                 }
             }
         }
@@ -402,7 +405,7 @@ public:
                 wr16(pl.data() + 2, 0);
                 wr16(pl.data() + 2, ipChecksum(pl.data(), pl.size()));
                 job.sent++;
-                job.sentAt[uint16_t(i + 1)] = eng->now();
+                job.sentAt[uint16_t(i + 1)] = {eng->now(),0};
                 ipSend(job.dst, PROTO_ICMP, pl);
             });
         }
@@ -418,7 +421,7 @@ public:
                     " (" + std::to_string(job.sent ? 100 * lost / job.sent : 0) + "% потерь)");
                 if (job.received)
                     log("    Среднее время приема-передачи: " +
-                        std::to_string(job.rttSum / job.received / double(MS)) + " мс");
+                        durationRu(job.rttSum / job.received));
             }
             job.running = false;
         });

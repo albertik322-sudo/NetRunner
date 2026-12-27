@@ -45,11 +45,11 @@ try {
     }
     $guides = Join-Path $app 'docs'
     New-Item -ItemType Directory -Force -Path "$guides\images" | Out-Null
-    foreach ($doc in @('START','GUIDE','COURSE','COVERAGE','RADIO','THIRD_PARTY','BUILD','VALIDATION')) {
+    foreach ($doc in @('START','GUIDE','CABLES','COURSE','COVERAGE','RADIO','THIRD_PARTY','BUILD','VALIDATION')) {
         Copy-Item -LiteralPath "$root\docs\$doc.md" -Destination $guides -Force
     }
-    foreach ($example in @('network','example')) {
-        Copy-Item -LiteralPath "$root\docs\images\$example.png" -Destination "$guides\images" -Force
+    foreach ($example in @('network.png','example.png','cable.png','netcat.gif')) {
+        Copy-Item -LiteralPath "$root\docs\images\$example" -Destination "$guides\images" -Force
     }
     if (Test-Path -LiteralPath "$root\examples") {Copy-Item -LiteralPath "$root\examples" -Destination $app -Recurse -Force}
     @('[Paths]','Prefix=.','Plugins=.','QmlImports=qml','Translations=translations') | Set-Content -LiteralPath "$app\qt.conf" -Encoding ASCII

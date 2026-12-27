@@ -225,6 +225,7 @@ Rectangle {
     }
 
     property var offsets:({})
+    property int hoveredCable:0
     property var points:sim.devices.slice()
     property var wires:sim.links.slice()
     property bool large:points.length>80||wires.length>160
@@ -349,14 +350,15 @@ Rectangle {
         if(background&&(app.hasProbe||queue.length>2))return
         if(queue.length>=22)queue.splice(0,queue.length-16)
         queue.push(entry)
-        if(!dispatch.running)nextVisual()
+        if(!flights.length)nextVisual()
     }
     function nextVisual(){
-        if(!queue.length||!sim.running||app.simulation)return
+        if(!queue.length||!sim.running||app.simulation||flights.length)return
         let entry=queue.shift()
-        dispatch.interval=queue.length>15?155:queue.length>8?210:320
+        // Compress bursts but keep the length difference for a given load.
+        const pressure=queue.length>15 ? .5:queue.length>8 ? .67:1
+        liveDuration=Math.max(80,Math.round((entry.visualMs||320)*pressure))
         display(entry)
-        dispatch.restart()
     }
     function display(entry,sticky=false){
         if(!entry||!byWire[entry.wire])return
@@ -370,25 +372,32 @@ Rectangle {
         if(trail.length&&trail[trail.length-1].b!==entry.a)trail=[]
         trail=trail.slice(-4).concat(entry)
         let item=packetView.createObject(board,{entry:entry,sticky:sticky||!sim.running,
-            delay:app.simulation?Math.max(70,550/sim.speed):dispatch.interval})
+            delay:app.simulation?Math.round((entry.visualMs||320)*1.65):liveDuration})
         flights=flights.concat(item)
-        if(!sticky&&sim.running)clearActive.restart()
+        clearActive.stop()
     }
     function focusFrame(entry){clearPackets();display(entry,true)}
     function clearPackets(){
-        dispatch.stop();clearActive.stop();queue=[];trail=[];active=({})
+        clearActive.stop();queue=[];trail=[];active=({})
         for(let f of flights)if(f){f.visible=false;f.destroy()}
         flights=[]
     }
-    Timer {id:dispatch;interval:280;onTriggered:board.nextVisual()}
+    property int liveDuration:320
     Timer {id:updateDecision;interval:80;onTriggered:{
         if(app.currentHop.serial)app.currentHop=sim.hop(app.currentHop.serial)
     }}
-    Timer {id:clearActive;interval:app.simulation?Math.max(150,720/sim.speed):980;onTriggered:if(sim.running){board.active=({});board.trail=[]}}
+    Timer {
+        id:clearActive
+        // Count from arrival. A pause longer than the whole flight must not
+        // leave its highlight stuck on a cable forever.
+        interval:app.simulation?Math.max(150,Math.round(220/sim.speed)):660
+        onTriggered:if(sim.running&&!board.flights.length){board.active=({});board.trail=[]}
+    }
     Connections {target:sim;function onPlayback(){
         if(sim.running&&!board.active.serial)return
         if(sim.running&&board.flights.length&&board.flights[0].sticky)board.clearPackets()
-        if(sim.running&&!app.simulation&&!dispatch.running)board.nextVisual()
+        if(sim.running&&!app.simulation&&!board.flights.length)board.nextVisual()
+        if(sim.running&&board.active.serial&&!board.flights.length)clearActive.restart()
     }}
     function refreshViewport(){
         if(!large||zoom<.39){visibleNodes=[];visibleWires=[];return}
@@ -520,9 +529,7 @@ Rectangle {
         }
         onCanceled:{gesture="";gestureButton=Qt.NoButton}
     }
-    NetCat {graph:board}
     Item {
-        id:world
         x:board.panX;y:board.panY;scale:board.zoom;transformOrigin:Item.TopLeft
         Repeater {
             model:sim.notes
@@ -566,6 +573,11 @@ Rectangle {
                 }
             }
         }
+    }
+    NetCat {graph:board}
+    Item {
+        id:world
+        x:board.panX;y:board.panY;scale:board.zoom;transformOrigin:Item.TopLeft
         Repeater {
             id:fields
             model:board.sources.length
@@ -655,6 +667,8 @@ Rectangle {
                         objectName:"wire"+wire.modelData.id
                         id:wireMouse;anchors.fill:parent;hoverEnabled:true;cursorShape:Qt.PointingHandCursor
                         enabled:app.tool==="select"
+                        onEntered:if(!wire.wireless)board.hoveredCable=wire.modelData.id
+                        onExited:if(board.hoveredCable===wire.modelData.id)board.hoveredCable=0
                         onClicked:app.select(wire.modelData.id)
                     }
                     Repeater {
@@ -688,7 +702,8 @@ Rectangle {
                     }
                 }
                 Rectangle {
-                    visible:!tooltip.open&&(wire.hot||(board.showPorts&&board.zoom>=.52&&(!board.wireSpacing[wire.modelData.id]||wire.hot)))
+                    visible:!tooltip.open&&((wire.wireless&&wire.hot)||(board.showPorts&&board.zoom>=.52&&(!board.wireSpacing[wire.modelData.id]||wire.hot)))&&
+                            (wire.wireless||!wire.hot)
                     x:wire.dx/2-width/2;y:wire.dy/2-height-7
                     scale:board.legibility
                     width:portText.width+12;height:23;color:Theme.paper;border.color:Theme.edge;radius:4
@@ -819,6 +834,7 @@ Rectangle {
         }
         MeterRay {id:meterRay;graph:board;visible:board.meterTool}
     }
+    CablePreview {graph:board;visible:!tooltip.open&&!app.testing}
     RadioMonitor {objectName:"radioMonitor";graph:board}
     Rectangle {
         visible:app.testing;anchors.horizontalCenter:parent.horizontalCenter;y:12;color:Theme.paper;radius:5;border.color:Theme.edge;width:stageTitle.implicitWidth+24;height:35
@@ -860,13 +876,14 @@ Rectangle {
     Component {
         id:packetView
         Item {
-            id:packet
+            id:packet;objectName:"flight"
             required property var entry
             required property bool sticky
             required property int delay
             property point a:board.wirePoint(entry.wire,entry.a)
             property point b:board.wirePoint(entry.wire,entry.b)
-            property real t:.5
+            property real progress:sticky ? .5:0
+            readonly property real t:Theme.motion?pad+(1-2*pad)*progress:.5
             property real dx:(b.x-a.x)*board.zoom
             property real dy:(b.y-a.y)*board.zoom
             property real len:Math.sqrt(dx*dx+dy*dy)
@@ -889,10 +906,17 @@ Rectangle {
                 Txt {id:nameTag;text:packet.entry.proto;strong:true;color:"white";small:true;anchors.centerIn:parent}
             }
             MouseArea {x:-30;y:-44;width:60;height:57;cursorShape:Qt.PointingHandCursor;onClicked:app.showPacket(packet.entry.serial)}
-            NumberAnimation {
-                id:anim;target:packet;property:"t";running:!packet.sticky;paused:running&&!sim.running
-                from:Theme.motion?packet.pad:.5;to:Theme.motion?1-packet.pad:.5;duration:packet.delay
-                onFinished:{packet.visible=false;board.flights=board.flights.filter(x=>x!==packet);packet.destroy()}
+            FrameAnimation {
+                running:packet.visible&&!packet.sticky&&sim.running
+                onTriggered:{
+                    let speed=app.simulation?sim.speed:1
+                    packet.progress=Math.min(1,packet.progress+Math.min(.15,frameTime)*1000*speed/packet.delay)
+                    if(packet.progress===1){
+                        packet.visible=false;board.flights=board.flights.filter(x=>x!==packet);packet.destroy()
+                        if(!app.simulation)board.nextVisual()
+                        if(!board.flights.length)clearActive.restart()
+                    }
+                }
             }
         }
     }
@@ -929,7 +953,7 @@ Rectangle {
             Btn {symbol:"corners-out";compact:true;help:"Вся схема  ·  Ctrl+0";onClicked:board.fit()}
             Btn {objectName:"Сетка";symbol:"grid-four";compact:true;active:board.grid;help:(board.grid?"Скрыть":"Показать")+" сетку. Сторона клетки — "+board.cellLabel+".";onClicked:{board.grid=!board.grid;app.remember()}}
             Rectangle {visible:ruler.visible;anchors.verticalCenter:parent.verticalCenter;width:1;height:22;color:Theme.edge}
-            ScaleBar {id:ruler;graph:board;visible:board.toolsVisible}
+            ScaleBar {id:ruler;graph:board;visible:board.toolsVisible||(board.width>=500&&(board.cabling||app.pane==="wire"||Object.keys(board.offsets).length>0))}
         }
     }
     Rectangle {

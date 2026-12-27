@@ -9,6 +9,16 @@ QtObject {
         if(m>=1000)return (Math.round(m)/1000).toString().replace(".",",")+" км"
         return (Math.round(m*10)/10).toString().replace(".",",")+" м"
     }
+    function nsLabel(ns){
+        ns=Math.round(Number(ns))
+        if(!isFinite(ns)||ns<0)return "—"
+        if(ns<1000)return ns+" нс"
+        let unit=ns<1000000?1000:1000000
+        return (ns/unit).toString().replace(".",",")+(unit===1000?" мкс":" мс")
+    }
+    function planMetres(a,b){
+        return Math.hypot(a.x-b.x,a.y-b.y)/unitsPerMetre
+    }
     property bool dark: false
     property bool definitions:true
     property var bubble:null

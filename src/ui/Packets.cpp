@@ -1,4 +1,5 @@
 #include "Bridge.h"
+#include <cmath>
 
 namespace {
 QString number(quint64 n){return QString::number(n);}
@@ -371,6 +372,13 @@ void Bridge::observe(int wire,const FrameSight& s){
     Record r;
     r.a=s.dir?it->second.b:it->second.a;r.b=s.dir?it->second.a:it->second.b;
     r.wire=wire;r.dir=s.dir;r.sequence=s.serial;r.parent=s.parent;r.time=s.time;r.serial=id;
+    r.copper=!link.air;r.metres=s.metres;
+    r.serialization=s.serialization;r.propagation=s.propagation;r.queued=s.queued;
+    // Time on screen is deliberately stretched. Base it on recorded propagation,
+    // compress long paths, keep both endpoints legible, never change engine time.
+    if(r.copper)r.visualMs=qRound(134.+1050.*(1.-std::exp(-double(s.propagation)/690.))
+                                      +std::min(95.,std::log1p(double(s.serialization)/US)*15.)
+                                      +180.*std::log1p(std::max(0.,r.metres-100.)/450.));
     r.from=label(link.end[s.dir]);r.to=label(link.end[1-s.dir]);r.protocol=packet.protocol;
     r.summary=packet.summary;r.bytes=*s.frame;r.decision="Кадр в пути. Продолжите симуляцию.";
     pendingFrames[{wire,s.serial}]=id;
@@ -401,7 +409,9 @@ Map Bridge::hop(int id)const{
     auto item=record(id);if(!item)return {};
     auto& r=*item;
     Map data{{"serial",r.serial},{"wire",r.wire},{"a",r.a},{"b",r.b},{"parent",r.parent},{"proto",r.protocol},
-             {"from",r.from},{"to",r.to},{"summary",r.summary},{"decision",r.decision},{"received",r.received}};
+             {"from",r.from},{"to",r.to},{"summary",r.summary},{"decision",r.decision},{"received",r.received},{"visualMs",r.visualMs}};
+    if(r.copper)data.insert({{"metres",r.metres},{"propagationNs",qulonglong(r.propagation)},
+                            {"serializationNs",qulonglong(r.serialization)},{"queuedNs",qulonglong(r.queued)}});
     if((r.protocol=="IKEv2"||r.protocol=="ESP"||r.protocol=="NAT-T")&&r.bytes.size()>=34){
         const size_t start=rd16(r.bytes.data()+12)==ETH_VLAN?18:14;
         if(auto h=Ipv4Hdr::parse(r.bytes.data()+start,r.bytes.size()-start)){
@@ -413,12 +423,18 @@ Map Bridge::hop(int id)const{
 Map Bridge::details(int id)const{
     for(auto& r:records)if(r.serial==id){
         Dissection p(r.bytes,true);
+        // Link timing is simulator metadata. Keep it separate from protocol
+        // headers, which map one-to-one to the bytes exported in a capture.
+        Map timing;
+        if(r.copper)timing={{"metres",r.metres},{"propagationNs",qulonglong(r.propagation)},
+                             {"serializationNs",qulonglong(r.serialization)},{"queuedNs",qulonglong(r.queued)},
+                             {"received",r.received}};
         List children;
         for(auto& c:records)if(c.parent==id)children<<Map{{"serial",c.serial},{"name",c.protocol+" → "+c.to}};
         auto bytes=QByteArray(reinterpret_cast<const char*>(r.bytes.data()),r.bytes.size());
         QString hex;
         for(int i=0;i<bytes.size();i+=16)hex+=QString::number(i,16).rightJustified(4,'0')+"   "+bytes.mid(i,16).toHex(' ')+"\n";
-        return {{"serial",id},{"parent",r.parent},{"children",children},{"layers",p.layers},{"from",r.from},{"to",r.to},{"decision",r.decision},{"hex",hex},{"proto",r.protocol},{"time",QString::number(double(r.time)/SEC,'f',9)}};
+        return {{"serial",id},{"parent",r.parent},{"children",children},{"timing",timing},{"layers",p.layers},{"from",r.from},{"to",r.to},{"decision",r.decision},{"hex",hex},{"proto",r.protocol},{"time",QString::number(double(r.time)/SEC,'f',9)}};
     }
     return {};
 }

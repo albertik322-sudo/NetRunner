@@ -72,6 +72,38 @@ int main(){
         EXPECT(a.arrival==std::vector<Ns>({2*(112*US+3360)}));
         EXPECT(a.frames.size()==1&&a.frames[0].size()==42);
     }
+    {
+        Engine e;Sink a(e),b(e);
+        auto p=a.addPort("a",1'000'000'000),q=b.addPort("b",1'000'000'000);
+        auto wire=connect(p,q);
+        std::vector<Ns> delays,waiting;
+        wire->observe=[&](const FrameSight& s){
+            delays.push_back(s.propagation);waiting.push_back(s.queued);
+            EXPECT(s.serialization==576);
+            EXPECT(s.metres*5==s.propagation);
+        };
+        // Change the layout after enqueue, before the observer runs. Even an
+        // extreme shortening must leave the reserved slot at the receiver intact.
+        wire->lengthM=1000;
+        a.sendFrame(e,*p,request());
+        wire->lengthM=10;
+        a.sendFrame(e,*p,request());
+        wire->lengthM=30;
+        e.runIdle();
+        EXPECT(b.arrival==std::vector<Ns>({5576,6248}));
+        EXPECT(delays==std::vector<Ns>({5000,50}));
+        EXPECT(waiting==std::vector<Ns>({0,5622}));
+        wire->lengthM=500;
+        a.sendFrame(e,*p,request());
+        wire->flush();
+        wire->lengthM=10;
+        a.sendFrame(e,*p,request());e.runIdle();
+        EXPECT(waiting.back()==0&&delays.back()==50);
+        EXPECT(b.arrival.size()==3&&b.arrival.back()==6248+626);
+    }
+    EXPECT(durationRu(700)=="700 нс"&&durationRu(1000)=="1 мкс");
+    EXPECT(durationRu(1001)=="1,001 мкс"&&durationRu(1000001)=="1,000001 мс");
+    EXPECT(timingNumber(5200,MS)=="0.0052");
     std::cout<<checks<<" link checks, "<<failures<<" failures\n";
     return failures?1:0;
 }

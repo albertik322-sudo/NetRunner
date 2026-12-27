@@ -118,7 +118,7 @@ void Network::linksChanged(int id){
     if(d->ipv6)d->ipv6->linksChanged();
     if(d->monitor)d->monitor->linksChanged();
 }
-int Network::link(int a,QString pa,int b,QString pb,QString kind,int custom,double length){
+int Network::link(int a,QString pa,int b,QString pb,QString kind,int custom,double length,bool fixed){
     if(!get(a)||!get(b)||a==b)return fail("Укажите два разных устройства.");
     if(cables.size()>=4096)return fail("В схеме уже 4096 линий.");
     if(length<1||length>100||!std::isfinite(length))return fail("Длина медной линии должна быть от 1 до 100 м.");
@@ -138,8 +138,27 @@ int Network::link(int a,QString pa,int b,QString pb,QString kind,int custom,doub
     int id=allocate(custom);if(id<1)return fail("Повторяется номер кабеля.");
     auto& c=cables[id];c.id=id;c.a=a;c.b=b;c.kind=expected;
     c.link=net::connect(p,q);c.link->lengthM=length;
+    // v1 projects had a five-metre default. Other lengths were individually
+    // specified (including the unequal DHCP paths in the clinic exercise).
+    c.fixed=fixed||length!=5.;
+    c.measure();
     attachCapture(c);
     linksChanged(a);linksChanged(b);return id;
+}
+void Cable::measure(){
+    if(fixed||kind=="wifi")return;
+    const auto p=link->end[0]->owner,q=link->end[1]->owner;
+    link->lengthM=std::hypot(p->x-q->x,p->y-q->y)/10.;
+}
+bool Network::setCableLength(int id,bool fixed,double length){
+    auto it=cables.find(id);
+    if(it==cables.end()||it->second.kind=="wifi"){fail("Выберите проводную линию.");return false;}
+    if(fixed&&(!std::isfinite(length)||length<1||length>100)){fail("Введите длину от 1 до 100 м.");return false;}
+    auto& line=it->second;
+    line.fixed=fixed;
+    if(fixed)line.link->lengthM=length;
+    else line.measure();
+    return true;
 }
 void Network::flushLine(Cable& line){
     line.link->flush();
@@ -189,7 +208,14 @@ void Network::remove(int id){
 }
 Map Cable::data(bool detail) const{
     auto p=link->end[0],q=link->end[1];
-    Map result{{"id",id},{"a",a},{"b",b},{"pa",qs(p->name)},{"pb",qs(q->name)},{"kind",kind},{"length",link->lengthM}};
+    Map result{{"id",id},{"a",a},{"b",b},{"pa",qs(p->name)},{"pb",qs(q->name)},{"kind",kind}};
+    // The positions are authoritative for automatic lengths. Preserve the v1
+    // fallback in the document (including its original lesson fingerprint).
+    result["length"]=detail||fixed||kind=="wifi"?link->lengthM:5.;
+    if(kind!="wifi"){
+        if(detail||(link->lengthM==5.&&fixed))result["fixed"]=fixed;
+        if(detail)result["propagationNs"]=qulonglong(link->propDelay());
+    }
     if(!link->signal)result["cut"]=true;
     if(detail){
         result["left"]=state(p);result["right"]=state(q);
@@ -668,7 +694,8 @@ bool Network::restore(const Map& doc){
     for(auto item:doc.value("cables").toList()){
         auto m=item.toMap();int id=num(m,"id");
         if(!typed(m,{"id","a","b","length"},QMetaType::Double)||!typed(m,{"pa","pb","kind"},QMetaType::QString)||
-           str(m,"pa").isEmpty()||str(m,"pb").isEmpty()||id<=0||link(num(m,"a"),str(m,"pa"),num(m,"b"),str(m,"pb"),str(m,"kind"),id,m["length"].toDouble())<0)return false;
+           !typed(m,{"fixed"},QMetaType::Bool,true)||str(m,"pa").isEmpty()||str(m,"pb").isEmpty()||id<=0||
+           link(num(m,"a"),str(m,"pa"),num(m,"b"),str(m,"pb"),str(m,"kind"),id,m["length"].toDouble(),flag(m,"fixed"))<0)return false;
         if(m.contains("cut")&&!typed(m,{"cut"},QMetaType::Bool))return false;
         if(flag(m,"cut")&&!lineStatus(id,false))return false;
     }

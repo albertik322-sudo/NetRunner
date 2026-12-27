@@ -123,7 +123,7 @@ void Stack::answer(uint16_t seq,Address src,const std::string& reason,bool succe
     if(ping.trace)s<<ping.limit<<"    ";
     if(!src.empty()){
         s.setf(std::ios::fixed);s.precision(3);
-        s<<src.str()<<"    "<<(now()-ping.since)/double(MS)<<" мс   ";
+        s<<src.str()<<"    "<<durationRu(now()-ping.since)<<"   ";
     }
     s<<reason;ping.lines.push_back(s.str());
     if(log)log(s.str());

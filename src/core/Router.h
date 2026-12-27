@@ -404,9 +404,9 @@ public:
                 log("Success rate is " + std::to_string(pct) + " percent (" +
                     std::to_string(j.received) + "/" + std::to_string(j.sent) + ")" +
                     (j.received ? ", round-trip min/avg/max = " +
-                        std::to_string(j.minimum / MS) + "/" +
-                        std::to_string(j.rttSum / j.received / MS) + "/" +
-                        std::to_string(j.maximum / MS) + " ms" : ""));
+                        timingNumber(j.minimum,MS) + "/" +
+                        timingNumber(j.rttSum / j.received,MS) + "/" +
+                        timingNumber(j.maximum,MS) + " ms" : ""));
             }
         });
     }

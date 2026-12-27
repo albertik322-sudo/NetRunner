@@ -510,7 +510,7 @@ ApplicationWindow {
             if(!sourceId){sourceId=id;sourcePort=anchorPort;return}
             if(sourceId===id){sourceId=0;return}
             if(cableType==="auto"){
-                let wire=sim.connectPorts(sourceId,sourcePort,id,anchorPort,"auto",5)
+                let wire=sim.connectPorts(sourceId,sourcePort,id,anchorPort,"auto")
                 if(wire>0){uiAudio.play("plug");cancelTool();select(wire);message("Кабель подключён")}
             } else {pendingCable={a:sourceId,b:id,pa:sourcePort,pb:anchorPort};openModal("connect")}
             return

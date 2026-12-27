@@ -115,6 +115,8 @@ struct Cable {
     QString kind;
     int generationA=0,generationB=0;
     std::unique_ptr<Link> link;
+    bool fixed=false;
+    void measure();
     Map data(bool detail) const;
 };
 QString portState(Port* p);
@@ -141,7 +143,8 @@ public:
     std::function<void(int,uint64_t,const std::string&)> delivery;
     Device* get(int id){auto it=devices.find(id);return it==devices.end()?nullptr:&it->second;}
     int add(QString type,double x,double y,int id=0);
-    int link(int a,QString pa,int b,QString pb,QString kind="auto",int id=0,double length=5);
+    int link(int a,QString pa,int b,QString pb,QString kind="auto",int id=0,double length=5,bool fixed=false);
+    bool setCableLength(int id,bool fixed,double length);
     int note(QString body,double x,double y,int id=0,double w=0,double h=0);
     void remove(int id);
     void linksChanged(int id);

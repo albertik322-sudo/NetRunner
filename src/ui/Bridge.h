@@ -132,7 +132,8 @@ public:
     Q_INVOKABLE QVariantList guardTest(int id,QString port)const;
     Q_INVOKABLE QVariantMap tunnelSuggestion(int id,int remote)const{return net_->tunnelSuggestion(id,remote);}
     Q_INVOKABLE int add(QString type,double x,double y);
-    Q_INVOKABLE int connectPorts(int a,QString pa,int b,QString pb,QString kind,double length);
+    Q_INVOKABLE int connectPorts(int a,QString pa,int b,QString pb,QString kind,double length=5,bool fixed=false);
+    Q_INVOKABLE bool setCableLength(int id,bool fixed,double length=5);
     Q_INVOKABLE int annotate(QString text,double x,double y,double w,double h);
     Q_INVOKABLE void moveItems(QVariantList values);
     Q_INVOKABLE void removeItems(QVariantList ids);
@@ -213,7 +214,10 @@ private:
     struct Record {
         int serial=0,wire=0,dir=0,parent=0,a=0,b=0;bool received=false;
         uint64_t sequence=0;
-        Ns time=0;
+        Ns time=0,serialization=0,propagation=0,queued=0;
+        double metres=0;
+        int visualMs=320;
+        bool copper=false;
         QString from,to,protocol,summary,decision;
         Frame bytes;
     };
@@ -240,6 +244,7 @@ private:
     double hold=0;
     int deliveredId=0;
     int probeHost=0,probePeer=0,probeIdent=-1;
+    Ns previousEcho=0;
     QString filterProtocol;
     int filterWire=0;
     bool matches(const Record& r) const {return (!filterWire||filterWire==r.wire)&&(filterProtocol.isEmpty()||r.protocol==filterProtocol);}

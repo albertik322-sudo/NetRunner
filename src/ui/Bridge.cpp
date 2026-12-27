@@ -360,7 +360,7 @@ bool Bridge::replace(Map doc){
         }
     }
     net_=std::move(candidate);bind();status.clear();clearEvents();lastUi=0;elapsed.restart();
-    probeHost=probePeer=0;probeIdent=-1;filterProtocol.clear();filterWire=0;
+    probeHost=probePeer=0;probeIdent=-1;previousEcho=0;filterProtocol.clear();filterWire=0;
     recache();emit tick();return true;
 }
 bool Bridge::load(Map doc,QString file,QString preset){
@@ -404,10 +404,17 @@ int Bridge::add(QString type,double x,double y){
 int Bridge::annotate(QString text,double x,double y,double w,double h){
     auto before=snapshot();int id=net_->note(text,x,y,0,w,h);if(id<0)failNet();else commit(before);return id;
 }
-int Bridge::connectPorts(int a,QString pa,int b,QString pb,QString kind,double length){
+int Bridge::connectPorts(int a,QString pa,int b,QString pb,QString kind,double length,bool fixed){
     emit operation("connect",a);
-    auto before=snapshot();int id=net_->link(a,pa,b,pb,kind,0,length);
+    auto before=snapshot();int id=net_->link(a,pa,b,pb,kind,0,length,fixed);
     if(id<0)failNet();else commit(before);return id;
+}
+bool Bridge::setCableLength(int id,bool fixed,double length){
+    auto before=snapshot();
+    if(!net_->setCableLength(id,fixed,length))return failNet();
+    emit operation("cableLength",id);
+    commit(before);
+    return true;
 }
 bool Bridge::applyAirPlan(Map changes){
     emit operation("applyRadio",0);
@@ -475,6 +482,8 @@ void Bridge::moveItems(List items){
             obj["x"]=x;obj["y"]=y;n=obj;break;
         }
     }
+    // Measure after both endpoints of a group have moved.
+    for(auto& [_,line]:net_->cables)line.measure();
     commit(before);
 }
 void Bridge::removeItems(List ids){
@@ -600,7 +609,7 @@ List Bridge::insert(const Map& doc,double dx,double dy){
     }
     for(auto raw:doc["cables"].toList()){
         auto m=raw.toMap();int a=num(m,"a"),b=num(m,"b");
-        int key=net_->link(remap[a],str(m,"pa"),remap[b],str(m,"pb"),str(m,"kind"),0,m["length"].toDouble());
+        int key=net_->link(remap[a],str(m,"pa"),remap[b],str(m,"pb"),str(m,"kind"),0,m["length"].toDouble(),flag(m,"fixed"));
         if(key<=0)return rollback(net_->error);
         if(flag(m,"cut"))net_->lineStatus(key,false);
     }
@@ -821,7 +830,11 @@ void Bridge::pump(){
     if(!playing)return;
     if(paced_){
         hold-=qMin(150.0,double(elapsedNs)/MS)*rate;
-        if(hold<=0){int previous=deliveredId;advanceFrame(250*MS);hold=deliveredId!=previous?660:125;refresh();}
+        if(hold<=0){
+            int previous=deliveredId;advanceFrame(250*MS);
+            auto packet=deliveredId!=previous?record(deliveredId):nullptr;
+            hold=packet?packet->visualMs*1.65+120:125;refresh();
+        }
         return;
     }
     Ns span=Ns(std::min<qint64>(elapsedNs,150000000)*rate);
@@ -861,7 +874,8 @@ Map Bridge::probeStatus() const{
     if(it==jobs.end())return {};
     auto& job=it->second;
     return {{"ip",ipText(job.dst)},{"source",probeHost},{"target",probePeer},{"ident",probeIdent},{"sent",job.sent},
-            {"received",job.received},{"running",job.running},{"rtt",double(job.rttSum)/MS}};
+            {"received",job.received},{"running",job.running},{"rtt",double(job.rttSum)/MS},{"rttNs",qulonglong(job.rttSum)},
+            {"arpNs",qulonglong(job.arpSum)},{"echoNs",qulonglong(job.rttSum-job.arpSum)},{"previousNs",qulonglong(previousEcho)}};
 }
 bool Bridge::probe(int from,int to,QString portName){
     auto a=net_->get(from),b=net_->get(to);
@@ -875,6 +889,9 @@ bool Bridge::probe(int from,int to,QString portName){
     }
     if(!a->host()->targetFor().v||!destination.v)return fail("Задайте IPv4 обоим узлам или дождитесь ответа DHCP.");
     if(a->host()->owns(destination)>=0)return fail("У этих узлов одинаковый IPv4. Задайте каждому свой адрес.");
+    const auto previous=probeStatus();
+    previousEcho=(from==probeHost&&to==probePeer&&str(previous,"ip")==ipText(destination)&&num(previous,"received"))
+        ?previous.value("echoNs").toULongLong():0;
     auto& jobs=a->host()->pings;
     if(jobs.size()>=64)for(auto it=jobs.begin();it!=jobs.end()&&jobs.size()>=48;){
         if(!it->second.running)it=jobs.erase(it);else ++it;

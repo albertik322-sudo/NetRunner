@@ -7,6 +7,7 @@ import xml.etree.ElementTree as ET
 # Inspect both narrow literals and Qt's UTF-16 strings. The separate QRC
 # inventory check below also catches compressed QML that a byte scan misses.
 QA_MARKERS = (
+    '--cable-check', '--cable-images',
     '--canvas-check', '--canvas-images', '--choices-check', '--choices-images', '--pet-check', '--pet-images', '--draft-check',
     '--capture', '--test-ui', '--pan-test', '--dev-ui', '--ui-percent',
     '--samsung', '--virtual-display', '--screens', '--air-check',
@@ -70,9 +71,24 @@ def check_build(exe):
     check_executable(exe.read_bytes())
 
 
+def check_guides(folder):
+    """Catch missing offline manuals and illustrations before creating the ZIP."""
+    folder = folder.resolve()
+    for doc in (folder / 'README.md', folder / 'CHANGELOG.md', *(folder / 'docs').glob('*.md')):
+        if not doc.is_file():
+            raise ValueError(f'Missing guide: {doc.name}')
+        for link in re.findall(r'\]\(([^)]+)\)', doc.read_text(encoding='utf-8')):
+            if link.startswith(('https://', 'http://', '#')):
+                continue
+            target = (doc.parent / link.split('#', 1)[0]).resolve()
+            if folder not in target.parents or not target.exists():
+                raise ValueError(f'Broken local link in {doc.name}: {link}')
+
+
 def check_app(folder):
     check_names(p.relative_to(folder).as_posix() for p in folder.rglob('*') if p.is_file())
     check_executable((folder / 'NetRunner.exe').read_bytes())
+    check_guides(folder)
 
 
 if __name__ == '__main__':

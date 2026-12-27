@@ -16,7 +16,7 @@ bool Network::applyStep(const Map& item){
     }
     if(op=="link"){
         return link(num(item,"a"),str(item,"pa"),num(item,"b"),str(item,"pb"),
-                    "auto",id,item.value("length").toDouble())==id;
+                    "auto",id)==id;
     }
     auto d=get(id);if(!d||!d->node->powered)return false;
     auto h=d->host();auto r=d->router();

@@ -190,7 +190,7 @@ Popup {
                 Check {text:"Показывать сетку";checked:app.board.grid;onClicked:{app.board.grid=checked;app.remember()}}
                 Check {
                     objectName:"showNetCat";text:"NetCat на схеме";checked:app.showCat
-                    help:"Пиксельный кот гуляет по свободному месту на схеме. При разборе пакетов и измерении Wi-Fi он прячется."
+                    help:"Нажмите на кота, чтобы поиграть, или перенесите его мышью. При разборе пакетов и измерении Wi-Fi он прячется."
                     onClicked:app.setCat(checked)
                 }
                 Item {Layout.fillWidth:true}
@@ -245,17 +245,23 @@ Popup {
                 Glyph {symbol:"plugs-connected";ink:Theme.sub}
                 Choice {id:pb;model:conn.free(conn.b);currentIndex:Math.max(0,model.indexOf(app.pendingCable.pb));Layout.fillWidth:true}
             }
-            Para {text:"Показаны только свободные физические порты. Длина кабеля влияет на задержку распространения."}
+            readonly property real metres:Theme.planMetres(a,b)
             RowLayout {
                 width:parent.width
-                Txt {text:"Длина, м";Layout.fillWidth:true}
-                Field {id:distance;text:"5";Layout.preferredWidth:110}
+                Choice {
+                    id:lengthMode;objectName:"cableMode";model:["По схеме","Задать вручную"];Layout.fillWidth:true
+                    help:"Длина по схеме меняется при переносе устройств. Вручную можно учесть запас кабеля."
+                }
+                Txt {visible:lengthMode.currentIndex===0;text:Theme.distanceLabel(conn.metres);strong:true}
+                Field {visible:lengthMode.currentIndex===1;id:distance;objectName:"connectMetres";text:"5";Layout.preferredWidth:90;help:"Длина медного кабеля в метрах от 1 до 100"}
+                Txt {visible:distance.visible;text:"м"}
             }
+            Para {text:distance.visible?"Эта длина сохранится, даже если передвинуть устройства.":conn.metres>100?"Свыше 100 м связь моделируется без потерь. Для реальной линии нужен промежуточный коммутатор или оптика.":"Показаны свободные порты. Передвиньте устройство, и длина линии изменится."}
             Btn {sound:"";text:"Подключить";symbol:"plugs";primary:true;enabled:pa.count>0&&pb.count>0;anchors.right:parent.right
                 onClicked:{
-                    let n=Number(distance.text.replace(",","."))
+                    let n=distance.visible?Number(distance.text.replace(",",".")):5
                     if(!(n>=1&&n<=100)){app.message("Введите длину от 1 до 100 м.",true);return}
-                    let id=sim.connectPorts(conn.a.id,pa.currentText,conn.b.id,pb.currentText,app.cableType==="manual"?"auto":app.cableType,n)
+                    let id=sim.connectPorts(conn.a.id,pa.currentText,conn.b.id,pb.currentText,app.cableType==="manual"?"auto":app.cableType,n,distance.visible)
                     if(id>0){uiAudio.play("plug");app.cancelTool();app.select(id);app.closeModal()}
                 }
             }

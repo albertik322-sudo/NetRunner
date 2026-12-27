@@ -16,6 +16,21 @@ constexpr Ns US  = 1'000;           // микросекунда
 constexpr Ns MS  = 1'000'000;       // миллисекунда
 constexpr Ns SEC = 1'000'000'000;   // секунда
 
+// Preserve nanoseconds even for a short classroom link. No locale dependence.
+inline std::string timingNumber(Ns value,Ns unit,char point='.') {
+    std::string number=std::to_string(value/unit);
+    if(auto rest=value%unit){
+        auto fraction=std::to_string(unit+rest).substr(1);
+        while(fraction.back()=='0')fraction.pop_back();
+        number+=point+fraction;
+    }
+    return number;
+}
+inline std::string durationRu(Ns value){
+    if(value<US)return std::to_string(value)+" нс";
+    return value<MS?timingNumber(value,US,',')+" мкс":timingNumber(value,MS,',')+" мс";
+}
+
 // ---------- MAC-адрес (IEEE 802, 48 бит) ----------
 struct Mac {
     std::array<uint8_t, 6> b{};

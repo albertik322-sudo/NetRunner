@@ -189,7 +189,8 @@ Rectangle {
             Column {
                 visible:app.pane==="wire";width:parent.width;spacing:12
                 Txt {text:side.selectedData.kind==="wifi"?"Беспроводная связь":side.selectedData.kind==="cross"?"Кроссовый Ethernet":"Прямой Ethernet";strong:true;font.pixelSize:16}
-                Para {text:Math.round((side.selectedData.length||0)*10)/10+" м    ·    "+(side.selectedData.speed||0)+" Мбит/с"}
+                Para {visible:side.selectedData.kind==="wifi";text:Theme.distanceLabel(side.selectedData.length)+"    ·    "+(side.selectedData.speed||0)+" Мбит/с"}
+                CablePanel {visible:app.pane==="wire"&&side.selectedData.kind!=="wifi";width:parent.width;app:side.app;lineData:side.selectedData}
                 Para {visible:side.selectedData.kind==="wifi";text:visible?(sim.info(side.selectedData.b).radio?.state||""):""}
                 Repeater {
                     model:app.pane==="wire"?["a","b"]:[]

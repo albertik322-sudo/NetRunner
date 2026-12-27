@@ -5,6 +5,7 @@ ColumnLayout {
     id:view
     required property var app
     property var record:sim.details(app.packet)
+    readonly property var timing:record.timing||({})
     property int mode:app.showComparison?1:0
     property bool hex:mode===2
     property bool comparing:mode===1
@@ -58,6 +59,34 @@ ColumnLayout {
                         Rule {anchors.bottom:parent.bottom;color:Theme.line}
                     }
                 }
+            }
+            Column {
+                objectName:"physicalTiming"
+                visible:view.mode===0&&view.timing.metres!==undefined
+                width:parent.width;spacing:9
+                Txt {text:"1 · Физический уровень  ·  "+Theme.distanceLabel(view.timing.metres);strong:true;font.pixelSize:15}
+                RowLayout {
+                    width:parent.width;spacing:24
+                    Column {
+                        Layout.fillWidth:true;Layout.preferredWidth:390;Layout.alignment:Qt.AlignTop;spacing:6
+                        Repeater {
+                            model:[
+                                ["Ожидание порта",view.timing.queuedNs],
+                                ["Передача битов",view.timing.serializationNs],
+                                ["Путь сигнала",view.timing.propagationNs],
+                                [view.timing.received?"Всего до приёма":"Расчётное время",view.timing.queuedNs+view.timing.serializationNs+view.timing.propagationNs]]
+                            delegate:RowLayout {
+                                required property int index
+                                required property var modelData
+                                width:parent.width
+                                Txt {text:modelData[0];Layout.fillWidth:true;strong:index===2||index===3;small:true}
+                                Txt {text:Theme.nsLabel(modelData[1]);mono:true;strong:index===3;color:index===2?Theme.accent:Theme.ink}
+                            }
+                        }
+                    }
+                    Para {text:"Пока порт занят, кадр ждёт. Время передачи битов зависит от размера кадра и скорости портов. На каждый метр кабеля сигнал тратит около 5 нс. Здесь сохранена длина при отправке.";Layout.preferredWidth:310;Layout.fillWidth:true;Layout.alignment:Qt.AlignTop}
+                }
+                Rule {}
             }
             Repeater {
                 model:view.mode!==0?[]:view.record.layers||[]

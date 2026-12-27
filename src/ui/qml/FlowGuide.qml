@@ -26,8 +26,19 @@ Column {
     }
     Para {
         visible:guide.havePath
-        text:(app.stream?"Ping каждые 6 с. ":"")+(guide.completed?"Ответ за "+Number(guide.probe.rtt).toLocaleString(Qt.locale("ru_RU"),'f',3)+" мс.":guide.lost?"Время ожидания истекло. Проверьте адреса и доступность портов.":app.hasProbe?"Ждём эхо-ответ.":"Выберите действие.")
+        text:(app.stream?"Ping каждые 6 с. ":"")+(guide.completed?"Ответ за "+Theme.nsLabel(guide.probe.rttNs)+".":guide.lost?"Время ожидания истекло. Проверьте адреса и доступность портов.":app.hasProbe?"Ждём эхо-ответ.":"Выберите действие.")
         color:guide.lost?Theme.red:guide.completed?Theme.green:Theme.sub
+    }
+    Para {
+        visible:guide.havePath&&guide.completed&&(!!guide.probe.arpNs||!!guide.probe.previousNs)
+        text:{
+            if(!visible)return ""
+            const q=guide.probe,delta=q.echoNs-q.previousNs
+            let note=q.arpNs?"Поиск MAC через ARP занял "+Theme.nsLabel(q.arpNs)+". Сам обмен ICMP занял "+Theme.nsLabel(q.echoNs)+". ":""
+            if(q.previousNs)note+=delta?"Без начального ARP обмен на "+Theme.nsLabel(Math.abs(delta))+(delta>0?" дольше, чем в прошлый раз.":" быстрее, чем в прошлый раз."):"Время без начального ARP не изменилось."
+            return note
+        }
+        small:true
     }
     Btn {width:parent.width;outline:true;visible:guide.lost;symbol:"stethoscope";text:"Проверить сеть";onClicked:app.diagnose()}
     Rectangle {
@@ -42,6 +53,8 @@ Column {
             Para {text:guide.hop.serial?guide.hop.from+"  →  "+guide.hop.to:guide.pair;strong:true;muted:false}
             Para {text:guide.hop.summary||((app.probeFrom.ip||"")+" → "+(app.probeResult.ip||app.probeTo.ip||""));mono:true;font.pixelSize:13}
             Rule {}
+            Para {visible:guide.hop.metres!==undefined;small:true;strong:true;color:Theme.accent
+                text:visible?Theme.distanceLabel(guide.hop.metres)+"  ·  Сигнал в кабеле "+Theme.nsLabel(guide.hop.propagationNs):""}
             Para {text:guide.hop.decision||"Выберите пакет на линии, чтобы увидеть его заголовки."}
             Btn {visible:!!guide.hop.serial;width:parent.width;text:"Разобрать по слоям";symbol:"stack";compact:true;outline:true;onClicked:app.showPacket(guide.hop.serial)}
         }

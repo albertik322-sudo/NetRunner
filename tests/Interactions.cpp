@@ -3,6 +3,8 @@
 #include <QQuickItem>
 #include <QCoreApplication>
 #include <QTimer>
+#include <cmath>
+#include <QSet>
 #include <QSslSocket>
 #include <QEventLoop>
 #include <QMouseEvent>
@@ -109,6 +111,7 @@ int runInteractions(QQuickWindow* w,Bridge* b){
     #include "InteractionCanvas.inc"
     #include "InteractionChoices.inc"
     #include "InteractionPet.inc"
+    #include "InteractionCable.inc"
     #include "InteractionDraft.inc"
     #include "InteractionReport.inc"
     #include "InteractionUpdateReport.inc"

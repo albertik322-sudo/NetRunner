@@ -25,6 +25,8 @@ struct FrameSight {
     Ns time;
     uint64_t serial = 0;
     int parent=0;
+    Ns serialization=0,propagation=0,queued=0;
+    double metres=0;
 };
 inline std::function<void(const FrameSight&)> g_onFrame; // глобальный коллбэк (UI, pcap)
 
@@ -58,6 +60,7 @@ public:
     void flush(){
         ++epoch[0];++epoch[1];
         busyUntil[0]=busyUntil[1]=0;
+        receiveReady[0]=receiveReady[1]=0;
     }
     // Half-duplex airtime is shared by all stations on one simulated radio.
     // The association owns no device pointers outside the lifetime of the link.
@@ -76,11 +79,13 @@ public:
     Port* end[2] = {nullptr, nullptr};
     uint32_t epoch[2] = {0, 0};   // поколения направлений — отмена при отключении
     Ns busyUntil[2] = {0, 0};     // когда освободится передатчик направления
+    Ns receiveReady[2]={0,0};   // начало следующего кадра на дальнем конце
     double lengthM = 1.0;         // длина в метрах — влияет на задержку распространения
 
+    static constexpr double copperNsPerMetre=5.;
     Ns propDelay() const {
         // скорость распространения в меди ~ 2/3 c => ~5 нс/м
-        return Ns((air?3.33564:5.) * lengthM);
+        return Ns((air?3.33564:copperNsPerMetre) * lengthM + 0.5);
     }
 
     // порт port передаёт кадр в кабель (реализация ниже — нужен полный тип Node)
@@ -153,6 +158,9 @@ inline void Link::transmit(Engine& eng, Port* port, Frame frame,bool association
         const auto numerator=octets*8'000'000'000ull;
         return Ns(numerator/bps+(numerator%bps!=0));
     };
+    // Freeze the path for the entire reservation, including queueing. A later
+    // edit may change the next packet, never the bytes already on this lane.
+    const Ns propagation=propDelay();
     Ns txTime,slot;
     Ns start = eng.now() > busyUntil[dir] ? eng.now() : busyUntil[dir];
     if(air){
@@ -170,8 +178,11 @@ inline void Link::transmit(Engine& eng, Port* port, Frame frame,bool association
         const auto wire=preamble+frame.size()+fcs;
         txTime=serialize(wire);
         slot=serialize(wire+gap);
+        // A shorter cable must not let the next frame overtake a previous one.
+        if(receiveReady[dir]>start+propagation)start=receiveReady[dir]-propagation;
+        receiveReady[dir]=start+slot+propagation;
     }
-    Ns arrive = start + txTime + propDelay();
+    Ns arrive = start + txTime + propagation;
     busyUntil[dir] = start + slot;
 
     port->txFrames++; port->txBytes += frame.size();
@@ -181,8 +192,9 @@ inline void Link::transmit(Engine& eng, Port* port, Frame frame,bool association
     auto watch = observe ? observe : g_onFrame;
     if (watch) {
         eng.scheduleEpochFor(this,start-eng.now(),&epoch[dir],epoch[dir],
-            [this,dir,start,serial,watch,copy=frame,parent=port->owner->receiving]() {
-                watch(FrameSight{this,dir,&copy,start,serial,parent});
+            [this,dir,start,serial,watch,copy=frame,parent=port->owner->receiving,
+             txTime,propagation,queued=start-eng.now(),metres=lengthM]() {
+                watch(FrameSight{this,dir,&copy,start,serial,parent,txTime,propagation,queued,metres});
             });
     }
     // epoch НЕ трогаем при передаче: он инвалидирует летящие кадры только
