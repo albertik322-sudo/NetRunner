@@ -1,0 +1,207 @@
+// Wire types shared by the simulator and packet inspector (RFC 8200, 4291, 5952).
+#pragma once
+#include "Frame.h"
+#include <string>
+#include <array>
+#include <map>
+#include <utility>
+namespace net::v6 {
+using Bytes=std::vector<uint8_t>;
+struct Address {
+    std::array<uint8_t,16> b{};
+    bool operator<(const Address& other)const{return b<other.b;}
+    bool operator==(const Address& other)const{return b==other.b;}
+    bool operator!=(const Address& other)const{return b!=other.b;}
+    bool empty()const{return *this==Address{};}
+    bool multicast()const{return b[0]==0xff;}
+    bool local()const{return b[0]==0xfe&&(b[1]&0xc0)==0x80;}
+    bool loop()const{return b[15]==1&&network(120).empty();}
+    bool usable()const{return !empty()&&!multicast()&&!loop()&&!network(96).empty()&&
+        !(network(80).empty()&&b[10]==255&&b[11]==255);}
+    Address network(int bits)const{
+        Address a;
+        if(bits<0||bits>128)return a;
+        std::copy_n(b.begin(),bits/8,a.b.begin());
+        if(bits%8)a.b[bits/8]=uint8_t(b[bits/8]&(0xff<<(8-bits%8)));
+        return a;
+    }
+    bool contains(Address ip,int bits)const{return ip.network(bits)==network(bits);}
+    static Address read(const uint8_t* src){Address a;std::copy_n(src,16,a.b.begin());return a;}
+    void write(uint8_t* dst)const{std::copy_n(b.begin(),16,dst);}
+    static Address group(uint32_t tail){
+        Address a;a.b[0]=0xff;a.b[1]=2;wr32(a.b.data()+12,tail);return a;
+    }
+    Address solicited()const{
+        auto a=group(0xff000000|(rd32(b.data()+12)&0xffffff));a.b[11]=1;
+        return a;
+    }
+    Mac groupMac()const{return Mac{{0x33,0x33,b[12],b[13],b[14],b[15]}};}
+    Address eui(Mac m)const{
+        auto a=network(64);auto& x=a.b;
+        x[8]=m.b[0]^2;x[9]=m.b[1];x[10]=m.b[2];x[11]=0xff;x[12]=0xfe;x[13]=m.b[3];x[14]=m.b[4];x[15]=m.b[5];
+        return a;
+    }
+    static Address link(Mac m){Address a;a.b[0]=0xfe;a.b[1]=0x80;return a.eui(m);}
+    static std::optional<Address> parse(const std::string& raw){
+        if(raw.size()<2||raw.size()>45)return {};
+        std::string s=raw;
+        if(s.find('.')!=std::string::npos){
+            auto sep=s.rfind(':');if(sep==std::string::npos)return {};
+            auto ipv4=Ipv4::parse(s.substr(sep+1));if(!ipv4)return {};
+            char tail[16];snprintf(tail,sizeof tail,"%x:%x",ipv4->v>>16,ipv4->v&65535);
+            s=s.substr(0,sep+1)+tail;
+        }
+        auto split=s.find("::");
+        if(split!=std::string::npos&&s.find("::",split+1)!=std::string::npos)return {};
+        auto words=[](const std::string& part,std::vector<uint16_t>& out){
+            if(part.empty())return true;
+            if(part.back()==':')return false;
+            for(size_t p=0;p<part.size();){
+                uint16_t val=0;
+                size_t start=p;
+                while(p<part.size()&&part[p]!=':'){
+                    auto ch=part[p++];
+                    if(ch>='A'&&ch<='F')ch=char(ch+32);
+                    if(ch>='0'&&ch<='9')val=uint16_t((val<<4)+ch-'0');
+                    else if(ch>='a'&&ch<='f')val=uint16_t((val<<4)+ch-'a'+10);
+                    else return false;
+                    if(p-start>4)return false;
+                }
+                if(p==start||out.size()>=8)return false;
+                out.push_back(val);++p;
+            }
+            return true;
+        };
+        std::vector<uint16_t> first,last;
+        if(!words(s.substr(0,split),first))return {};
+        if(split==std::string::npos){if(first.size()!=8)return {};}
+        else if(!words(s.substr(split+2),last)||first.size()+last.size()>=8)return {};
+        Address a;int i=0;
+        for(auto w:first){wr16(a.b.data()+i,w);i+=2;}
+        i=16-int(last.size())*2;
+        for(auto w:last){wr16(a.b.data()+i,w);i+=2;}
+        return a;
+    }
+    std::string str()const{
+        int best=-1,n=1;
+        for(int i=0;i<8;){
+            if(rd16(b.data()+2*i)){++i;continue;}
+            int start=i;
+            while(i<8&&!rd16(b.data()+i*2))++i;
+            if(i-start>n){best=start;n=i-start;}
+        }
+        std::string s;
+        for(int i=0;i<8;){
+            if(i==best){s+="::";i+=n;continue;}
+            if(!s.empty()&&s.back()!=':')s.push_back(':');
+            char buf[5];snprintf(buf,sizeof buf,"%x",unsigned(rd16(b.data()+2*i)));s+=buf;++i;
+        }
+        return s;
+    }
+};
+constexpr uint8_t ICMP=58,UDP=17;
+inline const Address all=Address::group(1),routers=Address::group(2),servers=Address::group(0x10002);
+struct Header {
+    Address src,dst;
+    uint8_t next=ICMP,hops=64;
+    uint16_t length=0;
+    uint32_t label=0;
+    uint8_t traffic=0;
+    static std::optional<Header> parse(const uint8_t* b,size_t n,bool quoted=false){
+        if(n<40||b[0]>>4!=6||(!quoted&&rd16(b+4)+size_t(40)>n))return {};
+        return Header{Address::read(b+8),Address::read(b+24),b[6],b[7],rd16(b+4),rd32(b)&0xfffff,uint8_t((rd16(b)>>4)&255)};
+    }
+    uint16_t sum(const uint8_t* data,size_t n)const{
+        if(n>65535||(!data&&n))return 0xffff;
+        std::array<uint8_t,40> ph{};
+        src.write(ph.data());dst.write(ph.data()+16);wr32(ph.data()+32,uint32_t(n));ph[39]=next;
+        // The pseudo-header ends on a 16-bit boundary. Accumulate the two
+        // partial sums directly instead of allocating and copying the payload.
+        uint32_t total=uint16_t(~ipChecksum(ph.data(),ph.size()))+uint16_t(~ipChecksum(data,n));
+        total=(total&65535)+(total>>16);
+        return uint16_t(~total);
+    }
+    Bytes packet(Bytes payload,bool checksum=true)const{
+        if(payload.size()>65535)return {};
+        if(checksum&&((next==ICMP&&payload.size()>=4)||(next==UDP&&payload.size()>=8))){
+            auto dest=payload.data()+(next==UDP?6:2);
+            wr16(dest,0);auto c=sum(payload.data(),payload.size());wr16(dest,!c&&next==UDP?0xffff:c);
+        }
+        Bytes b(40+payload.size());
+        wr32(b.data(),0x60000000u|(uint32_t(traffic)<<20)|(label&0xfffff));wr16(b.data()+4,uint16_t(payload.size()));
+        b[6]=next;b[7]=hops;src.write(b.data()+8);dst.write(b.data()+24);std::copy(payload.begin(),payload.end(),b.begin()+40);
+        return b;
+    }
+};
+inline void add16(Bytes& b,uint16_t n){b.push_back(n>>8);b.push_back(n&255);}
+inline void add32(Bytes& b,uint32_t n){add16(b,uint16_t(n>>16));add16(b,uint16_t(n));}
+inline void option(Bytes& b,uint16_t type,const Bytes& data){
+    add16(b,type);add16(b,uint16_t(data.size()));b.insert(b.end(),data.begin(),data.end());
+}
+inline const char* dhcpName(int t){
+    switch(t){case 1:return "Solicit";case 2:return "Advertise";case 3:return "Request";case 4:return "Confirm";
+    case 5:return "Renew";case 6:return "Rebind";case 7:return "Reply";case 8:return "Release";case 9:return "Decline";
+    case 11:return "Information-request";default:return "DHCPv6";}
+}
+struct Dhcp {
+    uint8_t type=0;
+    uint32_t xid=0,iaid=0,t1=0,t2=0,preferred=0,valid=0;
+    uint16_t status=0;
+    Address ip,dns;
+    Bytes client,server;
+    bool ia=false;
+    static std::optional<Dhcp> parse(const uint8_t* b,size_t n){
+        if(n<4||n>65535)return {};
+        Dhcp d;d.type=b[0];d.xid=rd32(b)&0xffffff;
+        auto options=[&](auto&& parse,const uint8_t* p,size_t size,int level)->bool{
+            while(size){
+                if(size<4)return false;
+                int t=rd16(p);auto len=rd16(p+2);size-=4;p+=4;if(len>size)return false;
+                if(level==0&&(t==1||t==2)){
+                    auto& val=t==1?d.client:d.server;
+                    if(len<3||len>130||!val.empty())return false;
+                    val.assign(p,p+len);
+                }else if(!level&&t==3){
+                    if(len<12||d.ia)return false;
+                    d.ia=true;d.iaid=rd32(p);d.t1=rd32(p+4);d.t2=rd32(p+8);
+                    if(d.t1&&d.t2&&d.t1>d.t2)return false;
+                    if(!parse(parse,p+12,len-12,1))return false;
+                }else if(level==1&&t==5){
+                    if(len<24||!d.ip.empty())return false;
+                    d.ip=Address::read(p);d.preferred=rd32(p+16);d.valid=rd32(p+20);
+                    if(d.preferred>d.valid||!d.ip.usable()||d.ip.local()||!parse(parse,p+24,len-24,2))return false;
+                }else if(t==13){
+                    if(len<2)return false;
+                    d.status=rd16(p);
+                }else if(!level&&t==23){
+                    if(len<16||len%16)return false;
+                    d.dns=Address::read(p);
+                }
+                p+=len;size-=len;
+            }
+            return true;
+        };
+        if(!options(options,b+4,n-4,0))return {};
+        return d;
+    }
+    Bytes encode(bool response=false,uint16_t elapsed=0)const{
+        Bytes b;add32(b,(uint32_t(type)<<24)|(xid&0xffffff));
+        if(!client.empty())option(b,1,client);
+        if(!server.empty())option(b,2,server);
+        if(!response){
+            Bytes time;add16(time,elapsed);option(b,8,time);
+            if(type!=8&&type!=9)option(b,6,{0,23,0,24});
+        }
+        if(ia){
+            Bytes data;add32(data,iaid);add32(data,t1);add32(data,t2);
+            if(!ip.empty()){
+                Bytes raw(ip.b.begin(),ip.b.end());add32(raw,preferred);add32(raw,valid);option(data,5,raw);
+            }
+            if(status){Bytes err;add16(err,status);option(data,13,err);}
+            option(b,3,data);
+        }else if(status){Bytes err;add16(err,status);option(b,13,err);}
+        if(!dns.empty())option(b,23,Bytes(dns.b.begin(),dns.b.end()));
+        return b;
+    }
+};
+}

@@ -1,0 +1,320 @@
+#include "RadioImage.h"
+#include "RadioModel.h"
+#include <QStringList>
+
+namespace {
+using namespace net::rf;
+constexpr double tau=2*pi;
+constexpr int bias=128;
+int byte(double v){return std::clamp(int(std::lround(v)),0,255);}
+int energyByte(double mwValue){return mwValue<=0?0:std::max(1,byte((dbm(mwValue)+130.)*2));}
+struct Phasor {
+    int x=bias,y=bias;
+    Phasor()=default;
+    Phasor(double amplitude,double phase)
+        :x(byte(bias+127*amplitude*std::cos(phase))),y(byte(bias+127*amplitude*std::sin(phase))){}
+};
+// Heights and positions are in world units. The visible crests are magnified
+// 40x. Material phase is preserved at the interface, even in slow motion.
+double period(const Band& band){return c0*1.e-6*10.*40./band.frequency();}
+double visualPhase(double metres,double spacing,double shift){
+    return tau*metres*10./spacing-shift;
+}
+bool readSite(const QStringList& v,Site& site){
+    if(v.size()!=11)return false;
+    site.id=v[1].toInt();
+    site.at={v[2].toDouble(),v[3].toDouble()};
+    site.band={v[4].toInt(),v[5].toInt(),v[6].toInt()};
+    site.power=v[7].toDouble();site.utilization=std::clamp(v[8].toInt(),0,95)*.01;
+    int flags=v[9].toInt();
+    site.measured=flags&1;site.reflections=flags&2;site.wifi6=flags&4;
+    site.streams=std::clamp(v[10].toInt(),1,4);
+    return site.band.valid()&&site.power>=-5&&site.power<=32&&std::abs(site.at.x)<400000&&std::abs(site.at.y)<400000;
+}
+struct Emitter {size_t index;double coupling;};
+struct Plan {
+    int count=1;
+    double left=0,top=0,w=0,h=0,zoom=1;
+    bool software=false,air=false,heat=false,echoes=false;
+    std::vector<Site> sites;
+    std::vector<Wall> walls;
+    std::vector<Emitter> emitters;
+    double returnEnergy=0.,clientPower=15.;
+    bool motion=true;
+    std::vector<AngularGrid> bins;
+    AngularGrid* grid(size_t i){return bins.empty()?nullptr:&bins[i];}
+    bool parse(const QString& url){
+        const auto parts=url.split('/');
+        if(parts.size()<2)return false;
+        const auto c=parts[0].split(',');
+        if(c.size()!=8&&c.size()!=10)return false;
+        if(c.size()==10){clientPower=std::clamp(c[8].toDouble(),-5.,32.);motion=c[9].toInt()!=0;}
+        auto options=c[0].toInt();
+        const bool observed=options&16; // meter has already excluded all jointly deferring nodes
+        software=options&1;air=options&2;heat=options&4;echoes=options&8;
+        left=c[1].toDouble();top=c[2].toDouble();w=c[3].toDouble();h=c[4].toDouble();
+        zoom=c[5].toDouble();count=std::clamp(c[6].toInt(),1,8);
+        if(c[7]!="v2"||!(w>0&&h>0&&w<1e6&&h<1e6&&zoom>0&&zoom<=4)
+                ||!(std::abs(left)<1e6&&std::abs(top)<1e6))return false;
+        for(int i=1;i<parts.size();++i){
+            auto v=parts[i].split(',');
+            if(v[0]=="s"){
+                Site s;
+                if(!readSite(v,s))return false;
+                if(!sites.empty()&&(s.utilization<=0||sites[0].coupling(s.band)<=0))continue;
+                sites.push_back(s);
+            }else if(v[0]=="w"&&v.size()==11&&walls.size()<257){
+                Point a{v[1].toDouble(),v[2].toDouble()},b{v[3].toDouble(),v[4].toDouble()};
+                if(!((a-b).length()>=.1&&(a-b).length()<=1.e5))continue;
+                walls.push_back({i,a,b,v[5].toInt(),v[6].toInt(),v[7].toInt(),
+                                 Material(std::clamp(v[8].toInt(),0,5)),v[9].toDouble(),v[10].toInt()});
+            }
+        }
+        if(sites.empty())return false;
+        if(walls.size()>4)bins.resize(sites.size());
+        Coordination plan(sites,walls);
+        for(size_t j=1;j<sites.size();++j){
+            if(!observed&&plan.senses(0,j))continue;
+            double coupling=sites[0].coupling(sites[j].band)*sites[j].utilization;
+            emitters.push_back({j,coupling});
+            if(sites[0].measured)returnEnergy+=coupling*mw(receive(sites[j],sites[0].at,walls).signal);
+        }
+        // Keep the 16 strongest potential interferers over the viewport.
+        // The numerical meter uses all sites and the full ray limit.
+        if(emitters.size()>16){
+            auto potential=[&](const Emitter& e){
+                auto& s=sites[e.index];
+                Point p{std::clamp(s.at.x,left,left+w),std::clamp(s.at.y,top,top+h)};
+                return e.coupling*mw(s.direct(p));
+            };
+            std::partial_sort(emitters.begin(),emitters.begin()+16,emitters.end(),
+                [&](const Emitter& a,const Emitter& b){return potential(a)>potential(b);});
+            emitters.resize(16);
+        }
+        return true;
+    }
+    QSize resolution()const{
+        if(!software&&walls.empty()&&emitters.empty())return {4,4};
+        double complexity=std::sqrt((1.+walls.size()*.8)*(1.+emitters.size()*.78)*count);
+        double limit=std::clamp(765./complexity,48.,440.);
+        // At tiny zoom do not spend more work than a pixel's visible footprint.
+        double scale=std::min({zoom*.63,limit/std::max(w,h),1.25});
+        return {std::max(12,int(std::ceil(w*scale))),std::max(12,int(std::ceil(h*scale)))};
+    }
+};
+struct Pollution {
+    double sum=0,strongest=0;
+    int offset=0;
+    Phasor phase;
+    void add(Plan& plan,Point p,const Emitter& e){
+        const auto& other=plan.sites[e.index];
+        const auto path=receive(other,p,plan.walls,-130,3,plan.grid(e.index));
+        if(path.signal<(plan.sites.front().measured?-130:-100))return;
+        double power=mw(path.signal)*e.coupling;
+        sum+=power;
+        if(power<=strongest)return;
+        strongest=power;
+        offset=other.band.frequency()-plan.sites.front().band.frequency();
+        double len=path.metres,shift=path.throughPhase;
+        if(!path.echoes.empty()&&path.echoes[0].dbm>path.directLevel){
+            auto& ray=path.echoes[0];len=ray.metres;
+            shift+=ray.phase+tau*other.band.frequency()*.001*ray.delay;
+        }
+        if(!path.edges.empty()&&path.edges[0].dbm>path.directLevel&&
+           (path.echoes.empty()||path.edges[0].dbm>path.echoes[0].dbm)){
+            auto& ray=path.edges[0];len=ray.metres;
+            shift=path.throughPhase+ray.phase+tau*other.band.frequency()*.001*ray.delay;
+        }
+        phase=Phasor(1.,visualPhase(len,period(other.band),shift));
+    }
+};
+// Smooth only scalar envelopes, once per viewport on the image worker.
+// Averaging the oscillating phasors would cancel adjacent crests and move
+// the reflection. The meter and the heat map still use unfiltered data.
+using Envelope=std::array<float,8>;
+enum Channel {Loss,LossSquared,Interference,Direct,EchoA,EchoB,EdgeA,EdgeB};
+float visibility(double level){
+    const float t=float(std::clamp((level+108.)/70.,0.,1.));
+    return t*t;
+}
+int taper(float centre,float mean){
+    // Fade a terminating path on its own side of the edge. Never manufacture
+    // a ray where the solver returned none.
+    if(centre<=.001f)return 0;
+    float t=std::clamp((mean/centre-.545f)/.43f,0.f,1.f);
+    return byte(255.*t*t*(3.-2.*t));
+}
+void boxPass(const Envelope* src,Envelope* dst,int count,int stride,int radius){
+    Envelope sum{};
+    const float weight=1.f/float(2*radius+1);
+    for(int k=-radius;k<=radius;++k){
+        const auto& p=src[std::max(0,k)*stride];
+        for(size_t j=0;j<sum.size();++j)sum[j]+=p[j];
+    }
+    for(int i=0;i<count;++i){
+        auto& out=dst[i*stride];
+        const auto& left=src[std::max(i-radius,0)*stride];
+        const auto& right=src[std::min(i+radius+1,count-1)*stride];
+        for(size_t j=0;j<sum.size();++j){
+            out[j]=sum[j]*weight;
+            sum[j]+=right[j]-left[j];
+        }
+    }
+}
+void soften(QImage& map,const Plan& plan,const std::vector<Envelope>& samples,int w,int h){
+    // Three separable boxes approximate a Gaussian at constant cost per
+    // texel. Keep a similar apparent transition at different zoom levels.
+    const double sigma=std::clamp(14.*std::sqrt(plan.zoom),6.,24.);
+    auto radius=[&](double span,int count){
+        return std::clamp(int(std::lround(sigma*count/(span*plan.zoom)-.5)),1,std::min(18,count-1));
+    };
+    const int rx=radius(plan.w,w),ry=radius(plan.h,h);
+    std::vector<Envelope> temp(samples.size()),blur(samples.size());
+    for(int pass=0;pass<3;++pass){
+        const auto& in=pass?blur:samples;
+        for(int y=0;y<h;++y)boxPass(in.data()+y*w,temp.data()+y*w,w,1,rx);
+        for(int x=0;x<w;++x)boxPass(temp.data()+x,blur.data()+x,h,w,ry);
+    }
+    for(int y=0;y<h;++y){
+        auto row=[&](int i){return reinterpret_cast<QRgb*>(map.scanLine(y+i*h));};
+        auto base=row(0);
+        auto edgeA=plan.software?nullptr:row(4),edgeB=plan.software?nullptr:row(5);
+        auto light=plan.software?nullptr:row(6),gates=plan.software?nullptr:row(7);
+        for(int x=0;x<w;++x){
+            const auto& local=samples[y*w+x];
+            const auto& avg=blur[y*w+x];
+            auto gate=[&](int i){return taper(local[i],avg[i]);};
+            if(plan.software){
+                // Blend the static premultiplied base separately from the
+                // narrow crest, just as on the accelerated path.
+                const float f=gate(4)/255.f;
+                const auto p=base[x];
+                auto channel=[&](int i,int value){return byte(avg[i]+(value-local[i])*f);};
+                const int alpha=channel(3,qAlpha(p));
+                base[x]=qRgba(std::min(alpha,channel(0,qRed(p))),std::min(alpha,channel(1,qGreen(p))),
+                              std::min(alpha,channel(2,qBlue(p))),alpha);
+                continue;
+            }
+            const float variance=std::max(0.f,avg[LossSquared]-avg[Loss]*avg[Loss]);
+            light[x]=qRgb(byte(64.+2.*avg[Loss]),byte(8.*std::sqrt(variance)),byte(avg[Interference]));
+            gates[x]=qRgb(gate(Direct),gate(EchoA),gate(EchoB));
+            edgeA[x]=(edgeA[x]&0xffffff00u)|gate(EdgeA);
+            edgeB[x]=(edgeB[x]&0xffffff00u)|gate(EdgeB);
+        }
+    }
+}
+QRgb softPixel(const Plan& plan,const Path& path,double interference,double spacing,Envelope* sample){
+    const auto& ap=plan.sites.front();
+    auto floor=mw(ap.floorDbm());
+    double sinr=path.signal-dbm(floor+interference);
+    double margin=path.signal-ap.threshold();
+    if(ap.measured)margin=std::min(margin+ap.floorDbm()-dbm(floor+interference),
+        path.signal-ap.power+plan.clientPower-ap.threshold()+ap.floorDbm()-dbm(floor+plan.returnEnergy));
+    else margin=std::min(margin,sinr-7.);
+    int a=byte(std::clamp((path.signal+108.)*1.25,0.,96.));
+    if(plan.heat)return qPremultiply(margin<0?qRgba(202,80,40,55):margin<12?qRgba(209,143,39,80):qRgba(0,147,146,96));
+    const bool polluted=plan.air&&interference>0.&&sinr<20.;
+    const bool bent=!path.edges.empty()&&path.edges[0].dbm>path.directLevel;
+    auto color=[&](int alpha){
+        if(polluted)return qRgba(202,48,74,alpha+24);
+        return ap.band.ghz==24?qRgba(0,140,126,alpha):ap.band.ghz==50?qRgba(18,96,182,alpha):qRgba(89,77,189,alpha);
+    };
+    if(sample){
+        const QRgb base=qPremultiply(color(a));
+        *sample={float(qRed(base)),float(qGreen(base)),float(qBlue(base)),float(qAlpha(base)),
+                 visibility(bent?path.edges[0].dbm:path.directLevel)};
+    }
+    if(!plan.motion)return qPremultiply(color(a));
+    double phase=visualPhase(path.metres,spacing,path.throughPhase);
+    if(bent){
+        const auto& r=path.edges[0];
+        phase=visualPhase(r.metres,spacing,path.throughPhase+r.phase+tau*ap.band.frequency()*.001*r.delay);
+    }
+    const double crest=std::exp(11.*(std::cos(phase)-1.));
+    if(bent&&!polluted){
+        const auto base=color(a);
+        return qPremultiply(qRgba(byte(qRed(base)*(1.-crest)),byte(qGreen(base)*(1.-crest)+125.*crest),
+                                  byte(qBlue(base)*(1.-crest)+166.*crest),a+byte(35.*crest)));
+    }
+    return qPremultiply(color(a+byte(a*.5*crest)));
+}
+} // namespace
+
+QImage RadioImage::requestImage(const QString& url,QSize* size,const QSize&){
+    Plan plan;
+    if(!plan.parse(url))return {};
+    const auto& ap=plan.sites.front();
+    const auto resolution=plan.resolution();
+    const int width=resolution.width(),height=resolution.height();
+    const QSize shape(width,height*(plan.software?1:layers));
+    if(size)*size=shape;
+    QImage map(shape,QImage::Format_ARGB32_Premultiplied);
+    if(map.isNull())return {};
+    const bool filter=!plan.heat&&!plan.walls.empty();
+    std::vector<Envelope> samples(filter?width*height:0);
+    double spacing=period(ap.band);
+    int uplink=energyByte(plan.returnEnergy);
+    for(int y=0;y<height;++y){
+        auto pathRow=reinterpret_cast<QRgb*>(map.scanLine(y));
+        auto echoRow=plan.software?nullptr:reinterpret_cast<QRgb*>(map.scanLine(y+height));
+        auto airRow=plan.software?nullptr:reinterpret_cast<QRgb*>(map.scanLine(y+2*height));
+        auto upRow=plan.software?nullptr:reinterpret_cast<QRgb*>(map.scanLine(y+3*height));
+        auto sideA=plan.software?nullptr:reinterpret_cast<QRgb*>(map.scanLine(y+4*height));
+        auto sideB=plan.software?nullptr:reinterpret_cast<QRgb*>(map.scanLine(y+5*height));
+        if(!plan.software){
+            // Identity values for wall-free plans and for the level map.
+            for(int i=6;i<layers;++i){
+                auto row=reinterpret_cast<QRgb*>(map.scanLine(y+i*height));
+                std::fill_n(row,width,i==6?qRgb(64,0,0):qRgb(255,255,255));
+            }
+        }
+        for(int x=0;x<width;++x){
+            Point p{plan.left+(x+.5)*plan.w/width,plan.top+(y+.5)*plan.h/height};
+            auto at=receive(ap,p,plan.walls,-130,3,plan.grid(0));
+            Pollution interference;
+            for(const auto& e:plan.emitters)interference.add(plan,p,e);
+            auto envelope=filter?&samples[y*width+x]:nullptr;
+            if(plan.software){
+                pathRow[x]=softPixel(plan,at,interference.sum,spacing,envelope);
+                continue;
+            }
+            if(envelope){
+                const float loss=float(at.freeLevel-at.signal);
+                (*envelope)[Loss]=loss;
+                (*envelope)[LossSquared]=loss*loss;
+                (*envelope)[Interference]=float(energyByte(interference.sum));
+                (*envelope)[Direct]=visibility(at.directLevel-ap.power+15.);
+            }
+            // Store gain independently of EIRP so a
+            // power slider can be animated without tracing the geometry again.
+            auto direct=Phasor(std::clamp(1.-at.wallLoss/127.,0.,1.),at.throughPhase);
+            Phasor echoes[2];
+            if(plan.echoes)for(size_t i=0;i<at.echoes.size()&&i<2;++i){
+                auto& ray=at.echoes[i];
+                double level=std::clamp((ray.dbm-ap.power+155.)/120.,0.,1.);
+                double shift=ray.phase+tau*ap.band.frequency()*.001*ray.delay+at.throughPhase;
+                if(envelope)(*envelope)[EchoA+i]=visibility(ray.dbm-ap.power+15.);
+                echoes[i]=Phasor(level,visualPhase(ray.metres,spacing,shift));
+            }
+            Phasor edges[2];
+            for(size_t i=0;i<at.edges.size()&&i<2;++i){
+                auto& ray=at.edges[i];
+                double level=std::clamp((ray.dbm-ap.power+155.)/120.,0.,1.);
+                double shift=ray.phase+tau*ap.band.frequency()*.001*ray.delay+at.throughPhase;
+                // Keep a given end in the same texture slot across the
+                // symmetry line, even when the strongest ray changes.
+                const int slot=i==1&&ray.side==at.edges[0].side?1-ray.side:ray.side;
+                if(envelope)(*envelope)[EdgeA+slot]=visibility(ray.dbm-ap.power+15.);
+                edges[slot]=Phasor(level,visualPhase(ray.metres,spacing,shift));
+            }
+            sideA[x]=qRgb(edges[0].x,edges[0].y,255);
+            sideB[x]=qRgb(edges[1].x,edges[1].y,255);
+            pathRow[x]=qRgb(byte(64.+(at.freeLevel-at.signal)*2.),direct.x,energyByte(interference.sum));
+            echoRow[x]=qRgb(echoes[0].x,echoes[0].y,echoes[1].x);
+            airRow[x]=qRgb(echoes[1].y,interference.phase.x,interference.phase.y);
+            upRow[x]=qRgb(uplink,direct.y,byte(bias+interference.offset/5.));
+        }
+    }
+    if(filter)soften(map,plan,samples,width,height);
+    return map;
+}

@@ -1,0 +1,24 @@
+LIBRARY nettracer_wire.dll
+EXPORTS
+    ntwg_identity
+    ntwg_free_identity
+    ntwg_tag
+    ntwg_create
+    ntwg_destroy
+    ntwg_event
+    nt_wlan_auth
+    ntapp_identity
+    ntapp_fingerprint
+    ntapp_forget
+    ntapp_start
+    ntapp_free
+    ntapp_step
+    ntapp_take
+    ntike_pair
+    ntike_free_pair
+    ntike_new
+    ntike_path
+    ntike_nat
+    ntike_free
+    ntike_step
+    nt_verify_release

@@ -1,0 +1,43 @@
+# Out-of-tree builds, installers and local tool indexes
+/out/
+/dist/
+/build/
+/build-*/
+/.work/
+/.codegraph/
+/.gitnexus/
+/CMakeUserPresets.json
+/src/wireguard/target/
+*.user
+*.log
+*.pdb
+__pycache__/
+.venv/
+.vscode/
+.idea/
+.env
+.env.*
+*.dpapi
+*.pfx
+*.p12
+*.key
+*.pem
+*.ppk
+*.sqlite*
+*.db
+*.ntbak
+*.draft
+*.pcap
+*.pcapng
+*.ndjson
+*.dmp
+/tests/report-fixture.json
+/tests/report-fixtures/
+# Projects created during local development
+*.ntt
+!/examples/*.ntt
+# Publisher and self-hosted report infrastructure are managed separately
+/tools/reports/
+/tools/updates/*
+!/tools/updates/release_guard.py
+!/tools/updates/release-key.hex

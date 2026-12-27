@@ -1,0 +1,17 @@
+[Desktop Entry]
+Type=Application
+Name=NetRunner
+Comment=Explore wired and wireless networks in an interactive lab
+Comment[ru]=Построение и исследование сетей в интерактивной лаборатории
+GenericName=Network simulator
+GenericName[ru]=Сетевой тренажёр
+Exec=nettracer %f
+TryExec=nettracer
+Icon=nettracer
+Terminal=false
+StartupNotify=true
+StartupWMClass=NetTracer
+Categories=Education;Science;Network;
+Keywords=Network;Simulation;Topology;Wi-Fi;Routing;
+Keywords[ru]=Сеть;Симулятор;Топология;Wi-Fi;Маршрутизация;
+MimeType=application/x-nettracer;

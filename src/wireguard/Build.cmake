@@ -1,0 +1,62 @@
+# BoringTun has no access to the operating system network in this build. The
+# Windows Qt application uses a narrow C ABI between MinGW and Rust/MSVC.
+# Keep the module optional for core-only builds and for Qt-only Linux ports.
+set(wg_default OFF)
+if(WIN32 AND NETTRACER_GUI)
+    set(wg_default ON)
+endif()
+option(NETTRACER_WIREGUARD "Use BoringTun for WireGuard simulation" ${wg_default})
+if(NETTRACER_WIREGUARD)
+    find_program(CARGO_BIN cargo REQUIRED)
+    set(wg_src "${CMAKE_CURRENT_SOURCE_DIR}/src/wireguard")
+    set(wg_build "${CMAKE_CURRENT_BINARY_DIR}/cargo")
+    set(wg_command "${CARGO_BIN}" build --locked --release --jobs 2
+        --manifest-path "${wg_src}/Cargo.toml" --target-dir "${wg_build}")
+    file(GLOB_RECURSE wg_rust CONFIGURE_DEPENDS "${wg_src}/src/*.rs")
+    set(wg_sources ${wg_rust} "${wg_src}/Cargo.toml" "${wg_src}/Cargo.lock")
+    if(WIN32)
+        set(wg_target x86_64-pc-windows-msvc)
+        set(wg_dll "${CMAKE_CURRENT_BINARY_DIR}/nettracer_wire.dll")
+        set(wg_lib "${CMAKE_CURRENT_BINARY_DIR}/nettracer_wire.lib")
+        set(wg_dir "${wg_build}/${wg_target}/release")
+        if(MINGW)
+            find_program(WG_DLLTOOL NAMES dlltool x86_64-w64-mingw32-dlltool REQUIRED)
+            set(wg_import "${WG_DLLTOOL}" -d "${wg_src}/nettracer_wire.def" -l "${wg_lib}")
+        else()
+            set(wg_import "${CMAKE_COMMAND}" -E copy_if_different "${wg_dir}/nettracer_wire.dll.lib" "${wg_lib}")
+        endif()
+        # Paths can contain spaces. Use Cargo's argument separator so each
+        # prefix map is exactly one argument, including in an MSVC build.
+        set(wg_flags "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS=-Ctarget-feature=+crt-static")
+        if(NOT DEFINED ENV{RUSTFLAGS} AND NOT DEFINED ENV{CARGO_ENCODED_RUSTFLAGS})
+            if(DEFINED ENV{CARGO_HOME})
+                set(wg_home "$ENV{CARGO_HOME}")
+            else()
+                set(wg_home "$ENV{USERPROFILE}/.cargo")
+            endif()
+            string(ASCII 31 wg_sep)
+            set(wg_flags "CARGO_ENCODED_RUSTFLAGS=-Ctarget-feature=+crt-static")
+            foreach(pair IN ITEMS "${CMAKE_CURRENT_SOURCE_DIR}=." "${wg_home}=/cargo")
+                string(REPLACE "\\" "/" fwd "${pair}")
+                string(REPLACE "/" "\\" win "${pair}")
+                string(APPEND wg_flags "${wg_sep}--remap-path-prefix=${fwd}${wg_sep}--remap-path-prefix=${win}")
+            endforeach()
+        endif()
+        add_custom_command(OUTPUT "${wg_lib}" "${wg_dll}"
+            COMMAND "${CMAKE_COMMAND}" -E env "${wg_flags}"
+                    ${wg_command} --target ${wg_target}
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${wg_dir}/nettracer_wire.dll" "${wg_dll}"
+            COMMAND ${wg_import}
+            DEPENDS ${wg_sources} "${wg_src}/nettracer_wire.def" VERBATIM)
+        add_custom_target(wire_module DEPENDS "${wg_lib}" "${wg_dll}")
+    else()
+        set(wg_lib "${wg_build}/release/libnettracer_wire.a")
+        add_custom_command(OUTPUT "${wg_lib}" COMMAND ${wg_command} DEPENDS ${wg_sources} VERBATIM)
+        add_custom_target(wire_module DEPENDS "${wg_lib}")
+        find_package(Threads REQUIRED)
+        target_link_libraries(netcore PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
+    endif()
+    add_dependencies(netcore wire_module)
+    target_link_libraries(netcore PUBLIC "${wg_lib}")
+    target_compile_definitions(netcore PUBLIC NETTRACER_WIREGUARD=1)
+endif()

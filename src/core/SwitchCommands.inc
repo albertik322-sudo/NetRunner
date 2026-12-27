@@ -1,0 +1,135 @@
+// Commands in the interface context. Apply a range atomically so a rejected
+// port does not leave half a trunk with a different native VLAN.
+auto range=[&sw](Args& a,Cli& c)->std::string{
+    std::vector<int> targets;
+    if(a[1]=="port-channel"){
+        int n=integer(a.back(),1,64);
+        for(size_t i=0;i<sw.ports.size();++i)if(sw.portCfg[sw.ports[i].get()].group==n&&n>0)targets.push_back(int(i));
+        if(targets.empty())return "% Укажите существующий канал из show etherchannel summary.\n";
+    } else {
+        std::string spec;for(size_t i=2;i<a.size();++i)spec+=a[i];
+        auto dash=spec.find('-');
+        if(dash==std::string::npos||dash+1>=spec.size())return invalid;
+        auto start=spec.substr(0,dash),stop=spec.substr(dash+1);
+        auto slash=start.rfind('/');
+        if(slash==std::string::npos)return invalid;
+        if(stop.find('/')==std::string::npos)stop=start.substr(0,slash+1)+stop;
+        int first=portIndex(sw,start),last=portIndex(sw,stop);
+        if(first<0||last<first)return "% Пример диапазона  interface range Fa0/1 - 4\n";
+        for(int i=first;i<=last;++i)targets.push_back(i);
+    }
+    c.configIfIndex=targets.front();c.range=std::move(targets);c.mode=Mode::ConfigIf;return {};
+};
+cli.add({"interface","range","<порты>"},"диапазон портов Fa0/1-4",range,false,configs);
+cli.add({"interface","range","<порты>","<конец>"},"диапазон портов Fa0/1 -4",range,false,configs);
+cli.add({"interface","range","<порты>","<конец>","<порт>"},"диапазон портов Fa0/1 - 4",range,false,configs);
+cli.add({"interface","port-channel","<группа>"},"общие настройки участников",range,false,configs);
+cli.add({"show","etherchannel","summary"},"состояние агрегированных портов",[&sw](Args&,Cli&){return sw.etherSummary();});
+cli.add({"show","lacp","neighbor"},"соседи LACP",[&sw](Args&,Cli&){return sw.etherSummary(true);});
+cli.add({"show","storm-control"},"ограничение широковещательного трафика",[&sw](Args&,Cli&){
+    std::string s="Порт    Кадров/с   Отброшено\n";
+    for(auto& p:sw.ports)if(auto pps=sw.portCfg[p.get()].stormPps)
+        s+=p->name+"   "+std::to_string(pps)+"        "+std::to_string(sw.members.at(p.get()).drops)+"\n";
+    return s;
+});
+cli.add({"show","vtp","status"},"состояние распространения VLAN",[&sw](Args&,Cli&){
+    return "VTP v2\nДомен  "+sw.vtpDomain+"\nРежим  "+sw.vtpMode+"\nВерсия конфигурации  "+std::to_string(sw.vtpRevision)+"\n";
+});
+cli.add({"show","interfaces","switchport"},"административный и рабочий режимы",[&sw](Args&,Cli&){
+    std::string r="Порт     Настройка                Рабочий режим\n";
+    for(auto& p:sw.ports){
+        auto& c=sw.portCfg.at(p.get());std::string type=c.mode==SwitchL2::PortMode::Trunk?"trunk":"access";
+        auto mode=c.dynamic.empty()?type:"dynamic "+c.dynamic;
+        r+=p->name+"    "+mode+std::string(25-mode.size(),' ')+(sw.carrier(*p)?type:"down")+"\n";
+    }return r;
+});
+auto vtpCommand=[&sw](Args& a,Cli&)->std::string{
+    if(a[1]=="domain"){
+        if(a.back().size()>32)return invalid;
+        if(sw.vtpDomain==a.back())return {};
+        sw.vtpDomain=a.back();
+    }else{
+        if(a.back()!="transparent"&&a.back()!="server"&&a.back()!="client")return invalid;
+        if(a.back()==sw.vtpMode)return {};
+        sw.vtpMode=a.back();
+    }
+    sw.pendingVtp.clear();sw.vtpRevision=sw.vtpMode=="server"?1:0;sw.nextVtp=0;
+    for(auto& [_,m]:sw.members)m.nextDtp=0;
+    return {};
+};
+cli.add({"vtp","mode","<server|client|transparent>"},"роль в домене VTP",vtpCommand,false,configs);
+cli.add({"vtp","domain","<имя>"},"домен обмена VLAN",vtpCommand,false,configs);
+
+auto port=[&sw](Args& a,Cli& c)->std::string{
+    auto indexes=c.range.empty()?std::vector<int>{c.configIfIndex}:c.range;
+    bool no=a[0]=="no";auto& val=a.back();int n=integer(val,1,4094);
+    auto& head=a[no?1:0];
+    std::map<Port*,SwitchL2::PortCfg> proposal;
+    for(int i:indexes){
+        if(i<0||i>=int(sw.ports.size()))return invalid;
+        auto p=sw.ports[i].get();auto cfg=sw.portCfg[p];
+        if(head=="spanning-tree"){
+            if(val=="portfast")cfg.portfast=!no;else cfg.guard=!no;
+        }else if(head=="channel-group"){
+            if(no){
+                if(val!="channel-group" && n!=cfg.group)return invalid;
+                cfg.group=0;cfg.channelMode.clear();
+            }else{
+                int group=integer(a[1],1,64);if(group<1)return invalid;
+                cfg.group=uint16_t(group);cfg.channelMode=val;
+            }
+        }else if(head=="storm-control"){
+            int pps=no?0:integer(val,1,10000000);if(pps<0)return invalid;
+            cfg.stormPps=uint32_t(pps);
+        }else if(a[no?2:1]=="nonegotiate"){
+            if(!no&&!cfg.dynamic.empty())return "% Сначала выберите статический режим access или trunk.\n";
+            cfg.nonegotiate=!no;
+        }else if(a[no?2:1]=="port-security"){
+            if(val=="port-security")cfg.secure=!no;
+            else if(a[2]=="maximum"){if(n<1||n>128)return invalid;cfg.maximum=n;}
+            else if(a[2]=="violation"){
+                if(val!="protect"&&val!="restrict"&&val!="shutdown")return invalid;
+                cfg.violation=val;
+            }else if(val=="sticky")cfg.sticky=true;
+            else{auto mac=Mac::parse(val);if(!mac||mac->str()!=val)return invalid;cfg.learned.insert(*mac);}
+        }else if(a[1]=="mode"){
+            if(a[2]=="dynamic"){
+                if(cfg.nonegotiate||!(val=="auto"||val=="desirable"))return invalid;
+                cfg.dynamic=val;cfg.mode=SwitchL2::PortMode::Access;
+            }else{
+                if(val!="access"&&val!="trunk")return invalid;
+                cfg.dynamic.clear();cfg.mode=val=="trunk"?SwitchL2::PortMode::Trunk:SwitchL2::PortMode::Access;
+            }
+        }else if(a[2]=="allowed"){
+            if(!parseVlans(val,cfg.trunkAllowed))return invalid;
+        }else{
+            if(n<1)return invalid;
+            if(a[1]=="access")cfg.accessVlan=n;
+            else if(a[1]=="voice")cfg.voice=n;
+            else cfg.nativeVlan=n;
+        }
+        proposal[p]=std::move(cfg);
+    }
+    for(auto& [p,nc]:proposal)std::swap(sw.portCfg[p],nc);
+    bool valid=true;
+    for(auto& [p,_]:proposal)if(!sw.validMember(p,sw.portCfg[p]))valid=false;
+    for(auto& [p,nc]:proposal)std::swap(sw.portCfg[p],nc);
+    if(!valid)return "% Проверьте режим, скорость и VLAN всех участников. В канале до 8 портов без Port Security.\n";
+    for(auto& [p,nc]:proposal){
+        if(a[1]=="access"&&!sw.vlans.count(nc.accessVlan))sw.vlanCreate(nc.accessVlan);
+        sw.setPortConfig(p,nc);
+    }
+    return {};
+};
+cli.add({"channel-group","<1-64>","mode","<режим>"},"LACP active/passive, PAgP desirable/auto или on",port,false,onlyIf);
+auto removeChannel=[port](Args& a,Cli& c)->std::string{
+    if(a.front()!="no")return "% Укажите mode active, passive, desirable, auto или on.\n";
+    return port(a,c);
+};
+cli.add({"channel-group"},"убрать порт из канала через no channel-group",removeChannel,true,onlyIf);
+cli.add({"channel-group","<1-64>"},"номер канала",removeChannel,true,onlyIf);
+cli.add({"switchport","mode","dynamic","<desirable|auto>"},"согласовать транк через DTP",port,false,onlyIf);
+cli.add({"switchport","nonegotiate"},"запретить DTP",port,true,onlyIf);
+cli.add({"storm-control","broadcast","level","pps","<пакетов/с>"},"лимит широковещательных кадров",port,false,onlyIf);
+cli.add({"storm-control","broadcast"},"сбросить лимит через no storm-control broadcast",port,true,onlyIf);
+

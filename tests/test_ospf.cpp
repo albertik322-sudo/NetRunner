@@ -1,0 +1,397 @@
+#include "Cli.h"
+#include "SwitchL2.h"
+#include <iostream>
+using namespace net;
+static int checks=0,failures=0;
+#define EXPECT(expr) do{++checks;if(!(expr)){if(failures<50)std::cerr<<"FAIL line "<<__LINE__<<": "<<#expr<<"\n";++failures;}}while(false)
+static Ipv4 ip(const std::string& str){return Ipv4::parse(str).value();}
+using Pair=Router::NeighborKey;
+using State=Router::OspfState;
+using Key=Router::LsaKey;
+struct Lab {
+    Engine e;
+    int macId=1,number=0;
+    std::vector<std::unique_ptr<Link>> cables;
+    void assign(Node& n){for(auto& p:n.ports)p->mac=Mac{{2,1,1,0,uint8_t(macId>>8),uint8_t(macId++)}};}
+    void pc(Host& h,std::string a,std::string gw){h.eng=&e;h.ip=ip(a);h.gateway=ip(gw);assign(h);}
+    void router(Router& r,std::initializer_list<std::string> addrs){
+        r.eng=&e;int i=0;
+        for(auto& text:addrs){
+            r.addIface("Gi0/"+std::to_string(i),1000000000);
+            r.setIp(i,ip(text),24);
+            auto& in=r.ifaces[i++];
+            in.helloInterval=1;in.deadInterval=4;in.retransmit=1;
+        }
+        assign(r);
+        r.ospfId=++number;r.routerId=Ipv4(0x01010101u*number);
+        r.ospfNetworks.push_back({ip("10.0.0.0"),ip("0.255.255.255"),0});
+    }
+    void wire(Node& a,int i,Node& b,int j){cables.push_back(connect(a.ports[i].get(),b.ports[j].get()));}
+    void cut(int k,bool state){
+        auto& link=cables.at(k);link->signal=!state;
+        for(int i:{0,1}){
+            ++link->epoch[i];
+            if(auto r=dynamic_cast<Router*>(link->end[i]->owner))r->refreshRoutingLinks();
+        }
+    }
+    void run(Ns d=2*SEC){EXPECT(e.runUntil(e.now()+d,250000));}
+    bool reaches(Host& a,Ipv4 dst){
+        auto id=a.nextIdent;a.ping(dst,1);run(500*MS);
+        return a.pings.at(id).received==1;
+    }
+    void start(std::initializer_list<Router*> rs){for(auto r:rs)r->refreshRoutingLinks();}
+    void quiet(Router& r){
+        for(const auto& [key,nb]:r.neighbors){
+            EXPECT(nb.requests.empty()&&nb.pending.empty());
+            EXPECT(nb.full()||nb.state==State::TwoWay);
+        }
+    }
+};
+static bool full(const Router& a,const Router& b,int port=0){
+    auto it=a.neighbors.find({port,b.rid()});return it!=a.neighbors.end()&&it->second.full();
+}
+static int countType(const Router& r,int type,unsigned area=0){
+    int n=0;for(auto& [key,item]:r.database)if(std::get<1>(key)==type&&std::get<0>(key)==area)++n;
+    return n;
+}
+struct Unreliable:Router {
+    int drop[6]{},lost[6]{};
+    bool muted=false;
+    void onFrame(Port& p,const Frame& f) override{
+        if(f.size()>=58&&rd16(f.data()+12)==ETH_IPV4&&f.data()[23]==89){
+            unsigned type=f.data()[35];
+            if(type<6&&(drop[type]||muted)){if(drop[type])--drop[type];++lost[type];return;}
+        }
+        Router::onFrame(p,f);
+    }
+};
+static void direct(){
+    Lab l;Host a,b;Router first,last;
+    l.pc(a,"10.2.0.11","10.2.0.1");l.pc(b,"10.3.0.11","10.3.0.1");
+    l.router(first,{"10.1.0.1","10.2.0.1"});l.router(last,{"10.1.0.2","10.3.0.1"});
+    first.passiveOspf.insert(1);last.passiveOspf.insert(1);
+    l.wire(first,0,last,0);l.wire(first,1,a,0);l.wire(last,1,b,0);
+    int packets[6]{};
+    for(auto& wire:l.cables)wire->observe=[&](const FrameSight& s){
+        const auto& frame=*s.frame;
+        if(rd16(frame.data()+12)!=ETH_IPV4||frame.data()[23]!=89)return;
+        EXPECT(s.link==l.cables[0].get());
+        auto ipv4=frame.data()+14,raw=ipv4+20;
+        EXPECT(ipv4[1]==0xc0&&ipv4[8]==1&&ipChecksum(ipv4,20)==0);
+        auto n=rd16(raw+2);
+        EXPECT(raw[0]==2&&n+20==rd16(ipv4+2)&&raw[1]>0&&raw[1]<=5);
+        EXPECT(rd32(raw+8)==0&&rd16(raw+14)==0&&ipChecksum(raw,n)==0);
+        auto sender=dynamic_cast<Router*>(s.link->end[s.dir]->owner);
+        EXPECT(sender&&rd32(raw+4)==sender->rid());
+        auto type=raw[1];if(type>5)return;
+        ++packets[type];
+        if(type==1){
+            EXPECT(rd32(ipv4+16)==0xe0000005u&&rd32(raw+24)==0xffffff00u);
+            EXPECT(n>=44&&rd16(raw+28)==1&&rd32(raw+32)==4&&rd32(raw+36)==0&&rd32(raw+40)==0);
+        }
+        if(type==2)EXPECT(n>=32&&(n-32)%20==0&&rd16(raw+24)==1500);
+        if(type==3)EXPECT(n>=36&&(n-24)%12==0);
+        if(type==4){
+            EXPECT(rd32(raw+24)==1&&rd16(raw+46)+28==n&&raw[31]==1);
+            int x=0,y=0;
+            for(int i=30;i<n;++i){x=(x+raw[i])%255;y=(y+x)%255;}
+            EXPECT(x==0&&y==0);
+        }
+        if(type==5)EXPECT(n>=44&&(n-24)%20==0);
+    };
+    l.start({&first,&last});l.run(500*MS);
+    for(int t=1;t<=5;++t)EXPECT(packets[t]>=2);
+    EXPECT(full(first,last)&&full(last,first));
+    EXPECT(first.ospfPorts.at(0).point&&first.election(0).first.v==0);
+    EXPECT(first.database.size()==2&&last.database.size()==2);
+    l.quiet(first);l.quiet(last);
+    Route rt;EXPECT(first.lookup(b.ip,rt)&&rt.origin=='O'&&rt.metric==2&&rt.distance==110&&rt.nextHop==ip("10.1.0.2"));
+    EXPECT(l.reaches(a,b.ip)&&l.reaches(b,a.ip));
+    for(auto& wire:l.cables)wire->observe={};
+    auto seq=first.lsaSequence;auto spf=first.ospfStats.spf;
+    l.run(60*SEC);EXPECT(seq==first.lsaSequence&&spf==first.ospfStats.spf);
+    l.run(1760*SEC);EXPECT(seq!=first.lsaSequence&&full(first,last));
+    for(auto& [key,v]:last.database)EXPECT(last.ospfAge(v)<100);
+    l.cut(2,true);l.run(400*MS);
+    EXPECT(!first.lookup(b.ip,rt)&&full(first,last));
+    l.cut(2,false);l.run(250*MS);
+    EXPECT(l.reaches(a,b.ip));
+    l.cut(0,true);l.run(80*MS);EXPECT(first.neighbors.empty()&&!first.lookup(b.ip,rt));
+    l.cut(0,false);l.run(2*SEC);EXPECT(full(first,last)&&full(last,first)&&l.reaches(a,b.ip));
+}
+static void lost(){
+    for(int kind:{2,3,4,5}){
+        Lab l;Unreliable a,b;Host x,y;
+        l.router(a,{"10.80.0.1","10.81.0.1"});l.router(b,{"10.80.0.2","10.82.0.1"});
+        l.pc(x,"10.81.0.2","10.81.0.1");l.pc(y,"10.82.0.2","10.82.0.1");
+        l.wire(a,0,b,0);l.wire(a,1,x,0);l.wire(b,1,y,0);
+        a.drop[kind]=b.drop[kind]=1;
+        l.start({&a,&b});l.run(100*MS);
+        EXPECT(a.lost[kind]&&b.lost[kind]);
+        if(kind==5){
+            // Replies to a request aren't queued for acknowledgement (RFC 2328 §10.7).
+            // Lose a separate ack for an unsolicited, flooded Router LSA.
+            a.drop[5]=b.drop[5]=1;
+            a.ifaces[1].cost=7;b.ifaces[1].cost=9;
+            a.ospfRebuild();b.ospfRebuild();
+        }
+        if(kind<5){Route r;EXPECT(!a.lookup(y.ip,r)&&!b.lookup(x.ip,r));}
+        l.run(10*SEC);
+        EXPECT(full(a,b)&&full(b,a));l.quiet(a);l.quiet(b);
+        EXPECT(a.ospfStats.retries+b.ospfStats.retries>0);
+        EXPECT(l.reaches(x,y.ip)&&l.reaches(y,x.ip));
+        a.muted=true;l.run(7*SEC);
+        EXPECT(a.neighbors.empty()&&!full(b,a));
+        a.muted=false;l.run(7*SEC);EXPECT(full(a,b)&&full(b,a));
+        EXPECT(l.reaches(x,y.ip));l.quiet(a);l.quiet(b);
+    }
+}
+static void shared(){
+    Lab l;SwitchL2 sw;sw.eng=&l.e;sw.stpEnabled=false;
+    Router r[5];Host h[5];
+    for(int i=0;i<5;++i){
+        std::string net="10."+std::to_string(10+i)+".0.";
+        l.router(r[i],{"10.1.0."+std::to_string(1+i),net+"1"});
+        r[i].ifaces[0].priority=std::array<int,5>{30,20,1,0,100}[i];
+        r[i].passiveOspf.insert(1);
+        l.pc(h[i],net+"5",net+"1");
+        sw.addSwitchPort("Fa0/"+std::to_string(1+i));
+        l.wire(r[i],0,sw,i);l.wire(r[i],1,h[i],0);
+    }
+    l.assign(sw);l.cut(8,true);
+    int toDr=0,fromDr=0;
+    for(auto& cable:l.cables)cable->observe=[&](const FrameSight& s){
+        const auto& f=*s.frame;
+        if(!s.dir&&f.size()>=58&&f.data()[23]==89&&f.data()[35]==4){
+            if(rd32(f.data()+30)==0xe0000006u)++toDr;
+            if(rd32(f.data()+30)==0xe0000005u)++fromDr;
+        }
+    };
+    l.start({r,r+1,r+2,r+3});l.run(3*SEC);
+    for(int i=0;i<4;i++)EXPECT(r[i].ospfPorts.at(0).waiting==(i!=3));
+    l.run(5*SEC);
+    for(int i=0;i<4;i++){
+        EXPECT(r[i].neighbors.size()==3);
+        EXPECT(r[i].election(0)==std::make_pair(ip("10.1.0.1"),ip("10.1.0.2")));
+        EXPECT(countType(r[i],2)==1&&countType(r[i],1)==4);
+        for(int j=0;j<4;j++)if(i!=j)EXPECT(full(r[i],r[j])==(i<2||j<2));
+        l.quiet(r[i]);
+    }
+    EXPECT(toDr&&fromDr);
+    EXPECT(l.reaches(h[2],h[3].ip));
+    Route out;EXPECT(r[2].lookup(h[3].ip,out)&&out.nextHop==ip("10.1.0.4")&&out.metric==2);
+    l.cut(8,false);l.run(7*SEC);
+    for(auto& a:r){
+        EXPECT(a.election(0)==std::make_pair(ip("10.1.0.1"),ip("10.1.0.2")));
+        EXPECT(countType(a,2)==1&&countType(a,1)==5);
+        l.quiet(a);
+    }
+    l.cut(0,true);l.run(2*SEC);EXPECT(r[1].election(0).first==ip("10.1.0.1"));
+    l.run(6*SEC);
+    for(int i=1;i<5;i++){
+        EXPECT(r[i].election(0)==std::make_pair(ip("10.1.0.2"),ip("10.1.0.5")));
+        EXPECT(!r[i].lookup(h[0].ip,out));
+        l.quiet(r[i]);
+    }
+    EXPECT(l.reaches(h[2],h[3].ip)&&l.reaches(h[4],h[1].ip));
+    l.cut(0,false);l.run(8*SEC);
+    EXPECT(l.reaches(h[2],h[0].ip)&&countType(r[2],2)==1);
+    for(auto& a:r)l.quiet(a);
+}
+static void areas(){
+    Lab l;Router edge,abr,leaf;Host outside,host;
+    l.router(edge,{"10.1.0.1","172.16.0.1"});
+    l.router(abr,{"10.1.0.2","10.2.0.1"});
+    l.router(leaf,{"10.2.0.2","10.3.0.1"});
+    abr.ospfNetworks={{ip("10.2.0.0"),ip("0.0.0.255"),1},{ip("10.1.0.0"),ip("0.0.0.255"),0}};
+    leaf.ospfNetworks.front().area=1;
+    edge.ospfConnected=true;edge.ospfStatic=true;edge.ospfDefault=1;
+    edge.addStaticRoute(ip("172.20.0.0"),16,ip("172.16.0.2"));
+    l.pc(outside,"172.16.0.2","172.16.0.1");l.pc(host,"10.3.0.2","10.3.0.1");
+    l.wire(edge,0,abr,0);l.wire(abr,1,leaf,0);l.wire(leaf,1,host,0);l.wire(edge,1,outside,0);
+    l.start({&edge,&abr,&leaf});l.run(5*SEC);
+    for(auto a:{&edge,&abr,&leaf})l.quiet(*a);
+    Route out;
+    EXPECT(countType(leaf,5,1)==2&&countType(leaf,4,1)==1&&countType(edge,5)==2);
+    EXPECT(leaf.lookup(outside.ip,out)&&out.metric==20&&leaf.ospfRouteName(out)=="O E2");
+    EXPECT(leaf.lookup(ip("172.20.9.9"),out)&&out.metric==20);
+    EXPECT(!leaf.lookup(ip("203.0.113.1"),out));
+    EXPECT(edge.lookup(host.ip,out)&&out.metric==3&&edge.ospfRouteName(out)=="O IA");
+    EXPECT(l.reaches(host,outside.ip)&&l.reaches(outside,host.ip));
+    edge.ospfMetric=30;edge.ospfMetricType=1;edge.addStaticRoute({},0,outside.ip);
+    edge.updateIgp('O');l.run(5*SEC);
+    EXPECT(leaf.lookup(outside.ip,out)&&out.metric==32&&leaf.ospfRouteName(out)=="O E1");
+    EXPECT(leaf.lookup(ip("203.0.113.1"),out)&&out.metric==32&&out.prefixLen()==0);
+    edge.staticRoutes.clear();edge.updateIgp('O');l.run(5*SEC);
+    EXPECT(countType(leaf,5,1)==1&&!leaf.lookup(ip("203.0.113.1"),out));
+    abr.stubAreas.insert(1);leaf.stubAreas.insert(1);abr.updateIgp('O');leaf.updateIgp('O');l.run(7*SEC);
+    EXPECT(countType(leaf,5,1)==0&&countType(leaf,4,1)==0&&countType(abr,5)==1);
+    EXPECT(leaf.lookup(outside.ip,out)&&out.metric==2&&out.prefixLen()==0&&leaf.ospfRouteName(out)=="O IA");
+    EXPECT(l.reaches(host,outside.ip));
+    abr.stubAreas.clear();leaf.stubAreas.clear();abr.updateIgp('O');leaf.updateIgp('O');l.run(5*SEC);
+    EXPECT(countType(leaf,5,1)==1&&countType(leaf,4,1)==1&&l.reaches(host,outside.ip));
+    l.cut(0,true);l.run(1*SEC);
+    EXPECT(!leaf.lookup(outside.ip,out)&&countType(leaf,4,1)==0);
+    l.cut(0,false);l.run(6*SEC);
+    EXPECT(l.reaches(host,outside.ip)&&countType(leaf,4,1)==1);
+    edge.ospfConnected=false;edge.updateIgp('O');l.run(4*SEC);
+    EXPECT(!leaf.lookup(outside.ip,out)&&countType(leaf,5,1)==0);
+}
+static void equalCost(){
+    Lab l;Router a,b,c,d;Host x,y;
+    l.router(a,{"10.1.0.1","10.2.0.1","10.10.0.1"});
+    l.router(b,{"10.1.0.2","10.3.0.1"});
+    l.router(c,{"10.2.0.2","10.4.0.1"});
+    l.router(d,{"10.3.0.2","10.4.0.2","10.20.0.1"});
+    l.pc(x,"10.10.0.8","10.10.0.1");l.pc(y,"10.20.0.8","10.20.0.1");
+    l.wire(a,0,b,0);l.wire(a,1,c,0);l.wire(b,1,d,0);l.wire(c,1,d,1);
+    l.wire(a,2,x,0);l.wire(d,2,y,0);
+    l.start({&a,&b,&c,&d});l.run(3*SEC);
+    for(auto r:{&a,&b,&c,&d})l.quiet(*r);
+    auto distribution=[&](){
+        std::set<Ipv4> hops;
+        for(int i=1;i<128;++i){
+            Ipv4 src(x.ip.v+i);Route rt,next;
+            EXPECT(a.lookup(y.ip,rt,true,src)&&a.lookup(y.ip,next,true,src)&&rt.nextHop==next.nextHop);
+            hops.insert(rt.nextHop);
+        }
+        return hops;
+    };
+    EXPECT(distribution()==std::set<Ipv4>({ip("10.1.0.2"),ip("10.2.0.2")}));
+    EXPECT(l.reaches(x,y.ip));
+    auto serial=a.ddSerial;
+    a.ospfPaths=1;a.updateIgp('O');l.run(150*MS);
+    EXPECT(distribution().size()==1&&a.ddSerial==serial);
+    a.ospfPaths=4;a.ifaces[0].cost=10;a.updateIgp('O');l.run(100*MS);
+    EXPECT(distribution()==std::set<Ipv4>({ip("10.2.0.2")})&&a.ddSerial==serial);
+    l.cut(3,true);l.run(200*MS);
+    Route out;EXPECT(a.lookup(y.ip,out)&&out.metric==12&&out.nextHop==ip("10.1.0.2"));
+    EXPECT(l.reaches(x,y.ip));
+    l.cut(3,false);l.run(600*MS);
+    EXPECT(a.lookup(y.ip,out)&&out.metric==3&&out.nextHop==ip("10.2.0.2"));
+    EXPECT(l.reaches(y,x.ip));
+}
+static void changingConfig(){
+    Lab l;Router a,b;Host x;
+    l.router(a,{"10.1.1.1","172.16.0.1"});l.router(b,{"10.1.1.2"});
+    l.pc(x,"172.16.0.2","172.16.0.1");
+    l.wire(a,0,b,0);l.wire(a,1,x,0);
+    b.ospfNetworks.push_back({ip("10.1.1.0"),ip("0.0.0.255"),27});
+    l.start({&a,&b});l.run(7*SEC);
+    EXPECT(b.areaFor(0,b.ospfNetworks)==27&&a.neighbors.empty()&&b.neighbors.empty());
+    b.ospfNetworks.pop_back();b.ifaces[0].deadInterval=8;b.updateIgp('O');l.run(5*SEC);
+    EXPECT(a.neighbors.empty()&&b.neighbors.empty());
+    b.ifaces[0].deadInterval=4;b.updateIgp('O');l.run(3*SEC);EXPECT(full(a,b)&&full(b,a));
+    a.passiveOspf.insert(0);a.updateIgp('O');l.run(6*SEC);EXPECT(a.neighbors.empty()&&b.neighbors.empty());
+    a.passiveOspf.clear();a.routerId=b.routerId;a.updateIgp('O');l.run(6*SEC);EXPECT(a.neighbors.empty()&&b.neighbors.empty());
+    a.routerId=ip("10.10.10.10");a.updateIgp('O');l.run(3*SEC);EXPECT(full(a,b)&&full(b,a));
+    b.ospfReset();b.refreshRoutingLinks();l.run(7*SEC);EXPECT(full(a,b)&&full(b,a));l.quiet(a);l.quiet(b);
+    a.ospfStatic=true;a.ospfDefault=1;a.updateIgp('O');l.run();
+    Route out;EXPECT(!b.lookup(ip("8.8.8.8"),out));
+    a.addStaticRoute({},0,x.ip);
+    for(int p:{16,20,24,32})a.addStaticRoute(ip("172.22.0.0"),p,x.ip);
+    l.run();
+    EXPECT(countType(b,5)==5);
+    EXPECT(b.lookup(ip("8.8.8.8"),out)&&out.prefixLen()==0);
+    EXPECT(b.lookup(ip("172.22.0.0"),out)&&out.prefixLen()==32);
+    EXPECT(b.lookup(ip("172.22.0.1"),out)&&out.prefixLen()==24);
+    EXPECT(b.lookup(ip("172.22.5.1"),out)&&out.prefixLen()==20);
+    EXPECT(b.lookup(ip("172.22.20.1"),out)&&out.prefixLen()==16);
+    auto seq=a.lsaSequence;l.run(10*SEC);EXPECT(a.lsaSequence==seq);
+    a.staticRoutes.clear();l.run();EXPECT(!b.lookup(ip("8.8.8.8"),out)&&countType(b,5)==0);
+    a.ospfDefault=2;a.updateIgp('O');l.run();
+    EXPECT(b.lookup(ip("8.8.8.8"),out)&&out.prefixLen()==0&&countType(b,5)==1);
+    a.clearOspfConfig();a.updateIgp('O');l.run(6*SEC);
+    EXPECT(a.neighbors.empty()&&a.database.empty()&&a.ospfDefault==0&&a.ospfPaths==4);
+    EXPECT(!b.lookup(ip("8.8.8.8"),out)&&b.neighbors.empty());
+    l.run(3605*SEC);EXPECT(countType(b,5)==0&&countType(b,1)==1);
+}
+static void largeDatabase(){
+    Lab l;Router a,b,c;Host x;
+    l.router(a,{"10.1.1.1","10.2.0.1","172.16.0.1"});l.router(b,{"10.1.1.2"});l.router(c,{"10.2.0.2"});
+    a.ospfNetworks.push_back({ip("10.2.0.0"),ip("0.0.0.255"),20});c.ospfNetworks[0].area=20;
+    l.pc(x,"172.16.0.2","172.16.0.1");l.wire(a,2,x,0);l.wire(a,0,b,0);l.wire(a,1,c,0);
+    a.ospfStatic=true;
+    for(int i=0;i<164;++i)a.addStaticRoute(Ipv4(0xc6120000u+(i<<8)),24,x.ip);
+    l.start({&a,&b,&c});l.run(8*SEC);
+    EXPECT(full(b,a)&&full(c,a)&&full(a,b)&&full(a,c,1));
+    EXPECT(countType(b,5)==164&&countType(c,5,20)==164);
+    EXPECT(a.ospfStats.sent[2]>=8&&b.ospfStats.sent[3]>=2);
+    for(auto& [key,lsa]:a.database){
+        auto [area,type,adv,id]=key;
+        if(!area&&type==5)EXPECT(a.database.at({20,5,adv,id}).raw==lsa.raw);
+    }
+    for(auto r:{&a,&b,&c})l.quiet(*r);
+    auto seq=a.lsaSequence;l.run(15*SEC);EXPECT(a.lsaSequence==seq);
+    Route rt;EXPECT(b.lookup(ip("198.18.163.6"),rt)&&rt.prefixLen()==24);
+    a.staticRoutes.clear();l.run(5*SEC);
+    EXPECT(!b.lookup(ip("198.18.163.6"),rt)&&countType(b,5)==0&&countType(c,5,20)==0);
+    for(auto r:{&a,&b,&c})l.quiet(*r);
+}
+static void aggregate(){
+    Lab l;Router abr,edge,leaf;Host host,other;
+    l.router(edge,{"10.1.0.1"});l.router(abr,{"10.1.0.2","10.2.0.1"});l.router(leaf,{"10.2.0.2","10.3.0.1","10.3.1.1"});
+    l.pc(host,"10.3.0.2","10.3.0.1");l.pc(other,"10.3.1.2","10.3.1.1");
+    l.wire(edge,0,abr,0);l.wire(abr,1,leaf,0);l.wire(leaf,1,host,0);l.wire(leaf,2,other,0);
+    abr.ospfNetworks.push_back({ip("10.2.0.0"),ip("0.0.0.255"),1});leaf.ospfNetworks.front().area=1;
+    leaf.ifaces[2].cost=7;
+    Router::OspfRange range{1,{ip("10.3.0.0").v,maskBits(16)}};
+    abr.ospfRanges[range]=true;abr.addStaticRoute({},0,ip("10.1.0.1"));
+    l.start({&edge,&abr,&leaf});l.run(3*SEC);
+    Route out;
+    EXPECT(edge.lookup(host.ip,out)&&out.metric==9&&out.prefixLen()==16);
+    EXPECT(abr.lookup(other.ip,out)&&out.metric==8&&out.prefixLen()==24);
+    EXPECT(abr.lookup(ip("8.8.8.8"),out)&&!abr.lookup(ip("10.3.2.1"),out));
+    l.cut(3,true);l.run();
+    EXPECT(edge.lookup(host.ip,out)&&out.metric==3&&out.prefixLen()==16);
+    abr.ospfRanges[range]=false;abr.updateIgp('O');l.run();
+    EXPECT(!edge.lookup(host.ip,out)&&abr.lookup(host.ip,out));
+    abr.ospfRanges.clear();abr.updateIgp('O');l.run();
+    EXPECT(edge.lookup(host.ip,out)&&out.prefixLen()==24&&abr.ospfDiscard.empty());
+}
+static void commands(){
+    Lab l;Router a,b;l.router(a,{"10.0.0.1","10.2.0.1"});
+    l.router(b,{"10.0.0.2","10.3.0.1"});l.wire(a,0,b,0);
+    Cli cli;setupRouterCli(cli,a);
+    auto config=[&](Cli& c,const std::string& data){
+        c.execute("enable");c.execute("conf t");
+        std::istringstream input(data);std::string line;
+        while(std::getline(input,line)){
+            auto result=c.execute(line);
+            EXPECT(result.empty()||result[0]!='%');
+            if(result.size()&&result.front()=='%')std::cerr<<line<<" => "<<result;
+        }
+        c.execute("end");
+    };
+    config(cli,"int Gi0/0\nip ospf network point-to-point\nip ospf priority 45\nip ospf cost 22\nexit\n"
+        "int Gi0/1\nip ospf dead-interval 240\nip ospf hello-interval 60\nip ospf retransmit-interval 15\nexit\n"
+        "router ospf 2\nnetwork 10.0.0.0 0.255.255.255 area 0\nnetwork 10.2.0.0 0.0.0.255 area 0.0.0.1\n"
+        "passive-interface Gi0/1\narea 1 stub\narea 1 range 10.2.0.0 255.255.0.0\n"
+        "area 255.255.255.255 range 10.4.0.0 255.255.0.0 not-advertise\nmaximum-paths 8\n"
+        "redistribute static subnets\nredistribute connected subnets\ndefault-information originate always\ndefault-metric 14 metric-type 1\n");
+    EXPECT(a.ifaces[0].cost==22&&a.ifaces[0].priority==45&&a.ifaces[0].ospfMode==2);
+    EXPECT(a.ifaces[1].deadInterval==240&&a.ifaces[1].helloInterval==60&&a.ifaces[1].retransmit==15);
+    EXPECT(a.stubAreas.count(1)&&a.ospfRanges.size()==2&&a.ospfPaths==8&&a.ospfDefault==2&&a.ospfMetricType==1);
+    auto cfg=routerConfig(a);
+    Router copy;l.router(copy,{"0.0.0.0","0.0.0.0"});copy.clearOspfConfig();Cli c;setupRouterCli(c,copy);config(c,cfg);
+    EXPECT(routerConfig(copy)==cfg);l.e.cancel(&copy);
+    l.start({&a,&b});l.run();
+    EXPECT(cli.execute("sh ip ospf").find("ECMP")!=std::string::npos);
+    EXPECT(cli.execute("sh ip ospf nei").find("Full/P2P")!=std::string::npos);
+    EXPECT(cli.execute("sh ip ospf int").find("Cost 22")!=std::string::npos);
+    EXPECT(cli.execute("sh ip ospf database external").find("AS External")!=std::string::npos);
+    cli.execute("clear ip ospf process");EXPECT(a.neighbors.empty());l.run(5*SEC);EXPECT(full(a,b));
+    cli.execute("conf t");cli.execute("router ospf 2");
+    for(auto line:{"area 0 stub","area 4294967296 stub","area 1 range 10.0.0.5 255.255.0.0","maximum-paths 17","default-metric 0","default-metric 20 metric-type 0"})
+        EXPECT(cli.execute(line).find('%')==0);
+    cli.execute("exit");cli.execute("int Gi0/0");
+    for(auto line:{"ip ospf hello-interval 65536","ip ospf dead-interval 1","ip ospf retransmit-interval 0","ip ospf cost 0","ip ospf priority 256"})
+        EXPECT(cli.execute(line).find('%')==0);
+    EXPECT(routerConfig(a)==cfg);
+    cli.execute("no ip ospf network");cli.execute("no ip ospf cost");cli.execute("exit");cli.execute("no router ospf 2");
+    EXPECT(!a.ospfId&&!a.ospfStatic&&!a.ospfDefault&&a.stubAreas.empty()&&a.ospfRanges.empty()&&!a.ifaces[0].ospfMode&&a.ifaces[0].cost==1);
+}
+int main(){
+    direct();lost();shared();areas();equalCost();changingConfig();largeDatabase();aggregate();commands();
+    std::cout<<checks<<" OSPF checks, "<<failures<<" failures\n";return failures?1:0;
+}

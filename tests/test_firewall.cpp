@@ -1,0 +1,84 @@
+#include "Bridge.h"
+#include <QCoreApplication>
+#include <QTemporaryDir>
+#include <iostream>
+
+int main(int argc,char** argv){
+    QCoreApplication app(argc,argv);
+    int checks=0,failures=0;
+#define EXPECT(expr) do{++checks;if(!(expr)){std::cerr<<"line "<<__LINE__<<": "<<#expr<<"\n";++failures;}}while(false)
+    Bridge b(nullptr,true);
+    EXPECT(b.example(-1));
+    for(auto type:{"server","server","firewall","server","pc"})b.add(type,0,0);
+    for(int id:{1,2,4,5}){
+        int n=id>3?id-1:id;
+        QString prefix="10.16."+QString::number(n)+".",port="Gi0/"+QString::number(n-1);
+        EXPECT(b.configure(id,{{"op","host"},{"ip",prefix+"2"},{"prefix",24},{"gateway",prefix+"1"}}));
+        EXPECT(b.configure(3,{{"op","port"},{"port",port},{"ip",prefix+"1"},{"prefix",24},{"up",true}}));
+        EXPECT(b.connectPorts(id,"",3,port,"auto",7)>0);
+        if(id!=5)EXPECT(b.configure(id,{{"op","services"},{"http",true},{"page","server "+QString::number(id)},{"dnsOn",true},{"zone","A portal.net "+prefix+"2"}}));
+    }
+    auto live=[&](){return b.firewallInfo(3);};
+    auto ping=[&](int from,int to){EXPECT(b.probe(from,to));b.advance(7*SEC);return num(b.probeStatus(),"received")==1;};
+    auto active=[&](){return num(live(),"total");};
+    auto send=[&](int from,QString target,int server){
+        b.browse(from,target);b.advance(10*SEC);
+        return b.webPage(from).contains("server "+QString::number(server));
+    };
+    EXPECT(flag(live(),"enabled")&&live()["rules"].toList().size()==3);
+    EXPECT(ping(1,2));EXPECT(!active()&&num(live(),"answers")==1);
+    EXPECT(!ping(2,1));EXPECT(num(live(),"blocked")>=1);
+    EXPECT(ping(1,4));EXPECT(!ping(4,1));EXPECT(!ping(5,1));
+    EXPECT(send(1,"10.16.2.2",2));EXPECT(active()>0);
+    EXPECT(!send(2,"10.16.1.2",1));
+    auto rules=live()["rules"].toList();
+    Map model{{"op","firewall"},{"zones",live()["zones"]},{"rules",rules},{"enabled",true}};
+    Map trial{{"from",fw::WAN+0},{"to",fw::DMZ+0},{"source","10.16.2.2"},{"target","10.16.3.2"},{"port",80},{"proto",6}};
+    EXPECT(!flag(b.firewallTest(3,trial),"allowed"));
+    auto publish=trial;publish["action"]=int(fw::Inspect);publish["source"]="";
+    rules.prepend(publish);model["rules"]=rules;
+    EXPECT(b.configure(3,model));
+    EXPECT(!active()&&!num(live(),"allowed"));
+    EXPECT(flag(b.firewallTest(3,trial),"allowed")&&flag(b.firewallTest(3,trial),"tracked"));
+    EXPECT(!active()&&!num(live(),"allowed"));
+    trial["port"]=81;EXPECT(!flag(b.firewallTest(3,trial),"allowed"));
+    trial["port"]=80;trial["target"]="10.16.3.9";EXPECT(!flag(b.firewallTest(3,trial),"allowed"));
+    EXPECT(send(2,"10.16.3.2",4));EXPECT(!ping(2,4));
+    EXPECT(num(live()["rules"].toList().value(0).toMap(),"hits")>3);
+    auto path=QTemporaryDir();auto u=QUrl::fromLocalFile(path.filePath("screen.ntt"));
+    EXPECT(b.save(u));EXPECT(b.open(u));EXPECT(!active());EXPECT(send(2,"10.16.3.2",4));
+    auto invalid=[&](QString key,QVariant value){
+        auto old=b.snapshot(),data=model,rule=publish;rule[key]=value;data["rules"]=List{rule};
+        EXPECT(!b.configure(3,data));EXPECT(old==b.snapshot());
+    };
+    invalid("from",42);invalid("to",0);invalid("port",65536);invalid("port",-1);
+    invalid("proto",1);invalid("action",4);invalid("target","bad address");invalid("source",true);
+    invalid("source","2001:db8::1");
+    auto data=model;data["zones"]=Map{{"abc",2}};EXPECT(!b.configure(3,data));
+    publish["action"]=int(fw::Drop);rules.prepend(publish);model["rules"]=rules;
+    EXPECT(b.configure(3,model));EXPECT(!send(2,"10.16.3.2",4));EXPECT(num(live(),"blocked")>0);
+    EXPECT(!live()["events"].toList().isEmpty());
+    EXPECT(b.configure(3,{{"op","firewall"},{"clear",true}}));EXPECT(live()["events"].toList().isEmpty());
+    b.undo(false);EXPECT(send(2,"10.16.3.2",4));
+    b.advance(10000*SEC);EXPECT(!active());
+    b.execute(3,"show ip route");EXPECT(!b.output(3).isEmpty());
+
+    fw::Screen screen;screen.defaults();
+    fw::Flow flow;flow.key={6,{fw::LAN,"10.0.0.1",50201},{fw::WAN,"192.0.2.1",443}};
+    auto hit=[&](uint8_t flags,uint32_t seq=0,uint32_t ack=0){
+        flow.flags=flags;flow.seq=seq;flow.ack=ack;
+        auto r=screen.decide(flow,0);screen.commit(r,0);return r.allow;
+    };
+    EXPECT(!hit(TCP_ACK));EXPECT(hit(TCP_SYN,123));
+    flow.key=flow.key.reverse();
+    EXPECT(!hit(TCP_SYN));EXPECT(!hit(TCP_SYN|TCP_ACK,42,123));EXPECT(hit(TCP_SYN|TCP_ACK,42,124));
+    flow.key=flow.key.reverse();EXPECT(!hit(TCP_ACK,124,44));EXPECT(hit(TCP_ACK,124,43));
+    EXPECT(screen.sessions.begin()->second.state==fw::Open);EXPECT(hit(TCP_RST|TCP_ACK));EXPECT(screen.sessions.empty());
+    flow.key.proto=17;EXPECT(hit(0));flow.key=flow.key.reverse();EXPECT(hit(0));++flow.key.src.port;
+    EXPECT(!hit(0));screen.expire(301*SEC);EXPECT(screen.sessions.empty());--flow.key.src.port;EXPECT(!hit(0));
+    flow.key={1,{fw::LAN,"10.0.0.1"},{fw::WAN,"192.0.2.1"},17};flow.type=8;EXPECT(hit(0));
+    flow.key=flow.key.reverse();EXPECT(!hit(0));flow.type=0;flow.key.query=18;EXPECT(!hit(0));
+    flow.key.query=17;EXPECT(hit(0));EXPECT(!hit(0));
+    std::cout<<checks<<" firewall checks, "<<failures<<" failures\n";
+    return failures?1:0;
+}

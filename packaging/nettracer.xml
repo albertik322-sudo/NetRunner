@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-nettracer">
+    <comment>NetRunner network</comment>
+    <comment xml:lang="ru">Проект NetRunner</comment>
+    <glob pattern="*.ntt"/>
+    <icon name="nettracer"/>
+  </mime-type>
+</mime-info>

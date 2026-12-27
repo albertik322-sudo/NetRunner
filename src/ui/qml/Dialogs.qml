@@ -1,0 +1,319 @@
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Layouts
+Popup {
+    id:sheet
+    required property var app
+    parent:Overlay.overlay;anchors.centerIn:parent
+    padding:0;modal:true;focus:true
+    closePolicy:kind==="updates"&&["downloading","installing"].includes(updater.state)?Popup.NoAutoClose:Popup.CloseOnEscape
+    property string kind:app.modal
+    property var titles:({"updates":updater.state==="downloading"?"Загружаем обновление":updater.state==="error"?"Обновление отложено":updater.available?"Доступна новая версия":"Обновления NetRunner","exchange":"Обмен на схеме","subnet":sim.practiceId===30?"Размер сети":"Граница подсети","letter":"Как компьютер находит соседа","arp":"Как работает ARP","gallery":"Готовые сети","welcome":"Знакомство с NetRunner","library":"Практикум","teacher":"Редактор заданий","connect":"Соединить устройства","title":"Название схемы","name":"Имя устройства","conflict":"Файл изменился на диске","confirm":"Сохранить изменения?","recovery":"Найдена резервная копия","packet":"Разбор кадра","config":"Конфигурация устройства","batch":"Выполнить команды","calc":"Расчёт подсети","note":app.pendingNote.w?"Область сети":"Заметка","settings":"Настройки редактора"})
+    property var story:kind==="letter"?body.item:null
+    property var walker:kind==="arp"?body.item:null
+    property var practice:kind==="library"?body.item:null
+    property var subnetLab:kind==="subnet"?body.item:null
+    property var exchangeStudy:kind==="exchange"?body.item:null
+    function reportStep(){
+        if(story)return story.page+1
+        if(walker)return walker.step+1
+        if(exchangeStudy)return exchangeStudy.pos+1
+        return 0
+    }
+    function reportSample(){return kind==="gallery"?body.item?.current?.key||"":""}
+    property bool wide:["exchange","subnet","letter","arp","teacher","library","packet","gallery"].includes(kind)
+    property bool tall:wide||kind==="config"||kind==="batch"
+    width:Math.min(app.viewWidth-60,kind==="welcome"?824:kind==="success"?518:kind==="updates"?530:wide?890:tall?690:490)
+    height:Math.min(app.viewHeight-50,kind==="welcome"?488:tall?700:Math.max(180,body.implicitHeight+(kind==="success"?58:96)))
+    background:Rectangle {color:Theme.paper;radius:9;border.color:Theme.edge}
+    Overlay.modal:Rectangle {color:"#730b1521"}
+    onClosed:{
+        app.study.calculator=""
+        if(!opened){
+            const updates=sheet.kind==="updates"
+            app.modal=""
+            if(updates)app.dismissUpdate()
+        }
+    }
+    contentItem:Item {
+        objectName:"dialogBody"
+        RowLayout{
+            anchors.left:parent.left;anchors.right:parent.right;anchors.margins:sheet.kind==="success"?10:22;height:sheet.kind==="success"?48:60;z:2
+            Txt {font.pixelSize:20;font.weight:Font.Bold;text:sheet.titles[sheet.kind]||"";Layout.fillWidth:true}
+            Btn {
+                symbol:"bug";objectName:"reportInDialog";help:"Сообщить о проблеме в этом окне  ·  Ctrl+F12"
+                visible:sheet.kind!=="success"&&!(sheet.kind==="updates"&&["downloading","installing","error","current"].includes(updater.state))
+                onClicked:app.reportProblem()
+            }
+            Btn {visible:sheet.kind!=="updates";symbol:"x";help:"Закрыть  ·  Esc";onClicked:app.closeModal()}
+        }
+        Rule {y:60;visible:sheet.kind!=="success"}
+        Loader {
+            id:body;x:24;y:sheet.kind==="success"?30:76;width:parent.width-48
+            height:sheet.tall||sheet.kind==="welcome"?parent.height-96:implicitHeight
+            sourceComponent:({
+                "success":successSheet,"updates":updateSheet,"exchange":exchange,"subnet":subnet,"letter":letter,"arp":walk,"gallery":gallery,"welcome":welcome,"library":library,"teacher":teacher,"packet":packet,"calc":calculator,
+                "conflict":conflict,"confirm":confirm,"recovery":recovery,"note":rename,"title":rename,"name":rename,
+                "settings":preferences,"connect":connectPorts,"config":running,"batch":running
+            })[sheet.kind]||null
+        }
+    }
+    Component {id:successSheet;LessonSuccess {app:sheet.app}}
+    Component {id:updateSheet;UpdateSheet{app:sheet.app}}
+    Component {id:exchange;TrafficLesson {app:sheet.app}}
+    Component {id:subnet;SubnetLab {app:sheet.app}}
+    Component {id:letter;ArpStory {app:sheet.app}}
+    Component {id:walk;ArpWalk {app:sheet.app}}
+    Component {
+        id:conflict
+        Column {
+            spacing:18
+            Para {text:"В другом окне или другой программе сохранили новую версию схемы. Ваши правки остались здесь. Сохраните их в отдельном файле, чтобы оставить обе версии."}
+            RowLayout {
+                width:parent.width
+                Item {Layout.fillWidth:true}
+                Btn {objectName:"conflictStay";text:"Остаться";onClicked:{app.action=null;app.closeModal()}}
+                Btn {objectName:"conflictCopy";text:"Сохранить копию";primary:true;onClicked:{app.closeModal();app.saveAs(app.fileAction,true)}}
+            }
+        }
+    }
+    Component {
+        id:confirm
+        Column {
+            spacing:18
+            Para {
+                text:sim.practiceId&&!sim.path
+                    ?"Не удалось обновить черновик «"+sim.title+"». Возможно, работа открыта в другом окне. Сохраните свою схему отдельным файлом, чтобы не потерять изменения."
+                    :"В схеме «"+sim.title+"» есть несохранённые изменения. Если продолжить без сохранения, они будут потеряны."
+            }
+            RowLayout {
+                width:parent.width
+                Btn {text:"Не сохранять";danger:true;onClicked:app.proceed()}
+                Item {Layout.fillWidth:true}
+                Btn {text:"Отмена";onClicked:{app.action=null;app.closeModal()}}
+                Btn {text:"Сохранить";primary:true;onClicked:app.saveFirst()}
+            }
+        }
+    }
+    Component {
+        id:recovery
+        Column {
+            spacing:18
+            Para {text:"В прошлый раз редактор закрылся с несохранёнными изменениями. Открыть последнюю автоматически сохранённую схему?"}
+            RowLayout {
+                width:parent.width
+                Btn {text:"Удалить копию";danger:true;onClicked:if(sim.resolveRecovery(false))app.closeModal()}
+                Item {Layout.fillWidth:true}
+                Btn {text:"Восстановить";primary:true;onClicked:if(sim.resolveRecovery(true))app.closeModal()}
+            }
+        }
+    }
+    Component {
+        id:rename
+        Column {
+            spacing:14
+            Field {
+                id:entry;width:parent.width
+                text:sheet.kind==="name"?app.info.name||"":sheet.kind==="title"?sim.title:""
+                placeholderText:sheet.kind==="note"?"Например, Сеть бухгалтерии":"Название"
+                maximumLength:sheet.kind==="name"?31:sheet.kind==="title"?120:300
+                Component.onCompleted:{forceActiveFocus();selectAll()}
+                onAccepted:accept.clicked()
+            }
+            Para {visible:sheet.kind==="name";text:"Допустимы буквы, цифры, дефис, точка и подчёркивание."}
+            Btn {
+                id:accept;anchors.right:parent.right;text:sheet.kind==="note"?"Добавить":"Сохранить";primary:true;enabled:!!entry.text.trim()
+                onClicked:{
+                    if(!enabled)return
+                    if(sheet.kind==="note"){
+                        let n=app.pendingNote
+                        let id=sim.annotate(entry.text,n.x,n.y,n.w,n.h)
+                        if(id>0){uiAudio.play("plug");app.cancelTool();app.select(id);app.closeModal()}
+                    }else if(sim.configure(app.selected,{op:sheet.kind,title:entry.text,name:entry.text}))app.closeModal()
+                }
+            }
+        }
+    }
+    Component {
+        id:preferences
+        Column {
+            spacing:7
+            RowLayout {
+                width:parent.width
+                Txt {text:"Масштаб интерфейса";strong:true;Layout.fillWidth:true}
+                Choice {
+                    id:displayScale;objectName:"interfaceScale"
+                    readonly property var options:[80,90,100,110,125,140,150,160]
+                    model:options.map(n=>n+" %")
+                    Layout.preferredWidth:108
+                    currentIndex:options.indexOf(app.requestedPercent)
+                    help:"Размер текста, кнопок и панелей. Масштаб самой схемы меняется колесом мыши."
+                    onActivated:app.setPercent(options[currentIndex])
+                }
+                Btn {symbol:"arrow-counter-clockwise";help:"Вернуть масштаб 100 %";onClicked:app.setPercent(100)}
+            }
+            Para {
+                small:true
+                text:Math.round(app.uiScale*100)<app.requestedPercent?"В этом окне помещается "+Math.round(app.uiScale*100)+" %. Разверните окно или нажмите F11. Выбранный масштаб сохранится.":"Нажмите F11 для полного экрана. Колесо мыши меняет масштаб схемы."
+            }
+            Rule {}
+            RowLayout {
+                visible:uiAudio.supported
+                width:parent.width;spacing:10
+                Check {objectName:"soundEnabled";sound:"";text:"Звуки интерфейса";checked:app.sounds;onClicked:{app.setSound(checked,app.volume||32);if(checked)uiAudio.play("preview")}}
+                Slider {
+                    id:loudness;objectName:"soundLevel";Layout.fillWidth:true
+                    from:0;to:100;stepSize:1;value:app.volume;enabled:app.sounds
+                    Accessible.name:"Громкость звуков интерфейса"
+                    onMoved:app.setSound(true,value)
+                    onPressedChanged:if(!pressed&&enabled)uiAudio.play("preview")
+                    background:Rectangle{
+                        x:loudness.leftPadding;y:Math.round((loudness.height-height)/2)
+                        width:loudness.availableWidth;height:4;radius:2;color:Theme.edge
+                        Rectangle {width:parent.width*loudness.visualPosition;height:parent.height;radius:2;color:loudness.enabled?Theme.action:Theme.sub}
+                    }
+                    handle:Rectangle{
+                        x:loudness.leftPadding+loudness.visualPosition*(loudness.availableWidth-width);y:Math.round((loudness.height-height)/2)
+                        width:16;height:16;radius:8;color:loudness.enabled?Theme.action:Theme.sub;border.width:loudness.visualFocus?2:0;border.color:Theme.ink
+                    }
+                }
+                Txt {text:app.sounds?app.volume+" %":"Выкл.";Layout.preferredWidth:47;horizontalAlignment:Text.AlignRight;muted:true;small:true}
+                Btn {objectName:"soundPreview";sound:"";compact:true;enabled:app.sounds&&app.volume>0;symbol:enabled?"speaker-high":"speaker-slash";help:"Прослушать по очереди компьютер, маршрутизатор, кабель, установку и завершение задания";onClicked:uiAudio.play("preview")}
+            }
+            Check {objectName:"startFullscreen";text:"Запускать на весь экран";checked:app.startFullscreen;onClicked:app.preferFullscreen(checked);help:"При следующем открытии скрыть рамку окна и панель задач. F11 вернёт их на место."}
+            Check {text:"Полная панель инструментов";checked:app.fullPanel;onClicked:{app.fullPanel=checked;app.remember()}}
+            Check {text:"Стартовое окно при запуске";checked:app.showWelcome;onClicked:app.allowWelcome(checked)}
+            Check {text:"Пояснять термины при наведении";checked:Theme.definitions;onClicked:{Theme.definitions=checked;app.remember()}}
+            Check {objectName:"darkToggle";text:"Тёмная тема";checked:Theme.dark;onClicked:app.toggleTheme()}
+            RowLayout {
+                width:parent.width;spacing:28
+                Check {text:"Показывать сетку";checked:app.board.grid;onClicked:{app.board.grid=checked;app.remember()}}
+                Check {
+                    objectName:"showNetCat";text:"NetCat на схеме";checked:app.showCat
+                    help:"Пиксельный кот гуляет по свободному месту на схеме. При разборе пакетов и измерении Wi-Fi он прячется."
+                    onClicked:app.setCat(checked)
+                }
+                Item {Layout.fillWidth:true}
+            }
+            Check {text:"Привязывать устройства к сетке";checked:app.board.snap;onClicked:{app.board.snap=checked;app.remember()}}
+            Check {text:"Анимация пакетов и интерфейса";objectName:"motionToggle";checked:Theme.motion;onClicked:{Theme.motion=checked;app.remember()}}
+            Rule {}
+            RowLayout {
+                visible:updater.enabled;spacing:5;width:parent.width
+                Check {
+                    objectName:"autoUpdates";text:"Проверять обновления при запуске"
+                    checked:updater.automatic;onClicked:updater.automatic=checked
+                    help:"Проверка идёт в фоне. Для работы без интернета менять эту настройку не нужно."
+                }
+                Item {Layout.fillWidth:true}
+                Btn {
+                    objectName:"checkUpdates";compact:true;outline:true;symbol:"download-simple"
+                    text:updater.available?"Обновить":"Проверить";help:"Проверить обновления NetRunner"
+                    onClicked:app.showUpdates()
+                }
+            }
+            RowLayout {
+                width:parent.width;spacing:4
+                Txt {
+                    small:true;muted:true;Layout.fillWidth:true;elide:Text.ElideRight
+                    text:"NetRunner "+Qt.application.version+(incident.deferred||updater.failureStage?"":" · Автосохранение каждые 15 секунд при наличии изменений.")
+                }
+                Btn {
+                    objectName:"lastUpdateIssue";visible:!!updater.failureStage;symbol:"bug";compact:true;fg:Theme.accent
+                    text:"Сообщить о сбое";help:"Последний сбой обновления в этом сеансе. Можно открыть отчёт, даже если сеть уже заработала."
+                    onClicked:app.reportUpdate(false)
+                }
+                Btn {
+                    objectName:"pendingUpdateIssue";visible:incident.deferred;symbol:"clock";outline:true;compact:true
+                    text:"Отложенный отчёт";help:"Просмотреть, отправить или удалить отложенный отчёт об обновлении"
+                    onClicked:app.reportUpdate(true)
+                }
+            }
+        }
+    }
+    Component {
+        id:connectPorts
+        Column {
+            id:conn;spacing:12
+            property var a:sim.info(app.pendingCable.a||0)
+            property var b:sim.info(app.pendingCable.b||0)
+            function free(device){return (device.ports||[]).filter(p=>!p.sub&&!p.used&&!p.radio).map(p=>p.name)}
+            Txt {text:(conn.a.name||"")+" → "+(conn.b.name||"");strong:true;elide:Text.ElideRight;width:parent.width}
+            RowLayout{
+                width:parent.width
+                Choice {id:pa;model:conn.free(conn.a);currentIndex:Math.max(0,model.indexOf(app.pendingCable.pa));Layout.fillWidth:true}
+                Glyph {symbol:"plugs-connected";ink:Theme.sub}
+                Choice {id:pb;model:conn.free(conn.b);currentIndex:Math.max(0,model.indexOf(app.pendingCable.pb));Layout.fillWidth:true}
+            }
+            Para {text:"Показаны только свободные физические порты. Длина кабеля влияет на задержку распространения."}
+            RowLayout {
+                width:parent.width
+                Txt {text:"Длина, м";Layout.fillWidth:true}
+                Field {id:distance;text:"5";Layout.preferredWidth:110}
+            }
+            Btn {sound:"";text:"Подключить";symbol:"plugs";primary:true;enabled:pa.count>0&&pb.count>0;anchors.right:parent.right
+                onClicked:{
+                    let n=Number(distance.text.replace(",","."))
+                    if(!(n>=1&&n<=100)){app.message("Введите длину от 1 до 100 м.",true);return}
+                    let id=sim.connectPorts(conn.a.id,pa.currentText,conn.b.id,pb.currentText,app.cableType==="manual"?"auto":app.cableType,n)
+                    if(id>0){uiAudio.play("plug");app.cancelTool();app.select(id);app.closeModal()}
+                }
+            }
+        }
+    }
+    Component {
+        id:running
+        ColumnLayout {
+            spacing:12
+            property bool batch:sheet.kind==="batch"
+            Para {Layout.fillWidth:true;text:parent.batch?"Введите команды по одной на строку. Они выполнятся в текущем режиме консоли.":"Полная конфигурация "+(app.info.name||"")+". Применение заменит настройки этого устройства и перезапустит симуляцию. Для частичных изменений используйте CLI."}
+            Memo {id:commands;mono:true;Layout.fillWidth:true;Layout.fillHeight:true;text:parent.batch?"":sim.config(app.selected)}
+            RowLayout {
+                Layout.fillWidth:true
+                Btn {text:"Экспорт в TXT";symbol:"export";visible:sheet.kind==="config";onClicked:app.saveAs("txt")}
+                Item {Layout.fillWidth:true}
+                Btn {text:"Отмена";onClicked:app.closeModal()}
+                Btn {text:sheet.kind==="batch"?"Выполнить":"Применить";primary:true;enabled:commands.text.trim().length>0;onClicked:{
+                    if(sheet.kind==="batch"){sim.execute(app.selected,commands.text);app.closeModal()}
+                    else if(sim.configure(app.selected,{op:"config",text:commands.text}))app.closeModal()
+                }}
+            }
+        }
+    }
+    Component {
+        id:calculator
+        Column {
+            spacing:12
+            property var calc:sim.calculate(ip.text,prefix.text)
+            RowLayout {
+                width:parent.width
+                Column {Layout.fillWidth:true;spacing:5
+                    Txt {text:"IPv4";small:true;strong:true}
+                    Field {id:ip;text:app.study.calculator.split("/")[0]||"192.168.10.11";width:parent.width}
+                }
+                Column {Layout.fillWidth:true;spacing:5
+                    Txt {text:"Префикс или маска";small:true;strong:true}
+                    Field {id:prefix;text:app.study.calculator.split("/")[1]||"24";width:parent.width}
+                }
+            }
+            Rule {}
+            Para {text:parent.calc.error||"";visible:text!=="";color:Theme.red}
+            Repeater {
+                model:parent.calc.error?[]:[["Сеть","network"],["Маска","mask"],["Обратная маска","wild"],["Первый адрес","first"],["Последний адрес","last"],["Broadcast","broadcast"],["Доступно адресов","hosts"]]
+                delegate:RowLayout {
+                    required property var modelData
+                    width:parent.width
+                    Txt {text:modelData[0];muted:true;Layout.fillWidth:true}
+                    Txt {text:parent.parent.calc[modelData[1]]||"";mono:true}
+                }
+            }
+            Para {text:"В /31 оба адреса допустимы для соединения точка-точка. Префикс /32 обозначает один узел."}
+        }
+    }
+    Component {id:welcome;Welcome {app:sheet.app}}
+    Component {id:gallery;Gallery {app:sheet.app}}
+    Component {id:library;Practice {app:sheet.app}}
+    Component {id:packet;PacketView {app:sheet.app}}
+
+    Component {id:teacher;Teacher {app:sheet.app}}
+}
