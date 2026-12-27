@@ -14,15 +14,33 @@ def check(folder, version):
     entries = {p.relative_to(root).as_posix():digest(p.read_bytes()) for p in root.rglob('*') if p.is_file()}
     assert 'NetRunner.exe' in entries and 'platforms/qwindows.dll' in entries
     with ZipFile(folder / f'NetRunner-{version}-Portable-x64.zip') as archive:
-        zipped = {name.removeprefix('NetRunner/'):digest(archive.read(name)) for name in archive.namelist() if not name.endswith('/')}
+        names = [name for name in archive.namelist() if not name.endswith('/')]
+        assert all(name.startswith('NetRunner/') for name in names)
+        assert len({name.casefold() for name in names}) == len(names), 'Duplicate portable path'
+        zipped = {name.removeprefix('NetRunner/'):digest(archive.read(name)) for name in names}
     assert zipped == entries, 'The portable archive differs from the app tree'
     setup = InnoArchive(bytearray((folder / f'NetRunner-{version}-Setup-x64.exe').read_bytes()))
     # Claim the complete solid stream before decoding the first file.
     unpackers = [(f, setup.extractor(f)) for f in setup.files]
-    installed = {f.path.removeprefix('data/{app}/'):digest(setup.check_file(f, extract())) for f, extract in unpackers}
-    # Inno may deduplicate the conditional copy used for old shortcuts.
-    if 'NetTracer.exe' in installed:
-        assert installed.pop('NetTracer.exe') == entries['NetRunner.exe'], 'Unexpected legacy executable'
+    # Inno can use a single data location for multiple destinations. Its
+    # last destination is the legacy shortcut alias. Verify the complete
+    # installation table so the unconditional NetRunner entry is required.
+    contents = [digest(setup.check_file(f, extract())) for f, extract in unpackers]
+    installed = {}
+    locations = set()
+    for entry in setup.setup_info.Files:
+        if entry.Type.name == 'UninstExe':
+            continue
+        assert entry.Type.name == 'UserFile' and not entry.external and not entry.Source
+        path = entry.Destination.replace('\\', '/')
+        assert path.startswith('{app}/'), 'Unexpected installer target'
+        path = path.removeprefix('{app}/')
+        assert path not in installed and 0 <= entry.Location < len(contents)
+        assert entry.Condition.Check == ('HasLegacyExe' if path == 'NetTracer.exe' else ''), path
+        installed[path] = contents[entry.Location]
+        locations.add(entry.Location)
+    assert locations == set(range(len(contents))), 'Unreferenced installer content'
+    assert installed.pop('NetTracer.exe') == entries['NetRunner.exe'], 'Unexpected legacy executable'
     assert installed == entries, 'The installer differs from the app tree'
     print(f'{len(entries)} files match the app tree in both the installer and portable archive.')
 
