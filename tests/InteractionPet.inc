@@ -44,12 +44,31 @@ if(QCoreApplication::arguments().contains("--pet-check")){
     expect(unobstructed,"never hide a computer");
     expect(seen.contains("sit")&&seen.contains("walk")&&seen.contains("listen")&&
            seen.contains("sleep")&&seen.contains("stretch"),"idle animation variety");
-    // A hit in an empty corner falls through, just like unused canvas.
-    auto corner=cat->mapToScene(QPointF(1,1));
-    auto initialPan=board->property("panX").toReal();
-    drag(corner,corner+QPointF(28,0)*workspace->scale());settle(170);
+    // A free corner and a corner over a wire have different targets. Do not
+    // assume a particular end point after the long walk at different UI scales.
+    if(b->links().isEmpty())return 7;
+    const auto cableId=num(b->links().first().toMap(),"id");
+    const auto wireName="wire"+QString::number(cableId);
+    auto wire=item(wireName);
+    if(!wire)return 7;
+    const auto mid=wire->mapToItem(board,wire->boundingRect().center());
+    QMetaObject::invokeMethod(cat,"start",Qt::DirectConnection,Q_ARG(QVariant,QVariant("sit")));
+    cat->setProperty("cx",mid.x()+cat->width()*.5-1);
+    cat->setProperty("cy",mid.y()+cat->height()*.5-1);
+    auto onCable=cat->mapToScene(QPointF(1,1));
+    auto onCanvas=cat->mapToScene(QPointF(1,cat->height()-1));
+    expect(inside(cat)&&wire->contains(wire->mapFromScene(onCable))&&
+           !wire->contains(wire->mapFromScene(onCanvas)),"separate wire and canvas hits");
+    const auto initialPan=board->property("panX").toReal();
+    clickAt(onCable);
+    expect(prop("pane")=="wire"&&w->property("selected").toInt()==cableId&&pose()=="sit"&&
+           initialPan==board->property("panX").toReal(),"transparent corner selects cable");
+    QMetaObject::invokeMethod(w,"clearPick",Qt::DirectConnection);
+    drag(onCanvas,onCanvas+QPointF(28,0)*workspace->scale());settle(170);
     expect(board->property("panX").toReal()>initialPan+15&&pose()!="held","transparent corner pans canvas");
-    board->setProperty("panX",initialPan);settle(175);
+    board->setProperty("panX",initialPan);
+    cat->setProperty("cx",x+cat->width()*.5);cat->setProperty("cy",y+cat->height()*.5);
+    settle(175);
     QPointF p=center("grabNetCat");
     auto panX=board->property("panX").toReal(),panY=board->property("panY").toReal();
     auto dest=board->mapToScene(QPointF(board->width()*.66,board->height()*.09));
