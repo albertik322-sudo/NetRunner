@@ -57,18 +57,20 @@ void Router::installLease(int i,Ipv4 ip,int prefix,bool sync){
     if(changed){
         // Never allow stale data awaiting ARP to cross onto a new access
         // network. A just-sent RELEASE can still be waiting for its MAC.
-        std::map<Ipv4,bool> resolving;
+        decltype(port.arpPending) resolving;
         for(auto it=waiters.begin();it!=waiters.end();){
             if(it->ifIndex!=i){++it;continue;}
             if(!ip.v&&lease.released&&it->etherType==ETH_IPV4&&it->pkt.size()>=28&&
                it->pkt[9]==PROTO_UDP&&rd16(it->pkt.data()+20)==68&&rd16(it->pkt.data()+22)==67){
                 auto d=DhcpPkt::parse(it->pkt.data()+28,it->pkt.size()-28);
-                if(d&&d->msgType()==DHCP_RELEASE){
-                    resolving[it->nextHop]=true;++it;continue;
+                auto pending=port.arpPending.find(it->nextHop);
+                if(d&&d->msgType()==DHCP_RELEASE&&pending!=port.arpPending.end()){
+                    resolving.insert(*pending);++it;continue;
                 }
             }
             it=waiters.erase(it);
         }
+        port.arp.clear();
         assignIp(i,ip,prefix);
         port.arpPending=std::move(resolving);
     }

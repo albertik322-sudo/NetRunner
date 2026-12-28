@@ -40,9 +40,50 @@ if(QCoreApplication::arguments().contains("--air-check")){
     expect(prop("pane")=="meter"&&graph->property("locked").toBool(),"guide pins a receiver");
     expect(item("signalScope")&&item("airSource")&&item("powerMark4"),"scope and selected station");
     expect(graph->property("receiverId").toInt()==3&&number("id")==2&&number("frequency")==2437,"real laptop and AP");
-    expect(qAbs(number("sinr")-8.3)<.1&&flag(sample(),"available"),"partially overlapping channels");
+    expect(qAbs(number("sinr")-8.19)<.05&&flag(sample(),"available"),"partially overlapping channels");
     expect(number("receiver")==3&&!item("clientHint")&&value("radioState","text").toString()=="Есть радиосвязь","radio status and current receiver");
     expect(ready(),"initial field finishes");
+    {
+        click("fieldWaves");settle();click("fieldRelief");settle(300);
+        auto scene=item("waveSurface");
+        expect(scene&&graph->property("relief").toBool(),"field relief opens from waves");
+        if(scene){
+            const auto pitch=scene->property("pitch").toReal();
+            const auto yaw=scene->property("yaw").toReal();
+            auto at=scene->mapToScene({scene->width()*.5,scene->height()*.5});
+            drag(at,at+QPointF(50,35));settle();
+            expect(scene->property("pitch").toReal()!=pitch&&scene->property("yaw").toReal()!=yaw,"turn projected field");
+            click("surfacePause");settle();
+            expect(scene->property("hold").toBool(),"pause the surface without modifying the simulation");
+            click("surfaceReset");settle();
+            expect(scene->property("pitch").toReal()==pitch&&scene->property("yaw").toReal()==yaw,"restore viewpoint");
+            click("surfaceScale");settle(120);
+            for(int i=0;i<80&&!scene->property("ready").toBool();++i)settle(90);
+            expect(scene->property("ready").toBool()&&graph->property("naturalScale").toBool(),
+                   "physical field patch loaded");
+            expect(qAbs(scene->property("waveCm").toDouble()-12.3025)<.004,
+                   "actual wavelength in centimetres");
+            // A submillimetre shift of a reflector affects the carrier phase.
+            const auto baseKey=value("field2","sourceKey").toString();
+            const auto originalWall=graph->property("editedWall");
+            auto panel=b->walls().value(0).toMap();
+            panel["x"]=panel.value("x").toDouble()+.002;
+            graph->setProperty("editedWall",panel);
+            expect(!baseKey.isEmpty()&&baseKey!=value("field2","sourceKey").toString(),
+                   "close-up retains fractional wall positions");
+            graph->setProperty("editedWall",originalWall);
+            expect(value("field2","sourceKey").toString()==baseKey,"restore the original field");
+            click("surfaceReflections");settle();
+            expect(!graph->property("showEchoes").toBool()&&qAbs(number("sinr")-8.19)<.05,
+                   "hiding reflected waves leaves the radio calculation unchanged");
+            click("surfaceReflections");settle();
+            key(Qt::Key_Escape,"");settle();
+            expect(!item("waveSurface")&&prop("pane")=="meter"&&!graph->property("naturalScale").toBool(),
+                   "return to meter with Esc");
+        }
+        expect(qAbs(number("sinr")-8.19)<.05&&graph->property("receiverId").toInt()==3,"relief preserves measurement");
+        click("openAir");settle(180);
+    }
     {
         const double originalZoom=graph->property("zoom").toDouble();
         const double distance=number("metres"),power=number("totalLevel");
@@ -94,7 +135,61 @@ if(QCoreApplication::arguments().contains("--air-check")){
     if(!value("field2","software").toBool())expect(value("field2","sourceKey")==url,"GPU power change reuses geometry");
     click("meterPage1");settle();
     expect(item("fadeChart")&&item("firstZone")&&item("backToAir"),"real paths with preview retained");
+    {
+        const auto before=number("metres"),power=number("totalLevel");
+        expect(item("meterStorey")&&number("rxStorey")==1&&number("slabs")==0,"follow laptop floor by default");
+        choose("meterStorey",2);
+        expect(number("txStorey")==1&&number("rxStorey")==2&&number("slabs")==1&&number("rise")==3,
+               "second floor crosses one slab");
+        expect(qAbs(number("metres")-std::hypot(before,3.))<.001&&number("slabLoss")>0&&number("totalLevel")<power,
+               "vertical separation affects the actual trace");
+        expect(ready()&&b->snapshot()==initial,"changing the measurement floor never moves the devices");
+        choose("meterStorey",0);
+        expect(number("rxStorey")==1&&!number("slabs")&&number("totalLevel")==power&&b->snapshot()==initial,
+               "automatic floor restores the original measurement and preserves the preview");
+    }
     click("fresnelSwitch");expect(!item("firstZone"),"hide zone");click("fresnelSwitch");
+    {
+        const auto before=value("field2","sourceKey");
+        const auto position=[&]{return graph->property("pulseMetres").toDouble();};
+        const auto direct=number("metres");
+        click("pulseMode");settle(160);
+        expect(graph->property("pulseActive").toBool()&&item("pulseScrub")&&!item("firstZone")&&ready(),
+               "timing atlas in paths view");
+        const auto timed=value("field2","sourceKey");
+        expect(timed!=before,"timing layer separate from normal coverage");
+        click("pulseFromStart");settle(100);
+        expect(position()==0&&value("pulseArrival","text").toString()=="Сигнал в пути","rewind pulse");
+        click("pulseNext");
+        expect(qAbs(position()-direct)<1.e-6&&value("pulseArrival","text").toString()=="Прямой луч"&&
+               value("pulseTime","text").toString().startsWith("93,"),"direct arrival at 28 metres");
+        click("pulseNext");
+        expect(position()>direct&&value("pulseArrival","text").toString().startsWith("Отражение"),
+               "next path arrives later");
+        click("pulsePrev");expect(qAbs(position()-direct)<1.e-6,"previous arrival");
+        click("pulseFromStart");click("pulsePlay");settle(220);click("pulsePlay");
+        const auto paused=position();settle(150);
+        expect(paused>0&&paused<direct&&position()==paused,"pause holds the displayed travel distance");
+        if(auto scrub=item("pulseScrub")){
+            center("pulseScrub");
+            auto at=[&](double v){return scrub->mapToScene({9.+(scrub->width()-18.)*v,scrub->height()*.5});};
+            drag(at(paused/scrub->property("to").toDouble()),at(.64));
+            expect(qAbs(position()/scrub->property("to").toDouble()-.64)<.02,"scrub impulse");
+            const auto time=position();
+            key(Qt::Key_Right,"");settle(50);
+            expect(position()>time,"step through time with keyboard");
+        }
+        expect(value("field2","sourceKey")==timed&&ready()&&b->snapshot()==initial,
+               "scrubbing never retraces the field or changes any station");
+        if(QCoreApplication::arguments().contains("--air-images")&&allowedDisplay&&
+           w->screen()==startingScreen&&startingScreen->availableGeometry().contains(w->geometry())){
+            QDir().mkpath(".work/netcat");
+            expect(w->grabWindow().save(".work/netcat/pulse-"+QString::number(w->width())+".png"),"capture timed field");
+        }
+        click("pulseMode");settle(120);
+        expect(!graph->property("pulseActive").toBool()&&item("firstZone")&&ready()&&
+               value("field2","sourceKey")==before,"restore the live field");
+    }
     click("backToAir");expect(item("powerMark4")&&value("airPower","value").toDouble()==23,"controller survives review");
     click("airSeparate");
     expect(number("sinr")>40.&&number("background")==floor&&!flag(sample(),"hasInterference"),"separate bands");

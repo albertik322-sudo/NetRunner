@@ -49,8 +49,10 @@ static void routing(bool ospf,bool multi){
         auto text=c.execute("sh run");Router copy;lab.router(copy,"0.0.0.0","0.0.0.0");Cli restored;setupRouterCli(restored,copy);
         config(restored,text);EXPECT(routerConfig(copy)==text);lab.e.cancel(&copy);
     }
-    lab.e.runUntil(4*SEC,100000);
-    EXPECT(lab.e.now()==4*SEC);
+    // OSPF needs the post-adjacency Router-LSA, then an ABR summary.
+    const Ns settle=(ospf?12:4)*SEC;
+    lab.e.runUntil(settle,100000);
+    EXPECT(lab.e.now()==settle);
     if(ospf){EXPECT(m.neighbors.size()==2);EXPECT(m.database.size()>=3);}
     EXPECT(!l.learned.empty());EXPECT(!r.learned.empty());
     EXPECT(lab.reaches(a,b.ip));EXPECT(lab.reaches(b,a.ip));
@@ -110,7 +112,34 @@ static void tree(){
     }
     EXPECT(blocked==1);
 }
+static void interfaceArp(){
+    Lab lab;Host a,b;Router r;
+    lab.pc(a,"10.1.0.10");lab.pc(b,"10.2.0.10");
+    lab.router(r,"10.1.0.1","10.2.0.1");
+    lab.wire(r,0,a,0);lab.wire(r,1,b,0);
+    r.arpResolve(0,a.ip);r.arpResolve(1,b.ip);
+    lab.e.runUntil(20*MS);
+    EXPECT(r.ifaces[0].arp.count(a.ip)&&r.ifaces[1].arp.count(b.ip));
+    const auto x=ip("10.1.0.90"),y=ip("10.2.0.90");
+    r.ipOut(0,x,{});r.ipOut(1,y,{});
+    lab.e.runUntil(500*MS);
+    EXPECT(r.waiters.size()==2);
+    r.ports[0]->up=false;r.carrierChange();
+    EXPECT(r.ifaces[0].arp.empty()&&r.ifaces[0].arpPending.empty());
+    EXPECT(r.ifaces[1].arp.count(b.ip)&&r.ifaces[1].arpPending.count(y));
+    EXPECT(r.waiters.size()==1&&r.waiters.front().ifIndex==1);
+    r.ports[0]->up=true;r.carrierChange();
+    EXPECT(r.ifaces[1].arp.count(b.ip));
+    r.ipOut(0,x,{});
+    // An old timeout must not cancel a new probe for the same address.
+    lab.e.runUntil(3200*MS);
+    EXPECT(!r.ifaces[1].arpPending.count(y)&&r.ifaces[0].arpPending.count(x));
+    EXPECT(r.waiters.size()==1&&r.waiters.front().ifIndex==0);
+    lab.e.runUntil(3600*MS);
+    EXPECT(r.waiters.empty()&&r.ifaces[0].arpPending.empty());
+}
 int main(){
+    interfaceArp();
     Engine e;uint32_t ep=0;bool ran=false;
     e.scheduleWithEpoch(1,&ep,0,[]{});++ep;e.schedule(100,[&](){ran=true;});
     e.runUntil(10);EXPECT(!ran&&e.now()==10);

@@ -106,11 +106,7 @@ int Network::note(QString body,double x,double y,int custom,double w,double h){
 void Network::linksChanged(int id){
     auto d=get(id);if(!d)return;
     if(auto sw=d->sw())sw->linksChanged();
-    if(auto r=d->router()){
-        r->refreshRoutingLinks();
-        for(auto& in:r->ifaces){in.arp.clear();in.arpPending.clear();}
-        r->waiters.clear();
-    }
+    if(auto r=d->router())r->refreshRoutingLinks();
     if(auto h=d->host())h->linksChanged();
     if(d->ipv6)d->ipv6->linksChanged();
     if(d->monitor)d->monitor->linksChanged();
@@ -598,6 +594,7 @@ Map Device::data(bool detail)const{
             port["voice"]=cfg.voice;port["maximum"]=cfg.maximum;port["sticky"]=cfg.sticky;
             port["violation"]=qs(cfg.violation);port["violations"]=cfg.violations;
             QStringList saved;for(auto& mac:cfg.learned)saved<<qs(mac.str());port["learned"]=saved;
+            QStringList fixed;for(const auto& mac:cfg.configuredMac)fixed<<qs(mac.str());port["fixedMac"]=fixed;
             port["guard"]=cfg.guard;port["edge"]=cfg.portfast;port["secure"]=cfg.secure;
         }
         ports<<port;++i;

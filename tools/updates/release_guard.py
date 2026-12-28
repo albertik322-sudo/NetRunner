@@ -7,10 +7,11 @@ import xml.etree.ElementTree as ET
 # Inspect both narrow literals and Qt's UTF-16 strings. The separate QRC
 # inventory check below also catches compressed QML that a byte scan misses.
 QA_MARKERS = (
+    'NR_NETLAB_PROBE_V1', 'NR_NETLAB_GUEST_V1',
     '--provider-check', '--lease-check', '--lease-images', '--native6-check', '--native6-images', '--gre-check', '--gre-images', '--station-check', '--station-images', '--screen-check', '--screen-images', '--dns-check', '--dns-images', '--air-images',
     '--cable-check', '--cable-images', '--speed-check', '--speed-images', '--tree-check', '--tree-images', '--ospf-check', '--ospf-images', '--bgp-check', '--bgp-images', '--ipv6-check', '--ipv6-images',
-    '--canvas-check', '--canvas-images', '--choices-check', '--choices-images', '--pet-check', '--pet-images', '--draft-check',
-    '--capture', '--test-ui', '--pan-test', '--dev-ui', '--ui-percent',
+    '--arrival-check', '--canvas-check', '--canvas-images', '--choices-check', '--choices-images', '--pet-check', '--pet-images', '--draft-check',
+    '--capture', '--test-ui', '--pan-test', '--dev-ui', '--ui-percent', '--qml-startup',
     '--samsung', '--virtual-display', '--screens', '--air-check',
     'NETTRACER_XVFB', 'S24E391', 'SAM0C12', 'Review.qml.inc', 'qa_scenes',
     'benchmarkNetwork', 'waveCornerDark', 'function review(', 'feedbackStats',
@@ -20,7 +21,8 @@ QA_MARKERS = (
     '--update-current-check', '--liveupdate-check', 'Verified catalog', 'Check evidence',
     'synthetic-private-host', 'Проверка отчёта о сбое обновления',
 )
-PRIVATE = {'.py', '.pyc', '.ps1', '.inc', '.pdb', '.cpp', '.rs', '.dpapi',
+PRIVATE = {'.pcap', '.pcapng', '.cpio', '.initrd', '.deb', '.qcow2', '.sh',
+           '.py', '.pyc', '.ps1', '.inc', '.pdb', '.cpp', '.rs', '.dpapi',
            '.pfx', '.ppk', '.key', '.pem', '.log', '.sqlite', '.sqlite3', '.db', '.ndjson', '.ntbak', '.wsgi', '.draft'}
 
 
@@ -44,9 +46,11 @@ def check_names(names, product='NetRunner'):
             raise ValueError(f'Unexpected package path: {raw}')
         seen.add(path)
         if ('tests' in path.parts or 'qttest' in path.parts or 'report-fixtures' in path.parts
+                or 'netlab' in path.parts or path.name in {'packages.lock', 'vmlinuz'}
+                or path.name.endswith(('.cpio.gz', '.cpio.xz', '.cpio.zst'))
                 or path.name in {'report-fixture.json', 'reportharness.h', 'reports.sqlite3-journal'}
                 or path.suffix in PRIVATE
-                or path.name.startswith(('test_', 'review.qml.', 'interactionair.'))
+                or path.name.startswith(('test_', 'review.qml.', 'interactionair.', 'interactionarrival.'))
                 or (path.suffix == '.exe' and str(path) != app)):
             raise ValueError(f'Developer file in application: {raw}')
     if PurePosixPath(app) not in seen:
@@ -58,6 +62,8 @@ def check_build(exe):
     cache = (base / 'CMakeCache.txt').read_text(encoding='utf-8')
     if not re.search(r'^BUILD_TESTING:BOOL=(?:OFF|FALSE|NO|0)$', cache, re.M | re.I):
         raise ValueError('Build with -NoTests before packaging')
+    if re.search(r'^NETRUNNER_DEVELOPER_LAB:\w+=(?!OFF$|FALSE$|NO$|0$)', cache, re.M | re.I):
+        raise ValueError('Developer network lab is not permitted in production')
     if 'CMAKE_BUILD_TYPE:STRING=Release' not in cache.splitlines():
         raise ValueError('Release configuration required')
     qrc = base / '.qt' / 'rcc'

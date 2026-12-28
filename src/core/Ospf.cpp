@@ -93,6 +93,7 @@ std::pair<Ipv4,Ipv4> Router::election(int i)const{
     return {it->second.dr,it->second.bdr};
 }
 void Router::ospfReset(bool resetStats){
+    ospfOriginDue=ospfTimerDue=0;
     ++ospfEpoch;spfScheduled=false;ospfPorts.clear();neighbors.clear();database.clear();ospfOwned.clear();ospfKinds.clear();
     ospfIdentity=0;ospfProcess=0;ospfAdvertised.clear();ospfDiscard.clear();translators.clear();
     if(resetStats)ospfStats={};
@@ -142,7 +143,8 @@ void Router::hello(int i){
     for(auto& [key,nb]:neighbors)if(key.first==i&&b.size()+4<=bodyLimit){
         b.resize(b.size()+4);wr32(b.data()+b.size()-4,key.second);
     }
-    line.nextHello=eng->now()+f.helloInterval*SEC;
+    // Immediate replies must not postpone the periodic interface timer.
+    if(line.nextHello<=eng->now())line.nextHello=eng->now()+f.helloInterval*SEC;
     ospfSend(i,1,b);
 }
 void Router::ospfElect(int i){

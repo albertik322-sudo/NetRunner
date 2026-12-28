@@ -1,4 +1,5 @@
 #pragma once
+#include "WifiRate.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -7,18 +8,26 @@
 #include <vector>
 #include <utility>
 
-// A deterministic indoor planning model for a single floor. Distances are in
+// A deterministic indoor planning model. Distances are in
 // canvas units (10 per metre). The receiver and the drawing use the same path
 // loss, channel frequencies, wall intersections and receiver threshold.
 namespace net::rf {
 constexpr double c0=299792458.;
 constexpr double pi=3.14159265358979323846;
+// Antennas are at the storey mid-plane. Heights use the same units as x,y.
+constexpr int topStorey=16;
+constexpr double storeyPitch=30.;
+constexpr double elevation(int level){return (level-1)*storeyPitch;}
+inline int storeyAt(double z){return int(std::floor(z/storeyPitch+.5))+1;}
 struct Point {
-    double x=0,y=0;
-    Point operator-(Point p)const{return {x-p.x,y-p.y};}
-    double length()const{return std::hypot(x,y);}
+    double x=0,y=0,z=0;
+    Point operator-(const Point& p)const{return {x-p.x,y-p.y,z-p.z};}
+    double length()const{
+        const double planar=std::hypot(x,y);
+        return z==0.?planar:std::hypot(planar,z);
+    }
 };
-inline double cross(Point a,Point b){return a.x*b.y-a.y*b.x;}
+inline double cross(const Point& a,const Point& b){return a.x*b.y-a.y*b.x;}
 enum class Material : uint8_t { Drywall, Glass, Wood, Brick, Concrete, Metal };
 struct Wall {
     int id=0;
@@ -28,14 +37,17 @@ struct Wall {
     Material material=Material::Drywall;
     double roughMm=0;
     int specimen=0; // 0: saved/manual dB, 1: reference specimen, 2: 203 mm concrete
+    int storey=1;
+    bool covers(double z)const{return std::abs(z-elevation(storey))<storeyPitch*.5-1.e-8;}
     int loss(int band)const{return band==24?db24:band==60&&db6>=0?db6:db5;}
-    double crossing(Point source,Point receiver)const{
+    double crossing(const Point& source,const Point& receiver)const{
         auto ray=receiver-source,barrier=end-start;
         double det=cross(ray,barrier);
         if(std::abs(det)<1e-8)return -1;
         double u=cross(start-source,barrier)/det;
         double v=cross(start-source,ray)/det;
-        return u>1e-7&&u<1-1e-7&&v>=-1e-7&&v<=1+1e-7?u:-1;
+        // A ray exactly on a slab boundary passes through the slab once.
+        return u>1e-7&&u<1-1e-7&&v>=-1e-7&&v<=1+1e-7&&covers(source.z+ray.z*u)?u:-1;
     }
 };
 struct Band {
@@ -86,6 +98,7 @@ struct Surface {
     std::complex<double> reflected{};
 };
 Surface surface(const Wall& wall,const Band& band,double cosI);
+Surface floorSurface(const Band& band,double cosI);
 double sensitivity(const Band& band,int mcs,bool he=true);
 double adjacentPower(const Band& receiver,const Band& neighbor);
 struct Site {
@@ -115,7 +128,7 @@ struct Site {
     }
     double radius()const{return 10*std::pow(10,(levelAtOneMetre()-threshold())/slope());}
     double atDistance(double metres)const{return levelAtOneMetre()-slope()*std::log10(std::max(1.,metres));}
-    double direct(Point p)const{return atDistance((p-at).length()/10);}
+    double direct(const Point& p)const{return atDistance((p-at).length()/10);}
 };
 // Cap the link at the capabilities of the listening station. Access point
 // to access point carrier sensing still uses their original radio settings.
@@ -130,9 +143,9 @@ struct ClientMode {
 };
 #include "Multipath.inc"
 struct Interferer {
-    int id;
-    double dbm,overlap,duty;
-    bool shared;
+    int id=0;
+    double dbm=-120,overlap=0,duty=0;
+    bool shared=false;
     double contribution=0; // mean received in-band power, mW
 };
 struct Sample {
@@ -204,7 +217,7 @@ public:
         return returnEnergy[i]=sum;
     }
 };
-inline std::vector<Path> pathsAt(Point receiver,const std::vector<Site>& sites,const std::vector<Wall>& walls,int onlyId=0){
+inline std::vector<Path> pathsAt(const Point& receiver,const std::vector<Site>& sites,const std::vector<Wall>& walls,int onlyId=0){
     std::vector<Path> paths;
     paths.reserve(sites.size());
     for(const auto& site:sites)paths.push_back(receive(site,receiver,walls,site.id==onlyId?-1e9:site.measured?-130:-100));
@@ -262,8 +275,6 @@ inline Sample sample(size_t apIndex,const std::vector<Site>& sites,const std::ve
     static constexpr int thresholds[]={7,10,13,16,19,23,26,29,33,36,39,42};
     double available=std::min(cleanDown,cleanUp);
     if(ap.wifi6||ap.band.ghz==60){
-        static constexpr double bits[]={.5,1,1.5,2,3,4,4.5,5,6,20./3.,7.5,25./3.};
-        int carriers=ap.band.width==160?1960:ap.band.width==80?980:ap.band.width==40?468:234;
         for(int streams=1;streams<=std::clamp(ap.streams,1,4);++streams){
             int step=0;
             if(ap.measured){
@@ -272,26 +283,22 @@ inline Sample sample(size_t apIndex,const std::vector<Site>& sites,const std::ve
                 if(perStream<minimum-1e-6)break;
                 while(step<11&&perStream>=sensitivity(ap.band,step+1)-1e-6)++step;
             }else while(step<11&&out.snr>=thresholds[step+1])++step;
-            int phy=int(std::lround(carriers*bits[step]*streams/(12.8+ap.guardNs*.001)));
+            int phy=int(std::lround(net::phy::rateMbps(true,ap.band.width,streams,step,ap.guardNs)));
             if(phy>out.phy){out.mcs=step;out.phy=phy;out.usedStreams=streams;}
         }
         out.mbps=std::max(1,int(std::lround(out.phy*out.airtime)));
         return out;
     }
-    static constexpr double rates[][10]={{6.5,13,19.5,26,39,52,58.5,65,78,78},
-        {13.5,27,40.5,54,81,108,121.5,135,162,180},
-        {29.25,58.5,87.75,117,175.5,234,263.25,292.5,351,390}};
     int step=0;
     int last=ap.band.ghz==24?7:ap.band.width==20?8:9;
     while(step<last&&(ap.measured?available>=sensitivity(ap.band,step+1,false)-1e-6:
                               out.snr>=thresholds[step+1]))++step;
-    int row=ap.band.width==20?0:ap.band.width==40?1:2;
     out.mcs=step;
-    out.phy=int(std::round(rates[row][step]*(ap.band.width==160?2:1)));
+    out.phy=int(std::lround(net::phy::rateMbps(false,ap.band.width,1,step,800)));
     out.mbps=std::max(1,int(std::round(out.phy*out.airtime)));
     return out;
 }
-inline std::vector<Sample> measure(Point receiver,const std::vector<Site>& sites,const std::vector<Wall>& walls,int onlyId=0,double clientPower=15.,ClientMode client={}){
+inline std::vector<Sample> measure(const Point& receiver,const std::vector<Site>& sites,const std::vector<Wall>& walls,int onlyId=0,double clientPower=15.,ClientMode client={}){
     auto paths=pathsAt(receiver,sites,walls,onlyId);
     Coordination survey(sites,walls);
     std::vector<Sample> values;

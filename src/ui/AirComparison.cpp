@@ -101,7 +101,7 @@ Map Bridge::compareCells(int ap,int local,int neighbor,int channel,bool down)con
         for(int k=0;k<2;++k){
             auto& device=*clients[k];auto& radio=device.radio;
             const auto& site=sites[index[k]];
-            auto paths=rf::pathsAt({device.node->x,device.node->y},sites,barriers,site.id);
+            auto paths=rf::pathsAt({device.node->x,device.node->y,rf::elevation(radio.storey)},sites,barriers,site.id);
             auto value=rf::sample(index[k],sites,paths,barriers,&plan,false,radio.power,radio.clientMode());
             if(!value.reachable)return {{"offline",device.id}};
             auto live=device.host()->nic().link;

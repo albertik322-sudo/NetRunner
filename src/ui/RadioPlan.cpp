@@ -56,8 +56,9 @@ void Network::previewSite(rf::Site& site,const Map& change){
     if(change.isEmpty())return;
     if(change.contains("x")&&change.contains("y")){
         auto x=change["x"].toDouble(),y=change["y"].toDouble();
-        if(std::isfinite(x)&&std::isfinite(y)&&std::abs(x)<=200000&&std::abs(y)<=200000)site.at={x,y};
+        if(std::isfinite(x)&&std::isfinite(y)&&std::abs(x)<=200000&&std::abs(y)<=200000)site.at={x,y,site.at.z};
     }
+    if(int level=num(change,"storey");level>=1&&level<=rf::topStorey)site.at.z=rf::elevation(level);
     rf::Band band{num(change,"band",site.band.ghz),num(change,"channel",site.band.channel),
                   num(change,"rfWidth",site.band.width)};
     if(band.valid())site.band=band;
@@ -106,6 +107,9 @@ int Network::setWall(Map spec,int custom,bool replace){
         if(!ok||!std::isfinite(rough)||rough<0||rough>30)return fail("Неровность поверхности от 0 до 30 мм.");
         result["rough"]=rough;
     }
+    int level=spec.contains("storey")?num(spec,"storey",-1):replace?num(walls[row].toMap(),"storey",1):1;
+    if(level<1||level>rf::topStorey)return fail("Укажите этаж стены от 1 до 16.");
+    if(level!=1)result["storey"]=level;
     int id=replace?custom:allocate(custom);
     if(id<1)return fail("Повторяется номер преграды.");
     result["id"]=id;
@@ -118,7 +122,8 @@ std::vector<rf::Wall> Network::barriers(const List* preview)const{
         auto m=item.toMap();
         out.push_back({num(m,"id"),{m["x"].toDouble(),m["y"].toDouble()},
             {m["x2"].toDouble(),m["y2"].toDouble()},num(m,"db24"),num(m,"db5"),num(m,"db6",-1),
-            materialId(str(m,"material")),m["rough"].toDouble(),num(m,"specimen")});
+            materialId(str(m,"material")),m["rough"].toDouble(),num(m,"specimen"),
+            std::clamp(num(m,"storey",1),1,rf::topStorey)});
     }
     return out;
 }
@@ -128,8 +133,9 @@ std::vector<rf::Site> Network::radios()const{
         sources.push_back(d.radio.site(id,d.node->x,d.node->y));
     return sources;
 }
-List Network::measure(double x,double y,int only,bool usable,const Map* moved,const List* preview,double clientPower,int receiver)const{
+List Network::measure(double x,double y,int only,bool usable,const Map* moved,const List* preview,double clientPower,int receiver,int storey)const{
     List list;
+    if(storey<0||storey>rf::topStorey)return list;
     if(!std::isfinite(x)||!std::isfinite(y)||std::abs(x)>200000||std::abs(y)>200000)return list;
     auto sources=radios();
     if(moved)for(auto& ap:sources){
@@ -139,30 +145,49 @@ List Network::measure(double x,double y,int only,bool usable,const Map* moved,co
     const auto station=devices.find(receiver);
     const auto* client=station!=devices.end()&&station->second.radioClient()?&station->second:nullptr;
     const auto mode=client?client->radio.clientMode():rf::ClientMode{};
+    if(!storey&&client){
+        storey=client->radio.storey;
+        if(moved)storey=std::clamp(num(moved->value(QString::number(receiver)).toMap(),"storey",storey),
+                                  1,rf::topStorey);
+    }
     const auto panels=barriers(preview);
     std::vector<rf::Sample> values;
     if(only){
         auto it=std::find_if(sources.begin(),sources.end(),[&](const rf::Site& tx){return tx.id==only;});
         if(it==sources.end())return list;
         rf::Coordination plan(sources,panels);
-        rf::RadioProbe probe({x,y},sources,panels,plan,only);
+        if(!storey)storey=rf::storeyAt(it->at.z);
+        rf::RadioProbe probe({x,y,rf::elevation(storey)},sources,panels,plan,only);
         values.push_back(probe.read(size_t(it-sources.begin()),clientPower,mode));
-    }else values=rf::measure({x,y},sources,panels,0,clientPower,mode);
+    }else{
+        if(!storey)storey=1;
+        values=rf::measure({x,y,rf::elevation(storey)},sources,panels,0,clientPower,mode);
+    }
     auto source=[&](int id)->const rf::Site&{return *std::find_if(sources.begin(),sources.end(),[&](const auto& ap){return ap.id==id;});};
     for(auto& reading:values){
         if(usable&&!reading.reachable)continue;
         auto& path=reading.path;auto& ap=devices.at(path.id);auto& r=ap.radio;
         List crossed,interferers,echoes,edges;
         for(auto& ray:path.echoes){
-            QString name;
+            QString name,secondName;
             for(const auto& item:(preview?*preview:walls)){
                 auto wall=item.toMap();
-                if(num(wall,"id")==ray.id){name=str(wall,"title");break;}
+                if(num(wall,"id")==ray.id)name=str(wall,"title");
+                if(ray.twice()&&num(wall,"id")==ray.secondId)secondName=str(wall,"title");
             }
-            echoes<<Map{{"id",ray.id},{"name",name},{"x",ray.point.x},{"y",ray.point.y},
+            Map echo{{"id",ray.id},{"name",name},{"x",ray.point.x},{"y",ray.point.y},
+                {"storey",rf::storeyAt(ray.point.z)},{"height",1.5+ray.point.z/10.},
                 {"metres",ray.metres},{"first",ray.firstLeg},{"signal",ray.dbm},{"angle",ray.angle},
                 {"delay",ray.delay},{"reflectionDb",ray.reflectionDb},{"wallLoss",ray.wallLoss},
                 {"phase",ray.phase*180./rf::pi}};
+            if(ray.twice()){
+                echo["secondId"]=ray.secondId;echo["secondName"]=secondName;
+                echo["x2"]=ray.second.x;echo["y2"]=ray.second.y;
+                echo["storey2"]=rf::storeyAt(ray.second.z);
+                echo["height2"]=1.5+ray.second.z/10.;
+                echo["middle"]=ray.middleLeg;echo["angle2"]=ray.secondAngle;
+            }
+            echoes<<echo;
         }
         for(const auto& ray:path.edges){
             edges<<Map{{"id",ray.id},{"edge",true},{"side",ray.side},{"x",ray.point.x},{"y",ray.point.y},
@@ -170,6 +195,13 @@ List Network::measure(double x,double y,int only,bool usable,const Map* moved,co
                 {"edgeDb",ray.edgeDb},{"wallLoss",ray.wallLoss},{"phase",ray.phase*180./rf::pi}};
         }
         for(auto hit:path.hits){
+            if(hit.id<0){
+                const int lower=-hit.id;
+                crossed<<Map{{"name",QString("Плита %1–%2").arg(lower).arg(lower+1)},{"loss",hit.loss},
+                    {"angle",hit.angle},{"phase",hit.phase*180./rf::pi},{"id",hit.id},
+                    {"slab",true},{"fraction",hit.position}};
+                continue;
+            }
             for(const auto& raw:(preview?*preview:walls)){
                 auto m=raw.toMap();if(num(m,"id")!=hit.id)continue;
                 crossed<<Map{{"name",str(m,"title")},{"loss",hit.loss},{"angle",hit.angle},{"phase",hit.phase*180./rf::pi},{"id",hit.id},{"fraction",hit.position}};break;
@@ -212,6 +244,8 @@ List Network::measure(double x,double y,int only,bool usable,const Map* moved,co
                   {"fresnel",rf::firstFresnelRadius(band,path.metres)},
                   {"pointLevel",path.pointLevel},{"directLevel",path.directLevel},{"totalLevel",path.signal},
                   {"delta",path.signal-path.directLevel},{"spread",path.spread},{"wavelength",rf::c0/band.frequency()*1.e-4},
+                  {"txStorey",rf::storeyAt(tx.at.z)},{"rxStorey",storey},{"slabs",path.slabs},
+                  {"slabLoss",path.slabLoss},{"rise",path.slabs*rf::storeyPitch/10.},
                   {"metres",path.metres},{"loss",path.wallLoss},{"hits",crossed},{"neighbors",interferers}};
     }
     std::stable_sort(list.begin(),list.end(),[](auto& a,auto& b){

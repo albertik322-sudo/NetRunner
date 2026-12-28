@@ -428,10 +428,10 @@ void Campus::resilience(){
     verifyLeases(false);
 }
 // Make a call while a Wi-Fi client is sending faster than a contracted
-// backup service. Use two fresh reloads of the same editor document.
+// backup service. Compare the same two queues at two different failure times.
 void Campus::loadTest(const Map& original){
-    int missed[2]{},lost[2]{};
-    for(int priority:{0,1}){
+    int missed[2][2]{},lost[2][2]{};
+    for(int sustained:{0,1})for(int priority:{0,1}){
         EXPECT(b.load(original));b.play(false,1);elapse(36*SEC);
         EXPECT(b.setTraceLimit(50000));
         auto physical=b.info(spareWire)["physical"].toMap();
@@ -447,7 +447,10 @@ void Campus::loadTest(const Map& original){
         elapse(500*MS);
         EXPECT(flag(b.stationInfo(other)["call"].toMap(),"talk"));
         b.execute(staff[1],"iperf3 -c 10.64.50.53 -u -b 2M --dscp CS1 -t 6 -l 1000");
-        elapse(SEC);
+        // Three seconds of offered load after failover isolate playout
+        // from the four-second OSPF dead interval. Keep the original
+        // five-second overload as a separate test of control starvation.
+        elapse((sustained?1:3)*SEC);
         EXPECT(flag(b.speedInfo(staff[1]),"active"));
         EXPECT(!b.events("RTP",mainWire).empty()&&b.events("RTP",spareWire).empty());
         line(mainWire,false);elapse(1200*MS);
@@ -459,21 +462,45 @@ void Campus::loadTest(const Map& original){
         elapse(1800*MS);
         EXPECT(flag(b.stationInfo(phone)["call"].toMap(),"talk"));
         EXPECT(num(learned6(edge,"2001:db8:51:100::","E2"),"internal")==64);
+        const auto probes=b.events("ARP",spareWire).size();
+        EXPECT(probes>0);
+        auto serverRoute=[&](){
+            for(auto row:b.routingInfo(edge,"ospf",true)["learned"].toList())
+                if(str(row.toMap(),"prefix")=="10.64.50.0/24")return true;
+            return false;
+        };
+        EXPECT(serverRoute());
         line(mainWire,true);
-        elapse(10*SEC);
+        elapse(SEC);
+        const bool starved=sustained&&!priority;
+        EXPECT(serverRoute()==!starved);
+        EXPECT(b.routingInfo(south,"ospf",true)["neighbors"].toList().size()==(starved?1:2));
+        elapse(9*SEC);
+        EXPECT(serverRoute());
+        EXPECT(b.routingInfo(south,"ospf",true)["neighbors"].toList().size()==2);
+        // Repairing the primary cable must not evict the unrelated next
+        // hop on the backup while OSPF is still using it.
+        EXPECT(b.events("ARP",spareWire).size()==probes);
         auto speaker=quality(phone),listener=quality(other);
         auto udp=b.speedInfo(staff[1]);
-        missed[priority]=num(listener,"gaps");lost[priority]=num(udp,"loss");
-        std::cout<<"backup priority "<<priority<<" voice played "<<num(listener,"played")
-                 <<" late "<<num(listener,"late")<<" lost "<<num(listener,"lost")<<" gaps "<<missed[priority]
-                 <<" reverse gaps "<<num(speaker,"gaps")<<" UDP loss "<<lost[priority]
+        auto& gaps=missed[sustained][priority];auto& drops=lost[sustained][priority];
+        gaps=num(listener,"gaps");drops=num(udp,"loss");
+        std::cout<<"backup "<<(sustained?5:3)<<"s priority "<<priority<<" voice played "<<num(listener,"played")
+                 <<" late "<<num(listener,"late")<<" lost "<<num(listener,"lost")<<" gaps "<<gaps
+                 <<" reverse gaps "<<num(speaker,"gaps")<<" UDP loss "<<drops
                  <<" max wait "<<band(priority?0:2)["maxNs"].toDouble()/1e6<<"ms"
                  <<" journal "<<b.count()<<" frames deleted "<<b.overwritten()<<"\n";
-        EXPECT(num(listener,"played")+missed[priority]==400);
-        EXPECT(missed[priority]==num(listener,"late")+num(listener,"lost"));
+        EXPECT(num(listener,"played")+gaps==400);
+        EXPECT(gaps==num(listener,"late")+num(listener,"lost"));
         EXPECT(num(speaker,"played")+num(speaker,"gaps")==400);
-        EXPECT(num(speaker,"gaps")<12);
-        EXPECT(flag(udp,"complete")&&num(udp,"received")>900000&&lost[priority]>0);
+        EXPECT(flag(udp,"complete")&&drops>0);
+        if(starved){
+            EXPECT(num(speaker,"gaps")>=50&&gaps>200);
+            EXPECT(num(udp,"received")>0&&num(udp,"received")<900000);
+        }else{
+            EXPECT(num(speaker,"gaps")<12);
+            EXPECT(num(udp,"received")>900000);
+        }
         EXPECT(num(band(priority?3:2),"lost")>0);
         EXPECT(num(learned6(edge,"2001:db8:64:50::","O"),"index")==1);
         EXPECT(!b.overwritten());
@@ -482,12 +509,16 @@ void Campus::loadTest(const Map& original){
             EXPECT(num(band(0),"frames")>=100&&!num(band(0),"lost"));
             EXPECT(num(band(0),"maxNs")<int(10*MS));
         }else EXPECT(num(band(2),"maxNs")>int(90*MS));
-        capture(priority?"campus-qos":"campus-fifo",serverWire);
-        capture(priority?"campus-qos-voice":"campus-fifo-voice",trunk);
-        capture(priority?"campus-qos-listener":"campus-fifo-listener",listenerWire);
+        const QString prefix=sustained?(priority?"campus-protected":"campus-starved"):
+                                      (priority?"campus-qos":"campus-fifo");
+        capture(prefix,serverWire);
+        capture(prefix+"-voice",trunk);
+        capture(prefix+"-listener",listenerWire);
+        capture(prefix+"-backup",spareWire);
         EXPECT(ping(guests[2],publicWeb)&&!ping(guests[2],dns));
     }
-    EXPECT(missed[0]>80&&missed[1]<12&&missed[1]<missed[0]);
+    for(auto& row:missed)EXPECT(row[0]>80&&row[1]<12&&row[1]<row[0]);
+    EXPECT(lost[0][0]<lost[0][1]&&lost[1][0]>lost[1][1]);
     EXPECT(b.setTraceLimit(2000));
 }
 void Campus::experiment(){

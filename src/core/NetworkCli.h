@@ -176,9 +176,12 @@ inline std::string switchConfig(SwitchL2& s){
         if(c.guard)o<<" spanning-tree bpduguard enable\n";
         if(c.secure){
             o<<" switchport port-security\n switchport port-security maximum "<<c.maximum<<"\n switchport port-security violation "<<c.violation<<"\n";
+            for(const auto& mac:c.configuredMac)
+                o<<" switchport port-security mac-address "<<mac.str()<<"\n";
             if(c.sticky){
                 o<<" switchport port-security mac-address sticky\n";
-                for(auto& mac:c.learned)o<<" switchport port-security mac-address sticky "<<mac.str()<<"\n";
+                for(const auto& mac:c.learned)if(!c.configuredMac.count(mac))
+                    o<<" switchport port-security mac-address sticky "<<mac.str()<<"\n";
             }
         }
         o<<(s.administrative(p)?" no shutdown":" shutdown")<<"\n exit\n";
@@ -241,8 +244,9 @@ inline void setupSwitchCli(Cli& cli,SwitchL2& sw){
     cli.add({"switchport","port-security"},"ограничить MAC",port,true,onlyIf);
     cli.add({"switchport","port-security","maximum","<число>"},"лимит MAC",port,false,onlyIf);
     cli.add({"switchport","port-security","violation","<режим>"},"protect, restrict или shutdown",port,false,onlyIf);
-    cli.add({"switchport","port-security","mac-address","sticky"},"запоминать MAC",port,false,onlyIf);
-    cli.add({"switchport","port-security","mac-address","sticky","<mac>"},"разрешить MAC",port,false,onlyIf);
+    cli.add({"switchport","port-security","mac-address","<mac>"},"закрепить MAC, например 0200.0102.0304",port,true,onlyIf);
+    cli.add({"switchport","port-security","mac-address","sticky"},"запоминать MAC",port,true,onlyIf);
+    cli.add({"switchport","port-security","mac-address","sticky","<mac>"},"добавить запоминаемый MAC",port,true,onlyIf);
 }
 
 #include "AccessRules.inc"

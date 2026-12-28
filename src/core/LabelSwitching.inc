@@ -16,8 +16,7 @@ bool changeDomain(int i,const std::string& table){
     for(const auto& [key,v]:standby)if(key.first==i&&!table.empty())return false;
     for(auto& f:ifaces)if(&f!=&in&&f.vrf==table&&f.ip.v&&in.ip.v&&
         !((in.ip.v^f.ip.v)&maskBits(std::min(in.prefixLen,f.prefixLen))))return false;
-    in.vrf=table;in.arp.clear();in.arpPending.clear();
-    waiters.erase(std::remove_if(waiters.begin(),waiters.end(),[i](auto& w){return w.ifIndex==i;}),waiters.end());
+    in.vrf=table;clearArp(i);
     restartRouting();return true;
 }
 bool removeDomain(const std::string& table){
@@ -122,7 +121,7 @@ bool imposeLabel(int in,const std::string& table,const Ipv4Hdr& h,const uint8_t*
     const auto mtu=labelMtu(path.out,path.rule->labels.size());
     if(h.totalLen>mtu&&(h.flagsFrag&ip4::df)){
         ++mtuErrors;
-        if(table.empty())icmpSend(ICMP_DEST_UNREACH,4,h.src,p,uint16_t(mtu));
+        if(table.empty())icmpSend(ICMP_DEST_UNREACH,4,h.src,p,h.totalLen,uint16_t(mtu));
         decision="С метками MPLS пакет превышает MTU. Доступно "+std::to_string(mtu)+" байт.";
     }else labelOutput(in,path,h,Bytes(p,p+h.totalLen),uint8_t(h.ttl-1));
     return true;

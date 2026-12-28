@@ -1,5 +1,6 @@
 #include "Cli.h"
 #include "SwitchL2.h"
+#include "OspfWire.h"
 #include <iostream>
 using namespace net;
 static int checks=0,failures=0;
@@ -65,6 +66,32 @@ struct Unreliable:Router {
         Router::onFrame(p,f);
     }
 };
+static void helloDeadlines(){
+    Lab l;Unreliable a;Router b;Host spare;
+    l.router(a,{"10.1.0.1","10.2.0.1"});
+    l.router(b,{"10.1.0.2"});
+    l.pc(spare,"10.2.0.2","10.2.0.1");
+    l.wire(a,0,b,0);l.wire(a,1,spare,0);
+    a.passiveOspf.insert(1);
+    l.start({&a,&b});l.run(500*MS);
+    EXPECT(full(a,b)&&full(b,a));
+    const auto due=a.ospfPorts.at(0).nextHello;
+    // An immediate reply during adjacency formation is not a new periodic timer.
+    EXPECT(due==SEC+MS);
+    const auto sent=a.ospfStats.sent[1];
+    l.cut(1,true);l.run(400*MS);
+    EXPECT(a.ospfStats.sent[1]==sent&&a.ospfPorts.at(0).nextHello==due);
+    EXPECT(l.e.runUntil(SEC+MS-1));EXPECT(a.ospfStats.sent[1]==sent);
+    EXPECT(l.e.runUntil(SEC+MS));EXPECT(a.ospfStats.sent[1]==sent+1);
+    EXPECT(a.ospfPorts.at(0).nextHello==2*SEC+MS);
+    l.run(100*MS);a.muted=true;
+    auto expiry=a.neighbors.at({0,b.rid()}).seen+4*SEC;
+    l.cut(1,false);
+    EXPECT(l.e.runUntil(expiry-1));EXPECT(full(a,b));
+    EXPECT(l.e.runUntil(expiry));EXPECT(!full(a,b));
+    a.muted=false;l.run(2*SEC);
+    EXPECT(full(a,b)&&full(b,a));
+}
 static void direct(){
     Lab l;Host a,b;Router first,last;
     l.pc(a,"10.2.0.11","10.2.0.1");l.pc(b,"10.3.0.11","10.3.0.1");
@@ -100,6 +127,10 @@ static void direct(){
         if(type==5)EXPECT(n>=44&&(n-24)%20==0);
     };
     l.start({&first,&last});l.run(500*MS);
+    // DD exchange can already finish before the new Router-LSA is due.
+    EXPECT(full(first,last)&&full(last,first));
+    Route early;EXPECT(!first.lookup(b.ip,early));
+    l.run(5500*MS);
     for(int t=1;t<=5;++t)EXPECT(packets[t]>=2);
     EXPECT(full(first,last)&&full(last,first));
     EXPECT(first.ospfPorts.at(0).point&&first.election(0).first.v==0);
@@ -115,9 +146,34 @@ static void direct(){
     l.cut(2,true);l.run(400*MS);
     EXPECT(!first.lookup(b.ip,rt)&&full(first,last));
     l.cut(2,false);l.run(250*MS);
+    // The local interface is already back, but its Router-LSA cannot
+    // be reissued before MinLSInterval. Keep the existing adjacency.
+    EXPECT(!first.lookup(b.ip,rt)&&full(first,last));
+    l.run(4*SEC);EXPECT(!first.lookup(b.ip,rt));
+    l.run(500*MS);EXPECT(first.lookup(b.ip,rt));
     EXPECT(l.reaches(a,b.ip));
     l.cut(0,true);l.run(80*MS);EXPECT(first.neighbors.empty()&&!first.lookup(b.ip,rt));
-    l.cut(0,false);l.run(2*SEC);EXPECT(full(first,last)&&full(last,first)&&l.reaches(a,b.ip));
+    l.cut(0,false);l.run(2*SEC);EXPECT(full(first,last)&&full(last,first));
+    l.run(4*SEC);EXPECT(full(first,last)&&full(last,first)&&l.reaches(a,b.ip));
+}
+// An instance received too soon must not satisfy a pending LS Request.
+static void minArrival(){
+    Lab l;Router a,b;
+    l.router(a,{"10.1.0.1"});l.router(b,{"10.1.0.2"});
+    l.wire(a,0,b,0);l.start({&a,&b});l.run(8*SEC);
+    Pair peer{0,b.rid()};Key key{0,1,b.rid(),b.rid()};
+    auto& neighbor=a.neighbors.at(peer);
+    auto& current=a.database.at(key);
+    auto next=current.raw;
+    wr32(next.data()+12,rd32(next.data()+12)+1);ospf_wire::checksum(next);
+    neighbor.requests[key]={next.begin(),next.begin()+20};
+    std::vector<uint8_t> body{0,0,0,1};body.insert(body.end(),next.begin(),next.end());
+    current.seen=l.e.now()-999*MS;
+    a.ospfReceiveUpdate(peer,body.data(),body.size());
+    EXPECT(current.raw!=next&&neighbor.requests.count(key)==1);
+    current.seen=l.e.now()-SEC;
+    a.ospfReceiveUpdate(peer,body.data(),body.size());
+    EXPECT(current.raw==next&&neighbor.requests.empty());
 }
 static void lost(){
     for(int kind:{2,3,4,5}){
@@ -209,7 +265,7 @@ static void areas(){
     edge.addStaticRoute(ip("172.20.0.0"),16,ip("172.16.0.2"));
     l.pc(outside,"172.16.0.2","172.16.0.1");l.pc(host,"10.3.0.2","10.3.0.1");
     l.wire(edge,0,abr,0);l.wire(abr,1,leaf,0);l.wire(leaf,1,host,0);l.wire(edge,1,outside,0);
-    l.start({&edge,&abr,&leaf});l.run(5*SEC);
+    l.start({&edge,&abr,&leaf});l.run(7*SEC);
     for(auto a:{&edge,&abr,&leaf})l.quiet(*a);
     Route out;
     EXPECT(countType(leaf,5,1)==2&&countType(leaf,4,1)==1&&countType(edge,5)==2);
@@ -246,7 +302,7 @@ static void equalCost(){
     l.pc(x,"10.10.0.8","10.10.0.1");l.pc(y,"10.20.0.8","10.20.0.1");
     l.wire(a,0,b,0);l.wire(a,1,c,0);l.wire(b,1,d,0);l.wire(c,1,d,1);
     l.wire(a,2,x,0);l.wire(d,2,y,0);
-    l.start({&a,&b,&c,&d});l.run(3*SEC);
+    l.start({&a,&b,&c,&d});l.run(11*SEC);
     for(auto r:{&a,&b,&c,&d})l.quiet(*r);
     auto distribution=[&](){
         std::set<Ipv4> hops;
@@ -267,7 +323,7 @@ static void equalCost(){
     l.cut(3,true);l.run(200*MS);
     Route out;EXPECT(a.lookup(y.ip,out)&&out.metric==12&&out.nextHop==ip("10.1.0.2"));
     EXPECT(l.reaches(x,y.ip));
-    l.cut(3,false);l.run(600*MS);
+    l.cut(3,false);l.run(6*SEC);
     EXPECT(a.lookup(y.ip,out)&&out.metric==3&&out.nextHop==ip("10.2.0.2"));
     EXPECT(l.reaches(y,x.ip));
 }
@@ -299,7 +355,7 @@ static void changingConfig(){
     EXPECT(b.lookup(ip("172.22.20.1"),out)&&out.prefixLen()==16);
     auto seq=a.lsaSequence;l.run(10*SEC);EXPECT(a.lsaSequence==seq);
     a.staticRoutes.clear();l.run();EXPECT(!b.lookup(ip("8.8.8.8"),out)&&countType(b,5)==0);
-    a.ospfDefault=2;a.updateIgp('O');l.run();
+    a.ospfDefault=2;a.updateIgp('O');l.run(6*SEC);
     EXPECT(b.lookup(ip("8.8.8.8"),out)&&out.prefixLen()==0&&countType(b,5)==1);
     a.clearOspfConfig();a.updateIgp('O');l.run(6*SEC);
     EXPECT(a.neighbors.empty()&&a.database.empty()&&a.ospfDefault==0&&a.ospfPaths==4);
@@ -338,12 +394,12 @@ static void aggregate(){
     leaf.ifaces[2].cost=7;
     Router::OspfRange range{1,{ip("10.3.0.0").v,maskBits(16)}};
     abr.ospfRanges[range]=true;abr.addStaticRoute({},0,ip("10.1.0.1"));
-    l.start({&edge,&abr,&leaf});l.run(3*SEC);
+    l.start({&edge,&abr,&leaf});l.run(8*SEC);
     Route out;
     EXPECT(edge.lookup(host.ip,out)&&out.metric==9&&out.prefixLen()==16);
     EXPECT(abr.lookup(other.ip,out)&&out.metric==8&&out.prefixLen()==24);
     EXPECT(abr.lookup(ip("8.8.8.8"),out)&&!abr.lookup(ip("10.3.2.1"),out));
-    l.cut(3,true);l.run();
+    l.cut(3,true);l.run(6*SEC);
     EXPECT(edge.lookup(host.ip,out)&&out.metric==3&&out.prefixLen()==16);
     abr.ospfRanges[range]=false;abr.updateIgp('O');l.run();
     EXPECT(!edge.lookup(host.ip,out)&&abr.lookup(host.ip,out));
@@ -369,12 +425,12 @@ static void mtuAndBandwidth(){
     EXPECT(b.lookup(x.ip,out)&&out.metric==11&&full(b,a));
     cli.execute("conf t");cli.execute("router ospf 2");
     EXPECT(cli.execute("auto-cost reference-bandwidth 4294968").find('%')==0);
-    cli.execute("auto-cost reference-bandwidth 1000");cli.execute("end");l.run();
+    cli.execute("auto-cost reference-bandwidth 1000");cli.execute("end");l.run(6*SEC);
     EXPECT(b.ospfCost(0)==100&&b.lookup(x.ip,out)&&out.metric==101);
-    cli.execute("conf t");cli.execute("int Gi0/0");cli.execute("ip ospf cost 1");cli.execute("end");l.run();
+    cli.execute("conf t");cli.execute("int Gi0/0");cli.execute("ip ospf cost 1");cli.execute("end");l.run(6*SEC);
     EXPECT(b.ospfCost(0)==1&&routerConfig(b).find("ip ospf cost 1\n")!=std::string::npos);
     EXPECT(b.lookup(x.ip,out)&&out.metric==2);
-    cli.execute("conf t");cli.execute("int Gi0/0");cli.execute("no ip ospf cost");cli.execute("end");l.run();
+    cli.execute("conf t");cli.execute("int Gi0/0");cli.execute("no ip ospf cost");cli.execute("end");l.run(6*SEC);
     EXPECT(b.ospfCost(0)==100&&b.lookup(x.ip,out)&&out.metric==101);
     b.ifaces[0].bandwidth=128;EXPECT(b.ospfCost(0)==7812);
     b.ifaces[0].bandwidth=1;EXPECT(b.ospfCost(0)==65535);
@@ -483,7 +539,7 @@ static void loopbackFailover(){
 }
 #include "NssaChecks.inc"
 int main(){
-    nssa();loopbackFailover();
+    nssa();loopbackFailover();minArrival();helloDeadlines();
     direct();lost();shared();areas();equalCost();changingConfig();largeDatabase();aggregate();mtuAndBandwidth();largeRouterLsa();commands();
     std::cout<<checks<<" OSPF checks, "<<failures<<" failures\n";return failures?1:0;
 }

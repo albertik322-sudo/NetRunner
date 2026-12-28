@@ -1,11 +1,12 @@
+pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls
-import QtQuick.Layouts
 Rectangle {
     id: board
     objectName:"board"
     Keys.onEscapePressed:function(event){
         if(!app.freeKeys){event.accepted=false;return}
+        if(relief){relief=false;event.accepted=true;return}
         app.cancelTool();app.clearPick()
         event.accepted=true
     }
@@ -42,10 +43,25 @@ Rectangle {
     readonly property var partitions:measuredRoom?sim.specimens:sim.materials
     property bool airPage:false
     property int receiverId:0
+    // The map follows the client unless the user explicitly moves the probe.
+    property int meterStorey:0
+    property int drawingStorey:1
+    readonly property var storeyNames:Array.from({length:16},(_,i)=>(i+1)+" этаж")
+    readonly property bool multipleStoreys:points.some(d=>d.storey>1)||barriers.some(w=>w.storey>1)
+    readonly property int radioStorey:{
+        if(meterTool&&meterStorey)return meterStorey
+        if(wallTool)return drawingStorey
+        if(app.pane==="wall")return editedWall?.storey||app.info?.storey||1
+        const owner=meterTool?(receiverId||meterId):(app.selected||0)
+        if(owner&&(preview[owner]?.storey||nodes[owner]?.storey))
+            return preview[owner]?.storey||nodes[owner]?.storey||1
+        return radios.length===1?radios[0].storey||1:1
+    }
+    onRadioStoreyChanged:if(meterTool)Qt.callLater(readSignal)
     property int controller:0
     readonly property bool tuning:meterTool&&Object.keys(preview).length>0
     readonly property int controlId:airPage&&controller&&(radios.some(d=>d.id===controller)||receiverId===controller)?controller:airPage?reading.id||0:0
-    property real carrierClock:0
+    property real carrierClock
     function tune(id,changes){
         let snapshot=Object.assign({},preview)
         if(changes)snapshot[id]=changes
@@ -65,6 +81,7 @@ Rectangle {
     function pinReceiver(id){
         const point=pos(id)
         locked=true
+        meterStorey=0
         receiverId=Theme.station(nodes[id]?.type)?id:0
         receiverPower=receiverId?preview[id]?.dbm??sim.info(id).radio?.powerDbm??15:15
         samplePoint=point
@@ -118,6 +135,37 @@ Rectangle {
     property bool showEchoes:true
     property int echoIndex:0
     property bool pathsPage:false
+    // Diagnostic time for a single impulse, independent of the event engine.
+    property bool pulseActive:false
+    property real pulseMetres:0
+    signal seekPulse(int rayIndex)
+    onPathsPageChanged:if(!pathsPage)pulseActive=false
+    onHeatMapChanged:if(heatMap)pulseActive=false
+    property bool relief:false
+    property bool naturalScale:false
+    readonly property bool canProject:GraphicsInfo.api!==GraphicsInfo.Software&&
+        !wallTool&&!pulseActive&&!heatMap&&!airPage&&displayRadio&&sources.length>0
+    readonly property bool surfaceReady:!relief||!!(surfaceView.item as WaveSurface)?.ready
+    readonly property int focusClient:{
+        if(!relief)return 0
+        if(meterTool)return receiverId
+        if(Theme.station(app.info.type))return app.selected
+        return points.find(p=>p.ap===sources[0]?.id&&Theme.station(p.type)&&(p.storey||1)===radioStorey)?.id||0
+    }
+    readonly property point focusPoint:{
+        if(meterTool)return samplePoint
+        if(focusClient)return pos(focusClient)
+        const ap=pos(sources[0]?.id||0)
+        return Qt.point(ap.x+30,ap.y)
+    }
+    onCanProjectChanged:if(!canProject&&relief)Qt.callLater(()=>{if(!canProject)relief=false})
+    onReliefChanged:if(!relief)naturalScale=false
+    onDisplayRadioChanged:if(!displayRadio)pulseActive=false
+    Connections {
+        target:board.app
+        function onToolChanged(){board.relief=false}
+        function onMovingChanged(){if(board.app.moving)board.relief=false}
+    }
     property bool showZone:true
     function pinShadow(wallId,ap){
         const w=barriers.find(p=>p.id===wallId)
@@ -143,7 +191,7 @@ Rectangle {
         if(zoom*samplePoint.y+panY<topInset+45)panY=topInset+45-zoom*samplePoint.y
         return true
     }
-    property real phase:0
+    property real phase
     readonly property bool wallTool:app.tool==="wall"
     readonly property bool meterTool:app.tool==="meter"
     readonly property bool radioMode:wallTool||meterTool||(!suppressCoverage&&(showCoverage||app.pane==="wall"||app.info.type==="ap"||(Theme.station(app.info.type)&&app.section==="radio")))
@@ -151,6 +199,7 @@ Rectangle {
     readonly property bool toolsVisible:displayRadio&&(radios.length||wallTool||meterTool)
     readonly property bool radioReady:{
         if(!displayRadio)return true
+        if(relief&&!surfaceReady)return false
         if(fields.count!==sources.length)return false
         for(let i=0;i<fields.count;++i){
             const field=fields.itemAt(i)
@@ -161,6 +210,10 @@ Rectangle {
     readonly property var sources:{
         if(!displayRadio)return []
         if(meterTool&&reading.id)return radios.filter(d=>d.id===reading.id)
+        if(relief){
+            const chosen=radios.find(d=>d.id===app.selected)||radios.find(d=>d.id===app.info.radio?.ap)
+            return chosen?[chosen]:radios.slice(0,1)
+        }
         if(!showCoverage&&app.info.type==="ap")return radios.filter(d=>d.id===app.selected)
         if(!showCoverage&&Theme.station(app.info.type)&&app.info.radio?.ap)return radios.filter(d=>d.id===app.info.radio.ap)
         let active=radios.filter(d=>(d.x+d.radius)*zoom+panX>0&&(d.y+d.radius)*zoom+panY>0&&(d.x-d.radius)*zoom+panX<width&&(d.y-d.radius)*zoom+panY<height)
@@ -179,9 +232,10 @@ Rectangle {
     readonly property var draftWall:{
         if(!wallTool||!area.pressed||area.panning)return null
         let data=partitions[materialIndex]||partitions[3]
-        return Object.assign({},data,{x:align(worldX(area.down.x)),y:align(worldY(area.down.y)),x2:align(worldX(area.last.x)),y2:align(worldY(area.last.y))})
+        return Object.assign({},data,{storey:drawingStorey,x:align(worldX(area.down.x)),y:align(worldY(area.down.y)),x2:align(worldX(area.last.x)),y2:align(worldY(area.last.y))})
     }
     function startWall(i){
+        drawingStorey=radioStorey
         suppressCoverage=false;showCoverage=true;materialIndex=Math.min(partitions.length-1,Math.max(0,i))
         app.changeTool("wall")
     }
@@ -199,8 +253,8 @@ Rectangle {
         // A single, known transmitter remains measurable outside coverage too.
         const target=meterId||(radios.length===1?radios[0].id:0)
         if(Object.keys(preview).length){
-            reading=sim.previewRadio(samplePoint.x,samplePoint.y,target,radioMap(),barriers,receiverPower,receiverId)||({})
-        }else reading=sim.measureFor(samplePoint.x,samplePoint.y,target,receiverPower,receiverId)[0]||({})
+            reading=sim.previewRadio(samplePoint.x,samplePoint.y,target,radioMap(),barriers,receiverPower,receiverId,radioStorey)||({})
+        }else reading=sim.measureFor(samplePoint.x,samplePoint.y,target,receiverPower,receiverId,radioStorey)[0]||({})
     }
     function sampleHere(at,fixed){
         const p=Qt.point(worldX(at.x),worldY(at.y))
@@ -208,16 +262,25 @@ Rectangle {
             const client=points.find(d=>Theme.station(d.type)&&Math.hypot(d.x-p.x,d.y-p.y)<35)
             if(client){pinReceiver(client.id);return}
         }
-        if(receiverId){receiverId=0;receiverPower=15}
+        if(receiverId){meterStorey=radioStorey;receiverId=0;receiverPower=15}
         locked=fixed;samplePoint=p;readSignal()
     }
-    Timer {id:sampleTimer;interval:48;onTriggered:if(board.meterTool&&!board.locked)board.sampleHere(board.pointer,false)}
-    onPointerChanged:if(meterTool&&!locked&&!sampleTimer.running&&pointer.y>62&&pointer.y<height-50)sampleTimer.start()
-    onMeterToolChanged:if(!meterTool){reading={};locked=false;meterId=0;echoIndex=0;pathsPage=false;airPage=false;controller=0;receiverId=0;receiverPower=15;clearTuning()}
+    Timer {id:sampleTimer;interval:48;onTriggered:if(board.meterTool&&!board.locked&&!board.relief)board.sampleHere(board.pointer,false)}
+    onPointerChanged:if(meterTool&&!locked&&!relief&&!sampleTimer.running&&pointer.y>62&&pointer.y<height-50)sampleTimer.start()
+    onMeterToolChanged:if(!meterTool){reading={};locked=false;meterId=0;echoIndex=0;pathsPage=false;airPage=false;controller=0;receiverId=0;receiverPower=15;meterStorey=0;clearTuning()}
     Connections {
         target:sim
-        function onChanged(){if(board.initialRadio.id&&!sim.info(board.initialRadio.id).type)board.initialRadio=({});if(board.meterTool)Qt.callLater(board.readSignal)}
-        function onReset(){board.showDistances=false;board.clearTuning();board.airPage=false;board.initialRadio=({});board.showCoverage=[13,14,15].includes(sim.practiceId);board.suppressCoverage=false;board.heatMap=false;board.editedWall=null;board.offsets=({})}
+        readonly property var network:target
+        function onChanged(){
+            if(board.initialRadio.id&&!network.info(board.initialRadio.id).type)board.initialRadio=({})
+            if(board.meterTool)Qt.callLater(board.readSignal)
+        }
+        function onReset(){
+            board.relief=false;board.showDistances=false;board.clearTuning()
+            board.airPage=false;board.initialRadio=({})
+            board.showCoverage=[13,14,15].includes(network.practiceId)
+            board.suppressCoverage=false;board.heatMap=false;board.editedWall=null;board.offsets=({})
+        }
     }
     Connections {
         target:board.app
@@ -301,6 +364,21 @@ Rectangle {
         let map={}
         for(let d of points)map[d.id]=d
         return map
+    }
+    // Only explicit placements call this. Reopening a topology, changing
+    // its viewport or restoring history must never start hundreds of cues.
+    component DeviceMount:Item {required property Equipment equipment}
+    Component {id:arrival;DeviceArrival {graph:board}}
+    property var variants:({})
+    function welcomeDevice(key,kind){
+        if(!Theme.motion||!nodes[key]?.power)return
+        if(large)refreshViewport()
+        const index=paintedNodes.findIndex(d=>d.id===key)
+        const face=index<0?null:(deviceViews.itemAt(index) as DeviceMount)?.equipment
+        if(!face&&!sparse)return
+        const variant=variants[kind]||0
+        variants[kind]=(variant+1)%3
+        arrival.createObject(face||world,{tile:face||null,nodeKey:key,kind:kind,variant:variant})
     }
     property var flights:[]
     property var queue:[]
@@ -478,6 +556,7 @@ Rectangle {
     Connections {target:Theme;function onDarkChanged(){surface.requestPaint()}}
     Canvas {
         id:surface;anchors.fill:parent
+        opacity:board.displayRadio&&!board.heatMap?.65:1
         onPaint:{
             let ctx=getContext("2d");ctx.reset()
             if(!board.grid)return
@@ -541,6 +620,7 @@ Rectangle {
             let x=board.worldX(e.x),y=board.worldY(e.y)
             if(board.wallTool){
                 let spec=Object.assign({},board.partitions[board.materialIndex]||board.partitions[3],{x:board.align(board.worldX(down.x)),y:board.align(board.worldY(down.y)),x2:board.align(x),y2:board.align(y)})
+                spec.storey=board.drawingStorey
                 let id=sim.wall(spec)
                 if(id>0)uiAudio.play("wall")
                 if(id>0&&!(e.modifiers&Qt.ShiftModifier)){app.cancelTool();app.select(id)}
@@ -644,6 +724,7 @@ Rectangle {
             delegate:Partition{
                 required property int index
                 graph:board;spec:board.barriers[index]||({x:0,y:0,x2:0,y2:0})
+                opacity:board.displayRadio&&!selected&&(spec.storey||1)!==board.radioStorey ? 0.28 : 1
             }
         }
         Partition {graph:board;visible:!!board.draftWall;draft:true;spec:board.draftWall||({x:0,y:0,x2:0,y2:0,title:""})}
@@ -675,6 +756,7 @@ Rectangle {
                 property bool down:app.testing?failed:modelData.left==="down"||modelData.right==="down"
                 x:a.x;y:a.y
                 Item{
+                    id:cableAxis
                     width:wire.len;height:16;y:-8
                     transformOrigin:Item.Left;rotation:Math.atan2(wire.dy,wire.dx)*180/Math.PI
                     Rectangle {
@@ -727,7 +809,7 @@ Rectangle {
                             property string port:index?wire.modelData.pb||"":wire.modelData.pa||""
                             property string token:"end"+wire.modelData.id+"x"+index
                             property real offset:Math.min(wire.len*.38,Math.abs(wire.dy)>Math.abs(wire.dx)&&((index===0&&wire.dy>0)||(index===1&&wire.dy<0))?96:(board.nodes[device]?.type==="switch"?60:50))
-                            x:(index?wire.len-offset:offset)-width/2;anchors.verticalCenter:parent.verticalCenter
+                            x:(index?wire.len-offset:offset)-width/2;y:(cableAxis.height-height)/2
                             width:12;height:12;radius:6;color:wire.failed?Theme.red:wire.highlighted?Theme.green:Theme.status(index?wire.modelData.right:wire.modelData.left)
                             border.color:Theme.paper;border.width:2
                             MouseArea{
@@ -767,9 +849,11 @@ Rectangle {
             transformOrigin:Item.Left;rotation:Math.atan2(dy,dx)*180/Math.PI;color:Theme.accent
         }
         Repeater {
+            id:deviceViews
             model:nodeRows
-            delegate:Item {
+            delegate:DeviceMount {
                 id:dev
+                equipment:tile
                 required property int objectKey
                 property var modelData:board.nodes[objectKey]||({name:"",type:""})
                 visible:modelData.id!==undefined
@@ -832,7 +916,8 @@ Rectangle {
                         id:addr;objectName:"nodeAddress"+dev.uid
                         y:22;anchors.horizontalCenter:parent.horizontalCenter;mono:true;muted:true;font.pixelSize:13
                         text:{
-                            if(dev.modelData.type==="ap")return dev.modelData.ssid||""
+                            if(dev.modelData.type==="ap")return (dev.modelData.ssid||"")+
+                                (board.multipleStoreys&&board.displayRadio?" · "+(dev.modelData.storey||1)+" эт.":"")
                             if(app.pane==="guide"&&app.showingFlow&&app.hasProbe){
                                 if(dev.uid===app.sourceProbe&&app.probeResult.sourceIp)return app.probeResult.sourceIp
                                 if(dev.uid===app.targetProbe&&app.probeResult.ip)return app.probeResult.ip
@@ -930,7 +1015,12 @@ Rectangle {
         }
         Connections {target:board;function onRadioReadyChanged(){if(board.radioReady)redrawNote.delayPassed=false}}
     }
-    RadioTools {graph:board;visible:board.toolsVisible;y:12;anchors.horizontalCenter:parent.horizontalCenter;z:8}
+    Loader {
+        id:surfaceView
+        anchors.fill:parent;z:20;active:board.relief&&board.canProject&&fields.count>0
+        sourceComponent:WaveSurface{graph:board;field:fields.itemAt(0)}
+    }
+    RadioTools {graph:board;visible:board.toolsVisible&&!board.relief;y:12;anchors.horizontalCenter:parent.horizontalCenter;z:8}
     Rectangle {
         visible:board.displayRadio&&board.heatMap&&board.sources.length>0&&board.width>560
         anchors.left:parent.left;anchors.leftMargin:14;anchors.bottom:parent.bottom;anchors.bottomMargin:60
@@ -1055,4 +1145,3 @@ Rectangle {
         }
     }
 }
-

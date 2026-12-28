@@ -26,18 +26,24 @@ struct Layer {
     int mhz=0;
     Complex eps{};
     double kd=0,transmitScale=1,reflectScale=1;
+    // Parallel partitions on a ray often have identical incidence. A bin
+    // selects a slot only. Cache hits must exactly match the canonical
+    // angle and roughness, independent of which path was traced first.
+    struct Incidence { double cosine=-1., roughness=0.; Surface result{}; };
+    std::array<Incidence,32> recent;
 
-    // ITU-R P.2040-4, (37a), (43a-b), (44). The electric field is vertical,
-    // the rays and surface normals are in the horizontal plane (TE).
-    Fields evaluate(double cosI)const{
+    // ITU-R P.2040-4, (37a-b), (43a-b), (44). Vertical walls use
+    // perpendicular polarisation. For horizontal slabs use parallel (TM).
+    Fields evaluate(double cosI,bool parallel=false)const{
         auto q=std::sqrt(eps-(1.-cosI*cosI));
-        auto r=(cosI-q)/(cosI+q);
+        auto r=parallel?(eps*cosI-q)/(eps*cosI+q):(cosI-q)/(cosI+q);
         auto p=std::exp(Complex(0,-kd)*q);
         auto denom=1.-r*r*p*p;
         return {(1.-r*r)*p/denom,r*(1.-p*p)/denom};
     }
     void calibrate(int index,int frequency){
         mhz=frequency;
+        for(auto& slot:recent)slot.cosine=-1.;
         // E10589, Tables 1-2, geometric thickness and fitted dielectric
         // constants / loss tangents. For concrete use P.2040 Table 3.
         static constexpr double mm[]={12.8,2.5,37.7,102.,102.,203.};
@@ -56,13 +62,18 @@ struct Layer {
 };
 } // namespace
 
-Surface surface(const Wall& wall,const Band& band,double cosI){
+static Surface materialResponse(const Wall& wall,const Band& band,double cosI,bool parallel){
     cosI=std::clamp(cosI,0.,1.);
+    // Equivalent directions can differ in their last few bits when a ray
+    // is split at a reflection. Canonicalize before *both* lookup and
+    // calculation. The step in cos(theta) is below 8e-15, not the 1/4096
+    // quantization used for the coarse heat map.
+    cosI=std::floor(cosI*0x1p47+.5)*0x1p-47;
     if(!wall.specimen)return {double(wall.loss(band.ghz)),0.,fresnel(wall,band,cosI)};
     int mhz=band.frequency();
     double sigma=4.*pi*wall.roughMm*.001*mhz*1.e6*cosI/c0;
-    double coherent=std::exp(-.5*sigma*sigma);
     if(wall.material==Material::Metal){
+        const auto coherent=std::exp(-.5*sigma*sigma);
         // Good conductor with no openings. Cap through loss at the editor's
         // numerical limit. The reflecting interface still has a finite impedance.
         auto q=std::sqrt(permittivity(Material::Metal,mhz*.001)-(1.-cosI*cosI));
@@ -71,17 +82,32 @@ Surface surface(const Wall& wall,const Band& band,double cosI){
     const int index=wall.material==Material::Concrete&&wall.specimen==2
                        ?5:std::clamp(int(wall.material),0,4);
     // Qt's image worker and the event engine must not share mutable lookup state.
-    thread_local std::array<Layer,6> cache;
-    auto& layer=cache[index];
+    thread_local std::array<Layer,7> cache;
+    auto& layer=cache[parallel?6:index];
     if(layer.mhz!=mhz)layer.calibrate(index,mhz);
-    auto f=layer.evaluate(cosI);
+    auto& hit=layer.recent[unsigned(cosI*16384.)%layer.recent.size()];
+    if(hit.cosine==cosI&&hit.roughness==wall.roughMm)return hit.result;
+    const auto coherent=std::exp(-.5*sigma*sigma);
+    auto f=layer.evaluate(cosI,parallel);
     // Apply the slab's angular response to the measured normal-incidence
     // energy. Independent laboratory T/R curves can slightly exceed unity.
     // Keep transmitted power and bound the specular component by the remainder.
     double t=std::clamp(std::norm(f.transmit)*layer.transmitScale,0.,1.);
     double r=std::min(1.-t,std::norm(f.reflect)*layer.reflectScale);
     double phase=std::remainder(std::arg(f.transmit)+layer.kd*cosI,2.*pi);
-    return {-dbm(t),phase,std::polar(coherent*std::sqrt(r),std::arg(f.reflect))};
+    hit={cosI,wall.roughMm,{-dbm(t),phase,std::polar(coherent*std::sqrt(r),std::arg(f.reflect))}};
+    return hit.result;
+}
+
+Surface surface(const Wall& wall,const Band& band,double cosI){
+    return materialResponse(wall,band,cosI,false);
+}
+
+Surface floorSurface(const Band& band,double cosI){
+    // 203 mm plain concrete, not a reinforced slab or a building-wide
+    // empirical floor-loss factor. Normal incidence uses the NIST sample.
+    static constexpr Wall slab{0,{},{},0,0,0,Material::Concrete,0,2};
+    return materialResponse(slab,band,cosI,true);
 }
 
 namespace {

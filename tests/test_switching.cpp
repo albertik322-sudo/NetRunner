@@ -275,7 +275,34 @@ static void codec(){
     EXPECT(msg&&msg->vlans==advertisement.vlans);
     part[40]=0;EXPECT(!l2::Vtp::decode({l2::vtp,part.data(),part.size()}));
 }
+static void secureAddresses(){
+    Lab x(1);
+    auto cli=[&](std::string value){return x.ac.execute("switchport port-security "+value);};
+    x.cfg(x.ac,"interface Fa0/1\nswitchport port-security\nswitchport port-security violation protect");
+    const auto addr=x.left.nic().mac.str();
+    const std::string direct="mac-address "+addr;
+    EXPECT(cli(direct).empty());
+    EXPECT(cli(direct).empty()); // idempotent
+    EXPECT(x.ac.running().find("switchport port-security "+direct+"\n")!=std::string::npos);
+    EXPECT(!cli("mac-address 0200.0102.0304").empty()); // limit reached
+    EXPECT(!cli("mac-address 00:00:00:00:00:00").empty());
+    EXPECT(!cli("mac-address 01:00:00:00:00:01").empty());
+    EXPECT(!cli("mac-address 02:00:00:00:00:02x").empty());
+    x.advance(4*SEC);
+    EXPECT(x.ping());
+    EXPECT(cli("maximum 2").empty());
+    EXPECT(cli("mac-address 0200.0102.0304").empty());
+    EXPECT(!cli("maximum 1").empty());
+    EXPECT(cli("mac-address sticky").empty());
+    x.roundtrip(x.ac);
+    EXPECT(x.ac.execute("no switchport port-security mac-address 02:00:01:02:03:04").empty());
+    EXPECT(x.ac.running().find("02:00:01:02:03:04")==std::string::npos);
+    EXPECT(cli("maximum 1").empty());
+    EXPECT(x.ac.running().find("sticky "+addr)==std::string::npos);
+    x.roundtrip(x.ac);
+}
 int main(){
+    secureAddresses();
     codec();bundle("active","passive",true);bundle("active","active",true);bundle("passive","passive",false);
     bundle("on","on",true);bundle("desirable","auto",true);bundle("auto","auto",false);
     bundle("active","desirable",false);

@@ -115,6 +115,7 @@ int runInteractions(QQuickWindow* w,Bridge* b){
         settle(230);
         expect(flag(b->info(uid),"bound"),QString("lease usable on host %1").arg(uid));
     };
+    #include "InteractionArrival.inc"
     #include "InteractionCanvas.inc"
     #include "InteractionChoices.inc"
     #include "InteractionPet.inc"

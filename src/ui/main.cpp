@@ -106,6 +106,10 @@ int main(int argc,char** argv){
     app.setOrganizationName("NetTracer");
     const auto args=app.arguments();
 #ifdef NETTRACER_QA
+    // Load the ordinary packaged QML with isolated services. No test
+    // window, recorded actions, settings, network or special screen.
+    const bool startup=args.contains("--qml-startup");
+    if(startup&&QGuiApplication::platformName()!="offscreen")return 8;
     bool strict=args.contains("--samsung");
     QScreen* display=nullptr;
     for(auto s:app.screens()){
@@ -121,7 +125,7 @@ int main(int argc,char** argv){
     qaDisplay|=args.contains("--virtual-display")&&qEnvironmentVariable("NETTRACER_XVFB")==qEnvironmentVariable("DISPLAY")
         &&qEnvironmentVariable("DISPLAY").startsWith(':')&&QGuiApplication::platformName()=="xcb";
 #endif
-    const bool automated=qaDisplay && (args.contains("--pan-test")||args.contains("--test-ui")||args.contains("--capture"));
+    const bool automated=startup||(qaDisplay && (args.contains("--pan-test")||args.contains("--test-ui")||args.contains("--capture")));
 #else
     QScreen* display=app.primaryScreen();
     constexpr bool automated=false;
@@ -177,7 +181,7 @@ int main(int argc,char** argv){
     engine.rootContext()->setContextProperty("startupError",error);
     engine.rootContext()->setContextProperty("targetDisplay",display);
 #ifdef NETTRACER_QA
-    if(automated){
+    if(automated&&!startup){
         // Keep the production QML tree free of scenario setup and scripted clicks.
         // Load additional window members only for an isolated test session.
         const bool dev=args.contains("--dev-ui");
@@ -197,6 +201,9 @@ int main(int argc,char** argv){
     if(engine.rootObjects().isEmpty())return 1;
     auto window=qobject_cast<QQuickWindow*>(engine.rootObjects().first());
     if(!window)return 2;
+#ifdef NETTRACER_QA
+    if(startup)return window->isVisible()?9:0;
+#endif
     const auto api=window->rendererInterface()->graphicsApi();
 #ifdef Q_OS_WIN
     // Do this on our own window before the swap chain is created. Qt

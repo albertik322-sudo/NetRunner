@@ -4,6 +4,7 @@
 #pragma once
 #include "LinkPhysics.h"
 #include "Engine.h"
+#include "WifiRate.h"
 #include <map>
 #include <set>
 #include <memory>
@@ -61,6 +62,7 @@ inline Access category(const uint8_t* frame,size_t bytes,bool trust=true){
 struct AirFormat {
     int band=50,streams=1,guardNs=800;
     unsigned phyMbps=0;
+    uint32_t bits6=0; // negotiated payload per symbol, in sixths of a bit
     unsigned rtsThreshold[2]={2347,2347}; // transmitter's MPDU threshold in octets
     bool he=false,protectedData=false,trustDscp=true;
     double share=1;
@@ -80,20 +82,8 @@ struct AirFormat {
     size_t psduBytes(size_t octets,bool management)const{
         return (octets>=14?octets-14:octets)+26+8+4+(protectedData&&!management?16:0);
     }
-    Ns duration(size_t octets,uint64_t bps,bool group,bool management)const{
-        // Three-address QoS data header, SNAP, MAC FCS, optional CCMP overhead.
-        // On the bridge-facing side a 14-byte Ethernet header was present.
-        size_t psdu=psduBytes(octets,management);
-        const Ns extension=band==24?6*US:0;
-        if(group||management)return basic(psdu,6)+extension;
-        const unsigned ltf=streams<=1?1:streams==2?2:4;
-        const Ns symbol=he?12800+guardNs:4000;
-        const Ns preamble=he?36*US+ltf*(guardNs==3200?16*US:8*US)
-                            :((band==24?32:36)+4*ltf)*US;
-        const uint64_t rate=phyMbps?uint64_t(phyMbps)*1'000'000:bps;
-        const uint64_t ndbps=std::max<uint64_t>(1,(rate*symbol+500'000'000)/1'000'000'000);
-        return preamble+symbol*((16+psdu*8+6+ndbps-1)/ndbps)+extension;
-    }
+    Ns preamble()const;
+    Ns duration(size_t octets,uint64_t bps,bool group,bool management)const;
     Ns response(bool group,bool management,Ns propagation)const{
         if(group)return 0;
         const unsigned basicRate=management||phyMbps<12?6:phyMbps<24?12:24;

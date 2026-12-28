@@ -1,7 +1,10 @@
-// OSPF timers are measured in simulated seconds, including retransmissions.
+// Each interface has its own Hello timer. Inactivity runs from the last
+// received Hello, even when a different port resets the routing tick.
 void Router::ospfTick(bool restart){
     if(!eng||!ospfId)return;
     auto now=eng->now();
+    Ns due=now+SEC;
+    auto wake=[&](Ns t){if(t>now&&t<due)due=t;};
     if(ospfProcess!=ospfId||ospfIdentity!=rid()){
         ospfReset();ospfProcess=ospfId;ospfIdentity=rid();restart=true;
     }
@@ -53,6 +56,7 @@ void Router::ospfTick(bool restart){
             if(ospfPorts.count(i))elect.insert(i);
             continue;
         }
+        wake(nb.seen+ifaces[i].deadInterval*SEC);
         auto interval=ifaces[i].retransmit*SEC;
         if((nb.state==State::ExStart||(nb.state==State::Exchange&&nb.master))&&nb.sendDdAt<=now){
             ++ospfStats.retries;ospfSend(i,2,nb.lastDd,nb.address);nb.sendDdAt=now+interval;
@@ -60,11 +64,16 @@ void Router::ospfTick(bool restart){
         if(nb.state==State::Loading&&nb.sendRequestsAt<=now){
             ++ospfStats.retries;ospfRequests(it->first);
         }
-        for(auto& [k,r]:nb.pending)if(r.due<=now){
-            auto newer=database.find(k);
-            if(newer!=database.end()&&compare(newer->second.raw.data(),r.raw.data())>=0)
-                r.raw=ospfInstance(newer->second);
-            ospfSendLsa(it->first,r.raw,true);r.due=now+interval;
+        if(nb.state==State::ExStart||(nb.state==State::Exchange&&nb.master))wake(nb.sendDdAt);
+        if(nb.state==State::Loading)wake(nb.sendRequestsAt);
+        for(auto& [k,r]:nb.pending){
+            if(r.due<=now){
+                auto newer=database.find(k);
+                if(newer!=database.end()&&compare(newer->second.raw.data(),r.raw.data())>=0)
+                    r.raw=ospfInstance(newer->second);
+                ospfSendLsa(it->first,r.raw,true);r.due=now+interval;
+            }
+            wake(r.due);
         }
         ++it;
     }
@@ -72,7 +81,9 @@ void Router::ospfTick(bool restart){
         if(ospfSilent(i))continue;
         if(line.waiting&&now>=line.waitUntil){line.waiting=false;elect.insert(i);}
         if(elect.count(i)){ospfElect(i);ospfAdjacencies(i);}
-        if(restart||line.nextHello<=now)hello(i);
+        if(line.nextHello<=now)hello(i);
+        wake(line.nextHello);
+        if(line.waiting)wake(line.waitUntil);
     }
     std::vector<Key> expired;
     for(auto& [k,l]:database){
@@ -82,6 +93,16 @@ void Router::ospfTick(bool restart){
     }
     for(auto& k:expired){ospfFlush(k);changed=true;}
     if(changed)ospfRebuild();
+    // routingTick runs at least once per second. Arm only the earlier
+    // deadline and share the wake-up across interfaces and neighbours.
+    if(due<now+SEC&&(!ospfTimerDue||due<ospfTimerDue)){
+        ospfTimerDue=due;
+        eng->scheduleEpochFor(this,due-now,&ospfEpoch,ospfEpoch,[this,due](){
+            if(ospfTimerDue!=due)return;
+            ospfTimerDue=0;
+            if(ospfId&&powered)ospfTick(false);
+        });
+    }
 }
 void Router::receiveOspf(int i,Ipv4 src,Ipv4 dst,const uint8_t* p,size_t len){
     if(!eng||!ospfId||ospfIdentity!=rid()||!ospfPorts.count(i)||ospfSilent(i)||!online(i)||len<24||len>24+bodyLimit||

@@ -127,7 +127,8 @@ void Ospf6::wake(Ns when){
     ip.engine.scheduleEpochFor(this,due-ip.now(),&generation,generation,[this]{due=0;tick();});
 }
 void Ospf6::schedule(){
-    if(!calculate)calculate=ip.now()+5*MS;
+    // An ordinary SPF request can preempt an LSA pacing deadline.
+    if(!calculate||calculate>ip.now()+5*MS)calculate=ip.now()+5*MS;
     wake(calculate);
 }
 void Ospf6::tick(){

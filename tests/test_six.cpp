@@ -64,6 +64,34 @@ int main(int argc,char** argv){
     auto snap=b.snapshot();EXPECT(b.save(url));EXPECT(b.open(url));b.advance(SEC);EXPECT(b.snapshot()==snap);
     EXPECT(str(station(),"state")=="Подключено"&&str(station(),"auth")=="owe");
     EXPECT(b.probe(client,server));b.advance(SEC);EXPECT(b.probeStatus()["received"]==1);
+    // On a preferred scanning channel the station may send a directed
+    // request after the 20 TU listening window. An earlier beacon wins.
+    auto listen=b.info(ap)["radio"].toMap();
+    listen["op"]="radio";listen["unsolicited"]=false;listen["width"]=20;
+    listen["channel"]=5;
+    int directed=0,passive=0;
+    for(int round=0;round<6;++round){
+        EXPECT(b.configure(ap,listen));b.advance(230*MS);
+        EXPECT(str(station(),"state")=="Подключено");
+        if(history().contains("Probe Request")){
+            ++directed;
+            bool waited=false;
+            for(const auto& item:station()["management"].toList()){
+                auto rec=item.toMap();
+                if(str(rec,"frame")=="Probe Request")
+                    waited=rec["elapsedUs"].toLongLong()>=20480;
+            }
+            EXPECT(waited);
+        }else ++passive;
+    }
+    EXPECT(directed>0&&passive>0);
+    listen["channel"]=1;
+    EXPECT(b.configure(ap,listen));b.advance(320*MS);
+    EXPECT(str(station(),"state")=="Подключено"&&!history().contains("Probe Request"));
+    EXPECT(!flag(b.info(ap)["radio"].toMap(),"unsolicited"));
+    auto document=b.snapshot();EXPECT(b.load(document));b.advance(SEC);
+    EXPECT(b.snapshot()==document&&!flag(b.info(ap)["radio"].toMap(),"unsolicited"));
+    listen["unsolicited"]=42;EXPECT(!b.configure(ap,listen));
 #endif
     std::cout<<checks<<" Wi-Fi 6E checks, "<<failures<<" failures\n";
     return failures?1:0;

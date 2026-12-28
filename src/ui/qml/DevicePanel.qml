@@ -376,8 +376,9 @@ Column {
                 LabelText {text:"Если лимит превышен"}
                 Choice {id:violation;width:parent.width;model:["Заблокировать порт","Отбросить и учесть","Отбросить молча"];currentIndex:Math.max(0,["shutdown","restrict","protect"].indexOf(portPage.current.violation))}
                 Check {id:sticky;checked:!!portPage.current.sticky;text:"Запоминать MAC в конфигурации";width:parent.width}
-                Para {text:"Изучено  "+(portPage.current.learned||[]).length+"  ·  Нарушений  "+(portPage.current.violations||0)}
-                Check {id:forget;visible:!!portPage.current.learned?.length;checked:false;text:"Очистить список при сохранении";width:parent.width}
+                Para {text:"Занято мест  "+(portPage.current.learned||[]).length+"  ·  Нарушений  "+(portPage.current.violations||0)}
+                Para {visible:!!portPage.current.fixedMac?.length;small:true;text:"Закреплены вручную  "+(portPage.current.fixedMac||[]).join(", ")}
+                Check {id:forget;visible:(portPage.current.learned||[]).length>(portPage.current.fixedMac||[]).length;checked:false;text:"Забыть выученные MAC при сохранении";width:parent.width}
             }
             Check {id:nonegate;visible:panel.sw&&!portPage.guided&&portPage.advanced&&!portPage.negotiate;checked:!!portPage.current.nonegotiate;text:"Не отправлять DTP";help:"Не предлагать соседу сменить режим соединения."}
             FormField {id:voice;visible:panel.sw&&!portPage.guided&&portPage.advanced&&!portPage.trunk;label:"Голосовая VLAN";value:String(portPage.current.voice||0);hint:"Задайте тег для IP-телефона. 0 отключает голосовую VLAN."}

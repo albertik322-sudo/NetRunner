@@ -57,7 +57,7 @@ struct Iface {
     std::string vrf;
     bool mpls=false,ldp=false,loopback=false;
     std::map<Ipv4, ArpEntry> arp;
-    std::map<Ipv4, bool> arpPending;
+    std::map<Ipv4, uint32_t> arpPending;
 };
 
 class Router : public Node {
@@ -230,6 +230,13 @@ public:
         return -1;
     }
 
+    void clearArp(int index){
+        ifaces[index].arp.clear();
+        ifaces[index].arpPending.clear();
+        waiters.erase(std::remove_if(waiters.begin(),waiters.end(),
+            [index](const auto& w){return w.ifIndex==index;}),waiters.end());
+    }
+
     void setIp(int ifIndex, Ipv4 addr, int prefix) {
         if(ifIndex<0||ifIndex>=int(ifaces.size())||prefix<0||prefix>32) return;
         if(ifaces[ifIndex].gre||(ifaces[ifIndex].loopback&&addr.v&&prefix!=32))return;
@@ -238,15 +245,14 @@ public:
             wan.erase(ifIndex);
             // The unicast RELEASE sent with the old lease may still be
             // resolving its next hop. Only that pending packet was kept.
-            auto resolving=std::move(ifaces[ifIndex].arpPending);
+            ifaces[ifIndex].arp.clear();
             assignIp(ifIndex,addr,prefix);
-            ifaces[ifIndex].arpPending=std::move(resolving);
             return;
         }
+        if(ifaces[ifIndex].ip!=addr||ifaces[ifIndex].prefixLen!=prefix)clearArp(ifIndex);
         assignIp(ifIndex,addr,prefix);
     }
     void assignIp(int ifIndex,Ipv4 addr,int prefix){
-        ifaces[ifIndex].arp.clear();ifaces[ifIndex].arpPending.clear();
         ifaces[ifIndex].ip = addr;
         if(natPort==ifIndex&&nat.insideGlobal!=addr){nat.insideGlobal=addr;nat.table.clear();}
         ifaces[ifIndex].prefixLen = prefix;
@@ -411,7 +417,7 @@ public:
                 auto result=fragments.input(*eng,this,inIf,*h,p,[this](int scope,const auto& first){
                     if(!powered||scope<0||!online(scope)||!ifaces[scope].vrf.empty())return;
                     if(isOwnAddress(Ipv4(rd32(first.data()+16))))
-                        icmpSend(ICMP_TIME_EXCEEDED,1,Ipv4(rd32(first.data()+12)),first.data());
+                        icmpSend(ICMP_TIME_EXCEEDED,1,Ipv4(rd32(first.data()+12)),first.data(),first.size());
                 });
                 if(result.status==ip4::Reassembly::Result::Delivered){
                     onIpv4(inIf,result.packet.data(),result.packet.size());
@@ -483,11 +489,11 @@ public:
             }
             if(h->proto==PROTO_UDP){
                 wireServices();
-                if(!udp.input(h->src,h->dst,payload,h->totalLen-20))icmpSend(ICMP_DEST_UNREACH,ICMP_UNREACH_PORT,h->src,p,0,inIf);
+                if(!udp.input(h->src,h->dst,payload,h->totalLen-20))icmpSend(ICMP_DEST_UNREACH,ICMP_UNREACH_PORT,h->src,p,len,0,inIf);
             }
             if(h->proto!=PROTO_UDP&&h->proto!=PROTO_TCP&&h->proto!=PROTO_ICMP&&
                h->proto!=89&&h->proto!=eigrp::proto&&h->proto!=47&&h->proto!=50){
-                icmpSend(ICMP_DEST_UNREACH,ICMP_UNREACH_PROTO,h->src,p,0,inIf);
+                icmpSend(ICMP_DEST_UNREACH,ICMP_UNREACH_PROTO,h->src,p,len,0,inIf);
                 decision="Неизвестный протокол IPv4. Возвращаем ICMP Protocol Unreachable.";
             }
             if (h->proto == PROTO_ICMP && h->totalLen >= Ipv4Hdr::LEN + 8 && payload[0] == ICMP_ECHO && !payload[1]) {
@@ -596,12 +602,11 @@ public:
 
     void forward(int inIf,const Ipv4Hdr& h,const uint8_t* p,size_t len,
                  const uint8_t* original=nullptr,bool reflection=false) {
-        (void)len;
         const auto* quote=original?original:p; // The sender saw this tuple before DNAT.
         // TTL истёк — время жизни превышено
         if (h.ttl <= 1) {
             decision="TTL исчерпан. Возвращаем ICMP Time Exceeded.";
-            icmpSend(ICMP_TIME_EXCEEDED, 0, h.src, quote);
+            icmpSend(ICMP_TIME_EXCEEDED, 0, h.src, quote, len);
             return;
         }
         auto tunnel=inIf>=0?tunnelFor(h.src,h.dst):nullptr;
@@ -610,7 +615,7 @@ public:
         if(!tunnel&&(!labels.routes.empty()||!labels.learned.empty())&&imposeLabel(inIf,{},h,p,knownRoute?&r:nullptr))return;
         if (!tunnel&&!knownRoute) {
             decision="Маршрут не найден. ";
-            decision+=icmpSend(ICMP_DEST_UNREACH,ICMP_UNREACH_NET,h.src,quote,0,inIf)?
+            decision+=icmpSend(ICMP_DEST_UNREACH,ICMP_UNREACH_NET,h.src,quote,len,0,inIf)?
                 "Возвращаем ICMP Network Unreachable.":"Ответ ICMP подавлен.";
             return;
         }
@@ -653,7 +658,7 @@ public:
         if(!inspect(outIf))return;
         if(h.totalLen>ipMtu(outIf)&&(h.flagsFrag&ip4::df)){
             ++mtuErrors;
-            bool sent=icmpSend(ICMP_DEST_UNREACH,4,h.src,quote,uint16_t(ipMtu(outIf)),inIf);
+            bool sent=icmpSend(ICMP_DEST_UNREACH,4,h.src,quote,len,uint16_t(ipMtu(outIf)),inIf);
             decision="Длина "+std::to_string(h.totalLen)+" байт превышает MTU "+std::to_string(ipMtu(outIf))+
                 " на "+ports[outIf]->name+". DF запрещает фрагментацию. "+(sent?"Отправлено ICMP 3/4.":"Ответ ICMP 3/4 подавлен.");
             return;
@@ -723,12 +728,18 @@ public:
     }
 
     void arpResolve(int index,Ipv4 target,int attempt=1){
-        if(!eng || ifaces[index].arpPending.count(target))return;
-        ifaces[index].arpPending[target]=true;
+        if(!eng || index<0 || index>=int(ifaces.size()) || ifaces[index].arpPending.count(target))return;
+        // A new cable or address can start another exchange before this timeout.
+        const auto ticket=++epochArp;
+        ifaces[index].arpPending[target]=ticket;
         arpSendRequest(index,target);
-        eng->scheduleFor(this,SEC,[this,index,target,attempt](){
+        eng->scheduleFor(this,SEC,[this,index,target,attempt,ticket](){
+            if(index>=int(ifaces.size()))return;
             auto& in=ifaces[index];
-            if(!in.arpPending.erase(target) || in.arp.count(target))return;
+            auto pending=in.arpPending.find(target);
+            if(pending==in.arpPending.end()||pending->second!=ticket)return;
+            in.arpPending.erase(pending);
+            if(in.arp.count(target))return;
             if(attempt<3) return arpResolve(index,target,attempt+1);
             std::vector<std::vector<uint8_t>> expired;
             for(auto it=waiters.begin();it!=waiters.end();) {
@@ -739,7 +750,7 @@ public:
             }
             for(const auto& pkt:expired){
                 auto h=Ipv4Hdr::parse(pkt.data(),pkt.size());
-                if(h && !isOwnAddress(h->src)) icmpSend(ICMP_DEST_UNREACH,1,h->src,pkt.data());
+                if(h && !isOwnAddress(h->src)) icmpSend(ICMP_DEST_UNREACH,1,h->src,pkt.data(),pkt.size());
             }
         });
     }
@@ -837,21 +848,16 @@ public:
         ipOut(outIf, nextHop, pkt);
     }
 
-    bool icmpSend(uint8_t type,uint8_t code,Ipv4 dst,const uint8_t* origPkt,uint16_t mtu=0,int ingress=-1){
+    bool icmpSend(uint8_t type,uint8_t code,Ipv4 dst,const uint8_t* origPkt,size_t available,uint16_t mtu=0,int ingress=-1){
         if(type==ICMP_DEST_UNREACH){
             if(ingress<0)ingress=direct(dst);
             if(ingress>=0&&!ifaces.at(ingress).unreachables)return false;
         }
-        auto n=std::min<int>(rd16(origPkt+2),28);
-        if(!ip4::mayReplyWithError(origPkt)||dst.isZero()||dst.isLimitedBroadcast())return false;
+        if(dst.isZero()||dst.isLimitedBroadcast())return false;
+        auto pl=ip4::errorMessage(origPkt,available,type,code,mtu);
+        if(pl.empty())return false;
         for(auto& f:ifaces)if(f.ip.v&&
             (isDirectedBroadcast(dst,f.ip,f.prefixLen)||isDirectedBroadcast(Ipv4(rd32(origPkt+16)),f.ip,f.prefixLen)))return false;
-        std::vector<uint8_t> pl(8+n);
-        pl[0] = type; pl[1] = code;
-        if(mtu)wr16(pl.data()+6,mtu);
-        std::copy_n(origPkt, n, pl.data() + 8);
-        wr16(pl.data() + 2, 0);
-        wr16(pl.data() + 2, ipChecksum(pl.data(), pl.size()));
         ipSendLocal(dst, PROTO_ICMP, pl);return true;
     }
 

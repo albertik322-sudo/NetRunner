@@ -3,7 +3,128 @@
 using namespace net::rf;
 static int checks=0,failures=0;
 #define EXPECT(expr) do{++checks;if(!(expr)){std::cerr<<"line "<<__LINE__<<": "<<#expr<<"\n";++failures;}}while(false)
+static void storeys(){
+    const Point above{0,0,elevation(2)};
+    const Point upper{0,0,elevation(3)};
+    Wall slab{0,{},{},0,0,0,Material::Concrete,0,2};
+    for(auto band:{Band{24,6,20},Band{50,36,20},Band{60,113,20}}){
+        Site ap{1,{0,0},band,15,0,true,true,1,800,true};
+        const auto transfer=surface(slab,band,1.);
+        auto ray=receive(ap,above,{});
+        EXPECT(ray.hits.size()==1&&ray.slabs==1&&ray.hits.front().id==-1);
+        EXPECT(std::abs(ray.metres-3.)<1e-10);
+        EXPECT(std::abs(ray.slabLoss-transfer.loss)<1e-9);
+        EXPECT(std::abs(ray.directLevel-(ap.atDistance(3.)-transfer.loss))<1e-8);
+        auto two=receive(ap,upper,{});
+        EXPECT(two.slabs==2&&two.hits.size()==2);
+        EXPECT(std::abs(two.wallLoss-2.*transfer.loss)<1e-8);
+        EXPECT(std::abs(two.throughPhase-2.*transfer.phase)<1e-8);
+        Site high=ap;high.at=upper;
+        auto reverse=receive(high,ap.at,{});
+        EXPECT(std::abs(reverse.signal-two.signal)<1e-8);
+        EXPECT(reverse.hits.size()==2&&reverse.hits[0].id==-2&&reverse.hits[1].id==-1);
+        AngularGrid grid;
+        auto tile=receive(high,ap.at,{},-150.,3,&grid);
+        EXPECT(std::abs(tile.signal-two.signal)<.01);
+    }
+    Site tx{1,{0,0},{50,36,20},18,0,true,true,1,800,true};
+    const Point end{40,0,elevation(2)};
+    Wall left{1,{10,-30},{10,30},3,3,3};
+    Wall right{2,{30,-30},{30,30},5,5,5};
+    right.storey=2;
+    Wall wrong=right;wrong.id=3;wrong.storey=1;
+    wrong.db5=22;
+    auto angle=receive(tx,end,{left,right,wrong});
+    EXPECT(std::abs(angle.metres-5.)<1e-12);
+    EXPECT(angle.hits.size()==3&&angle.hits[0].id==1&&angle.hits[1].id==-1&&angle.hits[2].id==2);
+    EXPECT(std::abs(angle.wallLoss-angle.slabLoss-8.)<1e-7);
+    EXPECT(std::abs(angle.slabLoss-floorSurface(tx.band,.6).loss)<1e-8);
+    EXPECT(std::abs(angle.hits.at(0).angle-std::acos(.8)*180./pi)<1e-7);
+    EXPECT(std::abs(angle.hits.at(1).angle-std::acos(.6)*180./pi)<1e-7);
+    Site rx=tx;rx.at=end;
+    auto back=receive(rx,tx.at,{left,right,wrong});
+    EXPECT(std::abs(back.signal-angle.signal)<1e-8);
+    auto same=receive(rx,above,{left,right,wrong});
+    EXPECT(same.hits.size()==1&&same.hits.front().id==2&&same.slabs==0);
+    EXPECT(std::abs(same.wallLoss-5.)<1e-9);
+    // Both bounce points must lie on the finite wall on the proper floor.
+    Wall a{4,{-10,-30},{120,-30},80,80,80,Material::Metal,0,1};
+    auto b=a;b.id=5;b.start.y=b.end.y=30;b.storey=2;
+    const Point exit{100,0,elevation(2)};
+    const auto hall=receive(tx,exit,{a,b});
+    int doubles=0;
+    for(const auto& ray:hall.echoes)if(ray.twice()){
+        ++doubles;
+        EXPECT(ray.id==4&&ray.secondId==5);
+        EXPECT(std::abs(ray.point.z-7.5)<1e-8);
+        EXPECT(std::abs(ray.second.z-22.5)<1e-8);
+        EXPECT(std::abs(ray.metres-std::sqrt(253.))<1e-8);
+        EXPECT(std::abs(ray.wallLoss-floorSurface(tx.band,3./ray.metres).loss)<1e-8);
+    }
+    EXPECT(doubles==1);
+    auto elevated=tx;elevated.at=above;
+    auto ignored=receive(elevated,{100,0,elevation(2)},{a,left});
+    EXPECT(ignored.hits.empty()&&ignored.echoes.empty()&&ignored.edges.empty());
+}
 int main(){
+    storeys();
+    {
+        Site radio{1,{0,0},{50,36,20},15,0,true,true,1,800,true};
+        const Point receiver{100,0};
+        std::vector<Wall> corridor{{1,{-40,-30},{170,-30},80,80,80,Material::Metal,0,1},
+                                   {2,{-40,30},{170,30},80,80,80,Material::Metal,0,1}};
+        const auto result=receive(radio,receiver,corridor);
+        // Unfold the 6 m corridor twice. The end moves 12 m laterally.
+        const auto length=std::hypot(10.,12.);
+        EXPECT(result.echoes.size()==4);
+        EXPECT(std::count_if(result.echoes.begin(),result.echoes.end(),[&](const Echo& e){
+            return std::abs(e.metres-length)<1e-8;
+        })==2);
+        Site opposite=radio;opposite.at=receiver;
+        auto back=receive(opposite,radio.at,corridor);
+        EXPECT(std::abs(back.pointLevel-result.pointLevel)<1e-8);
+        EXPECT(std::abs(back.spread-result.spread)<1e-8);
+        for(const auto& ray:result.echoes)if(ray.twice()){
+            EXPECT(ray.secondId!=ray.id);
+            EXPECT(std::abs(ray.point.x-25.)<1e-8&&std::abs(ray.second.x-75.)<1e-8);
+            EXPECT(std::abs(ray.point.y+ray.second.y)<1e-8);
+            EXPECT(std::abs(ray.firstLeg-length*.25)<1e-8);
+            EXPECT(std::abs(ray.middleLeg-length*.5)<1e-8);
+            EXPECT(std::abs(ray.angle-std::acos(12./length)*180./pi)<1e-8);
+            EXPECT(std::abs(ray.angle-ray.secondAngle)<1e-8);
+            EXPECT(std::abs(ray.delay-(length-10.)*1e9/c0)<1e-8);
+            const auto r=fresnel(corridor[0],radio.band,12./length);
+            EXPECT(std::abs(ray.reflectionDb+2*dbm(std::norm(r)))<1e-8);
+            EXPECT(std::abs(std::remainder(ray.phase-2*std::arg(r)+
+                         2*pi*radio.band.frequency()*.001*ray.delay,2*pi))<1e-8);
+        }
+        auto changed=corridor;
+        changed.push_back({3,{50,-8},{50,8},5,8,11,Material::Glass});
+        auto screened=receive(radio,receiver,changed);
+        EXPECT(screened.echoes.size()==4);
+        for(const auto& ray:screened.echoes)EXPECT(ray.wallLoss==(ray.twice()?8.:0.));
+        changed.back().db5=80;
+        // A practical receiver threshold excludes both attenuated paths.
+        EXPECT(receive(radio,receiver,changed,-90.).echoes.size()==2);
+        changed=corridor;
+        changed[0].start.x=40;
+        EXPECT(receive(radio,receiver,changed).echoes.size()==3);
+        changed[1].start=changed[1].end;
+        EXPECT(receive(radio,receiver,changed).echoes.size()==1);
+        changed=corridor;
+        changed[1].roughMm=4.;
+        auto rough=receive(radio,receiver,changed);
+        for(const auto& e:rough.echoes)if(e.twice())
+            EXPECT(e.reflectionDb>result.echoes.back().reflectionDb+.5);
+        auto split=corridor[0];split.id=4;split.end.x=25.;
+        changed=corridor;changed[0].start.x=25.;changed.push_back(split);
+        EXPECT(receive(radio,receiver,changed).echoes.size()==4);
+        EXPECT(receive(radio,receiver,corridor,-130.,2).echoes.size()==2);
+        radio.reflections=false;
+        EXPECT(receive(radio,receiver,corridor).echoes.empty());
+        radio.reflections=true;radio.measured=false;
+        EXPECT(receive(radio,receiver,corridor).echoes.size()==2);
+    }
     Site ap{1,{-30,40},{24,6,20},15,0};
     Point rx{30,40};
     Wall mirror{8,{-100,0},{100,0},28,36,39,Material::Metal};

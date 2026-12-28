@@ -70,6 +70,7 @@ struct WifiJoin:std::enable_shared_from_this<WifiJoin> {
     void log(QString name,int dir=-1,int bytes=0,const phy::AirResult& result={},Ns queued=0){
         if(r.joinTrace.size()==40)r.joinTrace.removeFirst();
         r.joinTrace<<Map{{"frame",name},{"dir",dir},{"bytes",bytes},{"at",qs(durationRu(clock.now()-started))},
+            {"elapsedUs",qulonglong((clock.now()-started)/US)},
             {"retry",int(result.attempt?result.attempt-1:0)},{"collisions",int(result.collisions)},
             {"queue",qs(durationRu(queued))},{"lost",result.lost}};
     }
@@ -160,14 +161,23 @@ struct WifiJoin:std::enable_shared_from_this<WifiJoin> {
             done();
         });
     }
+    void askForSsid(){
+        if(!scanning||r.ssid.isEmpty())return;
+        send(Kind::ProbeRequest,"Probe Request",true,[this]{
+            send(Kind::ProbeResponse,"Probe Response",false,[this]{authenticate();});
+        });
+    }
     void probe(){
         ++token;scanning=true;
         if(++probes>4){failed("Точка не ответила на поиск",true);return;}
-        bool passive=ap.radio.band==60;
-        later(passive?120*MS:wlan::ProbeWait,[this]{probe();});
-        if(!passive)send(Kind::ProbeRequest,"Probe Request",true,[this]{
-            send(Kind::ProbeResponse,"Probe Response",false,[this]{authenticate();});
-        });
+        const bool six=ap.radio.band==60;
+        later(six?120*MS:wlan::ProbeWait,[this]{probe();});
+        if(!six){askForSsid();return;}
+        // 6 GHz PSC channels are 5, 21, ... 229. Listen for at least 20 TU
+        // before a probe with the configured SSID. A received Beacon/UPR
+        // advances the token, cancelling this action. Never probe blindly.
+        if(ap.radio.channel%16==5)
+            later(wlan::AdvertPeriod,[this]{askForSsid();});
     }
     void watchdog(Done resend){
         ++token;
@@ -321,7 +331,7 @@ void Network::announce(int id){
     auto d=get(id);if(!d||!d->node->powered||!d->radio.enabled)return;
     auto& bss=d->radio;
     if(bss.members.empty())return;
-    const auto period=bss.band==60?wlan::AdvertPeriod:wlan::BeaconPeriod;
+    const auto period=bss.band==60&&bss.unsolicited?wlan::AdvertPeriod:wlan::BeaconPeriod;
     const auto now=engine.now();
     if(bss.nextBeacon&&bss.nextBeacon>now)return;
     const auto offset=phy::mix(phy::macIndex(d->node->ports[1]->mac))%wlan::BeaconPeriod;

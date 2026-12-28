@@ -611,6 +611,7 @@ ApplicationWindow {
         uiAudio.play("place");cancelTool()
         if(guiding)clearPick()
         else select(id)
+        stage.welcomeDevice(id,type)
     }
     function remove(){
         if(!selection.length)return
@@ -780,7 +781,8 @@ ApplicationWindow {
     Shortcut {sequence:"F11";enabled:!report.visible&&!fileOpen.visible&&!fileSave.visible;onActivated:win.toggleFullscreen()}
     Shortcut {sequence:"F8";enabled:win.freeKeys;onActivated:win.singleStep()}
     Shortcut {sequence:"Escape";enabled:win.freeKeys&&!(win.section==="cli"&&win.pane==="device");onActivated:{
-        if(win.fullscreen&&win.tool==="select"&&!win.selected&&!win.selection.length&&(win.pane==="guide"||win.pane==="lab"))win.toggleFullscreen()
+        if(stage.relief)stage.relief=false
+        else if(win.fullscreen&&win.tool==="select"&&!win.selected&&!win.selection.length&&(win.pane==="guide"||win.pane==="lab"))win.toggleFullscreen()
         else if(win.pane==="guide"&&win.sample&&win.showingFlow)win.toSample()
         else {win.cancelTool();win.clearPick()}
         stage.forceActiveFocus()
@@ -886,4 +888,3 @@ ApplicationWindow {
         Btn {compact:true;inverse:true;symbol:"x";help:"Закрыть";anchors.right:parent.right;anchors.verticalCenter:parent.verticalCenter;onClicked:win.toast=""}
     }
 }
-

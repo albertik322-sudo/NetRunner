@@ -61,7 +61,21 @@ void Stack::solicit(int i,Address target,Mac dest,bool dad){
     if(src.empty()&&!dad)src=p.link();
     Address dst=dest.isZero()?target.solicited():target;
     Bytes b(24);b[0]=135;target.write(b.data()+8);
-    if(!dad&&!tunnel(i))linkOption(b,node.ports[i]->mac);
+    if(dad){
+        auto own=p.find(target);
+        if(!own||own->state!=Tentative)return;
+        // Reproducible virtual randomness. The event index separates two
+        // cloned interfaces probing the same address at the same instant.
+        const auto seed=phy::mix(engine.steps())^phy::mix(now())^phy::macIndex(node.ports[i]->mac)
+                        ^rd32(target.b.data()+12);
+        uint64_t nonce=0,attempt=0;
+        do {
+            nonce=phy::mix(seed+attempt++)&0xffffffffffffULL;
+        }while(!nonce||std::find(own->dadNonces.begin(),own->dadNonces.end(),nonce)!=own->dadNonces.end());
+        own->dadNonces[own->sent++%own->dadNonces.size()]=nonce;
+        b.insert(b.end(),{14,1});
+        for(int shift=40;shift>=0;shift-=8)b.push_back(uint8_t(nonce>>shift));
+    }else if(!tunnel(i))linkOption(b,node.ports[i]->mac);
     send(i,dest.isZero()?dst.groupMac():dest,Header{src,dst,ICMP,255}.packet(b));
 }
 void Stack::routerAdvertisement(int i){
@@ -95,7 +109,8 @@ void Stack::routerAdvertisement(int i){
         }
         for(auto& [network,end]:p.withdrawn)if(end>now())pio(network,0,0);
     }
-    if(!cfg.dns.empty()&&cfg.advertise==Slaac){
+    // RFC 8106 allows the same resolver to be announced alongside DHCPv6.
+    if(!cfg.dns.empty()&&cfg.advertise!=None){
         b.insert(b.end(),{25,3,0,0});add32(b,delegated?std::min(valid,1200u):1200u);b.insert(b.end(),cfg.dns.b.begin(),cfg.dns.b.end());
     }
     send(i,all.groupMac(),Header{p.link(),all,ICMP,255}.packet(b));
@@ -112,8 +127,14 @@ void Stack::discovery(int i,const Header& h,const uint8_t* b,size_t n,Mac src){
     auto type=b[0];auto fixed=size_t(type==133?8:type==134?16:24);
     if(n<fixed)return;
     std::optional<Mac> mac;
+    std::optional<uint64_t> nonce;
     for(size_t offset=fixed;offset<n;){
         if(offset+2>n||!b[offset+1]||offset+8*b[offset+1]>n)return;
+        if(type==135&&b[offset]==14){
+            if(nonce)return;
+            // A longer valid nonce cannot be one of our six-octet probes.
+            nonce=b[offset+1]==1?(uint64_t(rd16(b+offset+2))<<32)|rd32(b+offset+4):0;
+        }
         if(b[offset]==(type==136?2:1)){
             if(b[offset+1]!=1||mac)return;
             Mac link;std::copy_n(b+offset+2,6,link.b.begin());
@@ -130,7 +151,12 @@ void Stack::discovery(int i,const Header& h,const uint8_t* b,size_t n,Mac src){
             if(h.src.empty()&&(mac||h.dst!=target.solicited()))return;
             if(!mine||mine->state==Duplicate)return;
             if(mine->state==Tentative){
-                if(h.src.empty()&&(tunnel(i)||src!=node.ports[i]->mac))duplicate(i,*mine);
+                if(!h.src.empty())return;
+                const auto& probes=mine->dadNonces;
+                if(nonce&&*nonce&&std::find(probes.begin(),probes.end(),*nonce)!=probes.end()){
+                    if(!mine->reflected&&log)log("DAD · вернулся собственный запрос. Повторяем проверку адреса.");
+                    mine->reflected=true;
+                }else duplicate(i,*mine);
                 return;
             }
             if(mac&&!h.src.empty())learn(i,h.src,*mac,false,false);

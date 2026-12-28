@@ -43,7 +43,7 @@ static void externalBackbone(){
     Lab l;l.link(0,0,1,0,circuit(10,1));l.link(1,1,2,0,circuit(0,3));l.link(2,1,3,0,circuit(20,5));
     l.host(0,1,true,10);l.host(3,1,false,20);l.proc(3).disable(1);
     auto target=ip("2001:db8:2::b");
-    l.run(7*SEC);
+    l.run(12*SEC);
     EXPECT(!l.ip6[0]->lookup(target));
     O::Policy x{31,2,0xfedcba98u,0,true};
     auto& p=l.proc(3);
@@ -51,7 +51,7 @@ static void externalBackbone(){
     EXPECT(!p.redistribute({{'C',{1,3}}}));
     EXPECT(!p.redistribute({{'B',x}}));
     EXPECT(!p.redistribute({{'O',x}}));
-    EXPECT(p.redistribute({{'C',x}}));l.run(500*MS);
+    EXPECT(p.redistribute({{'C',x}}));l.run(6*SEC);
     for(int i=0;i<4;i++)EXPECT(countType(l.proc(i),o::externalType)==1);
     EXPECT(countType(l.proc(0),o::asbrType)==1&&countType(p,o::asbrType)==0);
     for(auto& [key,lsa]:l.proc(0).database)if(key.type==o::asbrType){
@@ -61,17 +61,17 @@ static void externalBackbone(){
     auto route=l.ip6[0]->lookup(target);EXPECT(route&&route->internal==9&&route->tagged&&route->tag==x.tag);
     EXPECT(l.ping());
     x.type=1;
-    EXPECT(p.redistribute({{'C',x}}));l.run(SEC);
+    EXPECT(p.redistribute({{'C',x}}));l.run(6*SEC);
     l.route(0,0,40,'1');l.route(1,1,39,'1');l.route(2,1,36,'1');EXPECT(l.ping());
     l.line(1,false);l.run(500*MS);EXPECT(!l.ip6[0]->lookup(target));
     // The AS-scoped LSA can still be cached when there is no way to
     // reach its ASBR. Re-establishing the path restores forwarding.
     l.line(1,true);l.run(9*SEC);l.route(0,0,40,'1');EXPECT(l.ping());
     auto port=circuit(20,4);port.passive=true;
-    EXPECT(p.configure(1,port));l.run(SEC);
+    EXPECT(p.configure(1,port));l.run(6*SEC);
     EXPECT(countType(l.proc(0),o::externalType)==0);
     l.route(0,0,13,'I');EXPECT(l.ping());
-    p.disable(1);l.run(SEC);l.route(0,0,40,'1');
+    p.disable(1);l.run(6*SEC);l.route(0,0,40,'1');
     EXPECT(p.redistribute({}));l.run(SEC);
     EXPECT(countType(l.proc(0),o::externalType)==0&&countType(l.proc(0),o::asbrType)==0);
     EXPECT(!l.ip6[0]->lookup(target)&&!l.bad);
@@ -79,11 +79,11 @@ static void externalBackbone(){
     // and is encoded as a zero-length prefix.
     O::Policy def{1,2};auto& table=l.ip6[3]->statics;
     EXPECT(p.redistribute({{'D',def}}));l.run(SEC);EXPECT(!l.ip6[0]->lookup(target));
-    table.push_back({{},ip("2001:db8:2::c"),0,1,1});p.ribChanged();l.run(SEC);
+    table.push_back({{},ip("2001:db8:2::c"),0,1,1});p.ribChanged();l.run(6*SEC);
     l.route(0,0,1,'2');EXPECT(l.ping());
     EXPECT(p.redistribute({{'S',x}}));l.run(SEC);EXPECT(!l.ip6[0]->lookup(target));
     table.clear();def.always=true;
-    EXPECT(p.redistribute({{'D',def}}));l.run(SEC);l.route(0,0,1,'2');EXPECT(l.ping());
+    EXPECT(p.redistribute({{'D',def}}));l.run(6*SEC);l.route(0,0,1,'2');EXPECT(l.ping());
     p.stop();l.run(7*SEC);EXPECT(!l.ip6[0]->lookup(target)&&!l.bad);
 }
 static void externalChoices(){
@@ -98,9 +98,9 @@ static void externalChoices(){
     auto set=[&](unsigned a,unsigned b,unsigned type1,unsigned type2){
         EXPECT(l.proc(1).redistribute({{'S',{a,type1}}}));
         EXPECT(l.proc(2).redistribute({{'S',{b,type2}}}));
-        l.run(SEC);
+        l.run(6*SEC);
     };
-    l.run(7*SEC);
+    l.run(12*SEC);
     auto check=[&](int port,unsigned cost,char origin){l.route(0,port,cost,origin,"2001:db8:200::99");};
     set(20,10,2,2);check(1,10,'2');
     set(20,10,1,1);check(0,26,'1');

@@ -1,6 +1,9 @@
 #include "RadioImage.h"
 #include "RadioModel.h"
 #include <QStringList>
+#include <array>
+#include <future>
+#include <thread>
 
 namespace {
 using namespace net::rf;
@@ -21,9 +24,14 @@ double visualPhase(double metres,double spacing,double shift){
     return tau*metres*10./spacing-shift;
 }
 bool readSite(const QStringList& v,Site& site){
-    if(v.size()!=11)return false;
+    if(v.size()!=11&&v.size()!=12)return false;
     site.id=v[1].toInt();
     site.at={v[2].toDouble(),v[3].toDouble()};
+    if(v.size()==12){
+        const auto level=v[11].toInt();
+        if(level<1||level>topStorey)return false;
+        site.at.z=elevation(level);
+    }
     site.band={v[4].toInt(),v[5].toInt(),v[6].toInt()};
     site.power=v[7].toDouble();site.utilization=std::clamp(v[8].toInt(),0,95)*.01;
     int flags=v[9].toInt();
@@ -35,11 +43,12 @@ struct Emitter {size_t index;double coupling;};
 struct Plan {
     int count=1;
     double left=0,top=0,w=0,h=0,zoom=1;
-    bool software=false,air=false,heat=false,echoes=false;
+    bool software=false,air=false,heat=false,echoes=false,pulse=false,patch=false;
     std::vector<Site> sites;
     std::vector<Wall> walls;
     std::vector<Emitter> emitters;
     double returnEnergy=0.,clientPower=15.;
+    double receiverZ=0.;
     bool motion=true;
     std::vector<AngularGrid> bins;
     AngularGrid* grid(size_t i){return bins.empty()?nullptr:&bins[i];}
@@ -47,11 +56,20 @@ struct Plan {
         const auto parts=url.split('/');
         if(parts.size()<2)return false;
         const auto c=parts[0].split(',');
-        if(c.size()!=8&&c.size()!=10)return false;
-        if(c.size()==10){clientPower=std::clamp(c[8].toDouble(),-5.,32.);motion=c[9].toInt()!=0;}
+        if(c.size()!=8&&c.size()!=10&&c.size()!=11)return false;
+        if(c.size()>=10){clientPower=std::clamp(c[8].toDouble(),-5.,32.);motion=c[9].toInt()!=0;}
+        if(c.size()==11){
+            int level=c[10].toInt();
+            if(level<1||level>topStorey)return false;
+            receiverZ=elevation(level);
+        }
         auto options=c[0].toInt();
         const bool observed=options&16; // meter has already excluded all jointly deferring nodes
         software=options&1;air=options&2;heat=options&4;echoes=options&8;
+        pulse=options&32;
+        patch=options&64;
+        if((pulse||patch)&&(software||heat||air))return false;
+        if(pulse&&patch)return false;
         left=c[1].toDouble();top=c[2].toDouble();w=c[3].toDouble();h=c[4].toDouble();
         zoom=c[5].toDouble();count=std::clamp(c[6].toInt(),1,8);
         if(c[7]!="v2"||!(w>0&&h>0&&w<1e6&&h<1e6&&zoom>0&&zoom<=4)
@@ -63,15 +81,17 @@ struct Plan {
                 if(!readSite(v,s))return false;
                 if(!sites.empty()&&(s.utilization<=0||sites[0].coupling(s.band)<=0))continue;
                 sites.push_back(s);
-            }else if(v[0]=="w"&&v.size()==11&&walls.size()<257){
+            }else if(v[0]=="w"&&(v.size()==11||v.size()==12)&&walls.size()<257){
+                int level=v.size()==12?v[11].toInt():1;
+                if(level<1||level>topStorey)return false;
                 Point a{v[1].toDouble(),v[2].toDouble()},b{v[3].toDouble(),v[4].toDouble()};
                 if(!((a-b).length()>=.1&&(a-b).length()<=1.e5))continue;
                 walls.push_back({i,a,b,v[5].toInt(),v[6].toInt(),v[7].toInt(),
-                                 Material(std::clamp(v[8].toInt(),0,5)),v[9].toDouble(),v[10].toInt()});
+                                 Material(std::clamp(v[8].toInt(),0,5)),v[9].toDouble(),v[10].toInt(),level});
             }
         }
         if(sites.empty())return false;
-        if(walls.size()>4)bins.resize(sites.size());
+        if(!patch&&walls.size()>4)bins.resize(sites.size());
         Coordination plan(sites,walls);
         for(size_t j=1;j<sites.size();++j){
             if(!observed&&plan.senses(0,j))continue;
@@ -84,7 +104,7 @@ struct Plan {
         if(emitters.size()>16){
             auto potential=[&](const Emitter& e){
                 auto& s=sites[e.index];
-                Point p{std::clamp(s.at.x,left,left+w),std::clamp(s.at.y,top,top+h)};
+                Point p{std::clamp(s.at.x,left,left+w),std::clamp(s.at.y,top,top+h),receiverZ};
                 return e.coupling*mw(s.direct(p));
             };
             std::partial_sort(emitters.begin(),emitters.begin()+16,emitters.end(),
@@ -94,7 +114,7 @@ struct Plan {
         return true;
     }
     QSize resolution()const{
-        if(!software&&walls.empty()&&emitters.empty())return {4,4};
+        if(!software&&walls.empty()&&emitters.empty()&&sites[0].at.z==receiverZ)return {4,4};
         double complexity=std::sqrt((1.+walls.size()*.8)*(1.+emitters.size()*.78)*count);
         double limit=std::clamp(765./complexity,48.,440.);
         // At tiny zoom do not spend more work than a pixel's visible footprint.
@@ -106,9 +126,9 @@ struct Pollution {
     double sum=0,strongest=0;
     int offset=0;
     Phasor phase;
-    void add(Plan& plan,Point p,const Emitter& e){
+    void add(Plan& plan,const Point& p,const Emitter& e){
         const auto& other=plan.sites[e.index];
-        const auto path=receive(other,p,plan.walls,-130,3,plan.grid(e.index));
+        const auto path=receive(other,p,plan.walls,-130,plan.walls.size()<=4?8:3,plan.grid(e.index));
         if(path.signal<(plan.sites.front().measured?-130:-100))return;
         double power=mw(path.signal)*e.coupling;
         sum+=power;
@@ -133,6 +153,49 @@ struct Pollution {
 // the reflection. The meter and the heat map still use unfiltered data.
 using Envelope=std::array<float,8>;
 enum Channel {Loss,LossSquared,Interference,Direct,EchoA,EchoB,EdgeA,EdgeB};
+struct Paths {
+    std::array<uint32_t,4> ray{}; // two reflections, two edges
+    std::array<uint8_t,5> phase{}; // material phase only, including the direct path
+    static uint8_t angle(double radians){
+        return static_cast<uint8_t>(std::lround(256.*radians/tau));
+    }
+    bool changed(const Paths& last,int i)const{
+        if(i){
+            const auto a=last.ray[i-1],b=ray[i-1];
+            if(!a||!b)return false;
+            if(a!=b)return true;
+        }
+        // The animated carrier advances normally between texels. Only an
+        // abrupt material phase change (> 1/10 turn) needs feathering.
+        const int d=std::abs(int(phase[i])-int(last.phase[i]));
+        return std::min(d,256-d)>25;
+    }
+};
+// Between two samples of different paths, interpolation of travel times
+// would invent a ray. Fade the old and new paths on their own sides.
+// The separable distance scan uses the existing blur scratch buffer.
+void separate(const std::vector<Paths>& paths,std::vector<Envelope>& scratch,int w,int h,int rx,int ry){
+    auto axis=[&](int origin,int step,int count,int radius,bool horizontal){
+        std::array<int,5> distance{};
+        distance.fill(radius);
+        for(int i=0,at=origin;i<count;++i,at+=step){
+            for(int j=0;j<5;++j){
+                if(i&&paths[at].changed(paths[at-step],j))distance[j]=0;
+                const float t=std::min(1.f,float(distance[j]++)/radius);
+                auto& gate=scratch[at][Direct+j];
+                gate=horizontal&&step>0?t:std::min(gate,t);
+            }
+        }
+    };
+    for(int y=0;y<h;++y){
+        axis(y*w,1,w,rx,true);
+        axis(y*w+w-1,-1,w,rx,true);
+    }
+    for(int x=0;x<w;++x){
+        axis(x,w,h,ry,false);
+        axis(x+(h-1)*w,-w,h,ry,false);
+    }
+}
 float visibility(double level){
     const float t=float(std::clamp((level+108.)/70.,0.,1.));
     return t*t;
@@ -161,7 +224,7 @@ void boxPass(const Envelope* src,Envelope* dst,int count,int stride,int radius){
         }
     }
 }
-void soften(QImage& map,const Plan& plan,const std::vector<Envelope>& samples,int w,int h){
+void soften(QImage& map,const Plan& plan,const std::vector<Envelope>& samples,const std::vector<Paths>& paths,int w,int h){
     // Three separable boxes approximate a Gaussian at constant cost per
     // texel. Keep a similar apparent transition at different zoom levels.
     const double sigma=std::clamp(14.*std::sqrt(plan.zoom),6.,24.);
@@ -175,6 +238,7 @@ void soften(QImage& map,const Plan& plan,const std::vector<Envelope>& samples,in
         for(int y=0;y<h;++y)boxPass(in.data()+y*w,temp.data()+y*w,w,1,rx);
         for(int x=0;x<w;++x)boxPass(temp.data()+x,blur.data()+x,h,w,ry);
     }
+    if(!paths.empty())separate(paths,temp,w,h,rx,ry);
     for(int y=0;y<h;++y){
         auto row=[&](int i){return reinterpret_cast<QRgb*>(map.scanLine(y+i*h));};
         auto base=row(0);
@@ -183,7 +247,12 @@ void soften(QImage& map,const Plan& plan,const std::vector<Envelope>& samples,in
         for(int x=0;x<w;++x){
             const auto& local=samples[y*w+x];
             const auto& avg=blur[y*w+x];
-            auto gate=[&](int i){return taper(local[i],avg[i]);};
+            auto gate=[&](int i){
+                int alpha=taper(local[i],avg[i]);
+                if(paths.empty()||i<Direct)return alpha;
+                auto t=temp[y*w+x][i];
+                return byte(alpha*t*t*(3.-2.*t));
+            };
             if(plan.software){
                 // Blend the static premultiplied base separately from the
                 // narrow crest, just as on the accelerated path.
@@ -198,10 +267,23 @@ void soften(QImage& map,const Plan& plan,const std::vector<Envelope>& samples,in
             const float variance=std::max(0.f,avg[LossSquared]-avg[Loss]*avg[Loss]);
             light[x]=qRgb(byte(64.+2.*avg[Loss]),byte(8.*std::sqrt(variance)),byte(avg[Interference]));
             gates[x]=qRgb(gate(Direct),gate(EchoA),gate(EchoB));
-            edgeA[x]=(edgeA[x]&0xffffff00u)|gate(EdgeA);
-            edgeB[x]=(edgeB[x]&0xffffff00u)|gate(EdgeB);
+            if(plan.pulse){
+                row(3)[x]=qRgb(gate(EdgeA),gate(EdgeB),0);
+            }else{
+                edgeA[x]=(edgeA[x]&0xffffff00u)|gate(EdgeA);
+                edgeB[x]=(edgeB[x]&0xffffff00u)|gate(EdgeB);
+            }
         }
     }
+}
+// Timing atlas, only for the impulse view. During playback the shader
+// advances a *distance*, without generating a new image for each instant.
+// Store sqrt(extra metres) weighted by gain, so bilinear interpolation
+// against an empty texel cannot make a late reflection arrive early.
+QRgb arrival(double extra,double gain){
+    const int weight=byte((gain+155.)*255./120.);
+    const int tick=std::min(65535,int(std::lround(weight*std::sqrt(std::max(0.,extra)))));
+    return qRgb(tick>>8,tick&255,weight);
 }
 QRgb softPixel(const Plan& plan,const Path& path,double interference,double spacing,Envelope* sample){
     const auto& ap=plan.sites.front();
@@ -238,11 +320,77 @@ QRgb softPixel(const Plan& plan,const Path& path,double interference,double spac
     }
     return qPremultiply(color(a+byte(a*.5*crest)));
 }
+// A small physical patch at the channel centre, sampled at the actual
+// wavelength. Keep complex voltages: interpolating wrapped phase angles
+// would create jumps at +/- pi. The two views share a single reference
+// amplitude so turning off the specular rays does not rescale the scene.
+QImage carrierPatch(const Plan& plan,QSize* size){
+    if(plan.sites.size()!=1)return {};
+    const auto& ap=plan.sites.front();
+    const double wavelength=c0*1.e-6/ap.band.frequency();
+    if(std::max(plan.w,plan.h)>12.01*wavelength*10.)return {};
+    const int n=plan.walls.size()>8?97:plan.walls.size()>3?129:161;
+    QImage map(n,4*n,QImage::Format_ARGB32_Premultiplied);
+    if(map.isNull())return {};
+    if(size)*size=map.size();
+    struct Sample {std::complex<double> total,base;};
+    std::vector<Sample> samples(n*n);
+    const double stepX=plan.w/n,stepY=plan.h/n;
+    auto sampleRows=[&](int first,int last){
+        double high=0.;
+        for(int y=first;y<last;++y)for(int x=0;x<n;++x){
+            const Point pos{plan.left+(x+.5)*stepX,plan.top+(y+.5)*stepY,plan.receiverZ};
+            // Use the meter's full ray budget and material angles. The overview's
+            // four-mirror shortlist can miss entire pairs of reflections here.
+            const auto path=receive(ap,pos,plan.walls);
+            auto& sample=samples[y*n+x];
+            // Real part of E * exp(-j*w*t). Relative phases from the model use
+            // exp(+j*w*t), hence the minus sign on every relative tap angle.
+            const auto phase=tau*path.metres/wavelength-path.throughPhase;
+            auto tap=[&](double level,double shift){
+                return std::polar(std::sqrt(mw(level)),phase-shift);
+            };
+            sample.base=tap(path.directLevel,0.);
+            for(const auto& ray:path.edges)sample.base+=tap(ray.dbm,ray.phase);
+            sample.total=sample.base;
+            if(plan.echoes)for(const auto& ray:path.echoes)sample.total+=tap(ray.dbm,ray.phase);
+            high=std::max({high,std::abs(sample.total),std::abs(sample.base)});
+        }
+        return high;
+    };
+    // This provider already runs off the GUI thread. Complete the last strip
+    // here and use at most two helpers for the more expensive plans. Each
+    // writes disjoint rows with its own thread-local material cache.
+    const int strips=plan.walls.size()>2?int(std::clamp(std::thread::hardware_concurrency()/4u,1u,3u)):1;
+    std::array<std::future<double>,2> pending;
+    for(int i=1;i<strips;++i)
+        pending[i-1]=std::async(sampleRows,(i-1)*n/strips,i*n/strips);
+    double peak=sampleRows((strips-1)*n/strips,n);
+    for(auto& task:pending)if(task.valid())peak=std::max(peak,task.get());
+    const double scale=32767./std::max(peak,1.e-14);
+    auto encode=[&](double value){
+        const int q=int(std::lround(32768.+value*scale));
+        return qRgb(q>>8,q&255,0);
+    };
+    for(int y=0;y<n;++y){
+        QRgb* row[4];
+        for(int i=0;i<4;++i)row[i]=reinterpret_cast<QRgb*>(map.scanLine(y+i*n));
+        for(int x=0;x<n;++x){
+            const auto& v=samples[y*n+x];
+            row[0][x]=encode(v.total.real());
+            row[1][x]=encode(v.total.imag());
+            row[2][x]=encode(v.base.real());
+            row[3][x]=encode(v.base.imag());
+        }
+    }
+    return map;
+}
 } // namespace
 
 QImage RadioImage::requestImage(const QString& url,QSize* size,const QSize&){
     Plan plan;
     if(!plan.parse(url))return {};
+    if(plan.patch)return carrierPatch(plan,size);
     const auto& ap=plan.sites.front();
     const auto resolution=plan.resolution();
     const int width=resolution.width(),height=resolution.height();
@@ -250,8 +398,9 @@ QImage RadioImage::requestImage(const QString& url,QSize* size,const QSize&){
     if(size)*size=shape;
     QImage map(shape,QImage::Format_ARGB32_Premultiplied);
     if(map.isNull())return {};
-    const bool filter=!plan.heat&&!plan.walls.empty();
+    const bool filter=!plan.heat&&(!plan.walls.empty()||ap.at.z!=plan.receiverZ);
     std::vector<Envelope> samples(filter?width*height:0);
+    std::vector<Paths> paths(!plan.software&&(filter||plan.walls.size()>1)?width*height:0);
     double spacing=period(ap.band);
     int uplink=energyByte(plan.returnEnergy);
     for(int y=0;y<height;++y){
@@ -269,8 +418,8 @@ QImage RadioImage::requestImage(const QString& url,QSize* size,const QSize&){
             }
         }
         for(int x=0;x<width;++x){
-            Point p{plan.left+(x+.5)*plan.w/width,plan.top+(y+.5)*plan.h/height};
-            auto at=receive(ap,p,plan.walls,-130,3,plan.grid(0));
+            Point p{plan.left+(x+.5)*plan.w/width,plan.top+(y+.5)*plan.h/height,plan.receiverZ};
+            auto at=receive(ap,p,plan.walls,-130,plan.walls.size()<=4?8:3,plan.grid(0));
             Pollution interference;
             for(const auto& e:plan.emitters)interference.add(plan,p,e);
             auto envelope=filter?&samples[y*width+x]:nullptr;
@@ -279,21 +428,70 @@ QImage RadioImage::requestImage(const QString& url,QSize* size,const QSize&){
                 continue;
             }
             if(envelope){
-                const float loss=float(at.freeLevel-at.signal);
+                const float loss=float(plan.pulse?at.wallLoss:at.freeLevel-at.signal);
                 (*envelope)[Loss]=loss;
                 (*envelope)[LossSquared]=loss*loss;
                 (*envelope)[Interference]=float(energyByte(interference.sum));
                 (*envelope)[Direct]=visibility(at.directLevel-ap.power+15.);
             }
+            // Use one display slot for the same reflector as far as
+            // possible, even when two paths exchange their power ranking.
+            if(!paths.empty()){
+                auto& keys=paths[y*width+x].ray;
+                if(plan.echoes)for(size_t i=0;i<at.echoes.size()&&i<2;++i){
+                    const auto& r=at.echoes[i];
+                    keys[i]=(uint32_t(r.id)<<16)|uint32_t(r.secondId+1);
+                }
+                if(keys[1]){
+                    auto score=[&](const Paths& previous){
+                        const auto& past=previous.ray;
+                        return int(keys[0]==past[0])+int(keys[1]==past[1])-
+                               int(keys[0]==past[1])-int(keys[1]==past[0]);
+                    };
+                    int keep=(x?score(paths[y*width+x-1]):0)+(y?score(paths[(y-1)*width+x]):0);
+                    if(keep<0||(keep==0&&keys[0]>keys[1])){
+                        std::swap(keys[0],keys[1]);std::swap(at.echoes[0],at.echoes[1]);
+                    }
+                }
+                for(size_t i=0;i<at.edges.size()&&i<2;++i){
+                    auto& r=at.edges[i];
+                    const int slot=i==1&&r.side==at.edges[0].side?1-r.side:r.side;
+                    keys[2+slot]=2*r.id+r.side;
+                }
+            }
+            if(plan.pulse){
+                // The two strongest specular paths and two edges are
+                // independent arrivals. A foreign AP is not an echo.
+                pathRow[x]=qRgb(byte(2.*at.wallLoss),0,0);
+                QRgb echo[2]={qRgb(0,0,0),qRgb(0,0,0)};
+                QRgb edge[2]={qRgb(0,0,0),qRgb(0,0,0)};
+                if(plan.echoes)for(size_t i=0;i<at.echoes.size()&&i<2;++i){
+                    const auto& r=at.echoes[i];
+                    echo[i]=arrival(r.metres-at.metres,r.dbm-ap.power);
+                    if(envelope)(*envelope)[EchoA+i]=visibility(r.dbm-ap.power+15.);
+                }
+                for(size_t i=0;i<at.edges.size()&&i<2;++i){
+                    const auto& r=at.edges[i];
+                    const int slot=i==1&&r.side==at.edges[0].side?1-r.side:r.side;
+                    edge[slot]=arrival(r.metres-at.metres,r.dbm-ap.power);
+                    if(envelope)(*envelope)[EdgeA+slot]=visibility(r.dbm-ap.power+15.);
+                }
+                echoRow[x]=echo[0];airRow[x]=echo[1];upRow[x]=qRgb(255,255,0);
+                sideA[x]=edge[0];sideB[x]=edge[1];
+                continue;
+            }
             // Store gain independently of EIRP so a
             // power slider can be animated without tracing the geometry again.
             auto direct=Phasor(std::clamp(1.-at.wallLoss/127.,0.,1.),at.throughPhase);
+            auto* phases=paths.empty()?nullptr:&paths[y*width+x].phase;
+            if(phases)(*phases)[0]=Paths::angle(at.throughPhase);
             Phasor echoes[2];
             if(plan.echoes)for(size_t i=0;i<at.echoes.size()&&i<2;++i){
                 auto& ray=at.echoes[i];
                 double level=std::clamp((ray.dbm-ap.power+155.)/120.,0.,1.);
                 double shift=ray.phase+tau*ap.band.frequency()*.001*ray.delay+at.throughPhase;
                 if(envelope)(*envelope)[EchoA+i]=visibility(ray.dbm-ap.power+15.);
+                if(phases)(*phases)[i+1]=Paths::angle(shift);
                 echoes[i]=Phasor(level,visualPhase(ray.metres,spacing,shift));
             }
             Phasor edges[2];
@@ -305,6 +503,7 @@ QImage RadioImage::requestImage(const QString& url,QSize* size,const QSize&){
                 // symmetry line, even when the strongest ray changes.
                 const int slot=i==1&&ray.side==at.edges[0].side?1-ray.side:ray.side;
                 if(envelope)(*envelope)[EdgeA+slot]=visibility(ray.dbm-ap.power+15.);
+                if(phases)(*phases)[slot+3]=Paths::angle(shift);
                 edges[slot]=Phasor(level,visualPhase(ray.metres,spacing,shift));
             }
             sideA[x]=qRgb(edges[0].x,edges[0].y,255);
@@ -315,6 +514,6 @@ QImage RadioImage::requestImage(const QString& url,QSize* size,const QSize&){
             upRow[x]=qRgb(uplink,direct.y,byte(bias+interference.offset/5.));
         }
     }
-    if(filter)soften(map,plan,samples,width,height);
+    if(filter)soften(map,plan,samples,paths,width,height);
     return map;
 }

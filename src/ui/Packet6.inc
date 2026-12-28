@@ -98,6 +98,11 @@ void ip6(const uint8_t* b,size_t n){
             if(v[0]==3&&len==32)extra+="\nПрефикс  "+qs(v6::Address::read(v+16).str())+"/"+number(v[2])+
                 "   L  "+number(!!(v[3]&128))+"   A  "+number(!!(v[3]&64))+"\nДействует  "+number(rd32(v+4))+" с   Предпочтителен  "+number(rd32(v+8))+" с";
             if(v[0]==5&&len==8)extra+="\nMTU  "+number(rd32(v+4));
+            if(dad&&v[0]==14&&len==8){
+                extra+="\nМетка проверки (Nonce)  "+
+                       QString::fromLatin1(QByteArray(reinterpret_cast<const char*>(v+2),6).toHex(' '));
+                help+=" По этой метке устройство узнает собственный запрос, если тот вернётся по петле. Тогда оно повторит проверку.";
+            }
             if(v[0]==25&&len>=24)extra+="\nDNS  "+qs(v6::Address::read(v+8).str());
             off+=len;
         }

@@ -126,6 +126,7 @@ List Bridge::buildDevices()const{
         if(d.perfEnabled)view["iperf"]=true;
         if(d.type=="ap"||d.radioClient()){
             view["wireless"]=d.radio.enabled;view["signal"]=d.radio.signal;view["radius"]=d.radio.radius;
+            view["storey"]=d.radio.storey;
             view["band"]=d.radio.band;view["channel"]=d.radio.channel;view["rfWidth"]=d.radio.width;view["reflections"]=d.radio.reflections;view["frequency"]=d.radio.site(id,0,0).band.frequency();view["snr"]=d.radio.snr;
             view["measured"]=d.radio.measured;view["load"]=d.radio.load;view["wifi6"]=d.radio.wifi6;
             view["dbm"]=d.radio.power;view["rate"]=d.radio.mbps;view["loss"]=d.radio.loss;
@@ -476,6 +477,7 @@ bool Bridge::applyAirPlan(Map changes){
         if(delta.empty())return fail("Проверьте параметры радиомодуля.");
         for(auto p=delta.cbegin();p!=delta.cend();++p){
             if(p.key()=="dbm")cfg["powerDbm"]=p.value();
+            else if(p.key()=="storey")cfg["storey"]=p.value();
             else if(ap&&p.key()=="rfWidth")cfg["width"]=p.value();
             else if(ap&&(p.key()=="channel"||p.key()=="band"||p.key()=="load"||
                         p.key()=="measured"||p.key()=="reflections"))cfg[p.key()]=p.value();
@@ -825,7 +827,7 @@ bool Bridge::configure(int id,Map v){
                 if(maximum<1||maximum>128)return fail("Укажите лимит от 1 до 128 MAC-адресов.");
                 if(!QStringList{"protect","restrict","shutdown"}.contains(reaction))return fail("Выберите реакцию на чужой MAC.");
                 cfg.maximum=maximum;cfg.violation=reaction.toStdString();cfg.sticky=flag(v,"sticky");
-                if(flag(v,"forget"))cfg.learned.clear();
+                if(flag(v,"forget"))cfg.learned=cfg.configuredMac;
                 if(int(cfg.learned.size())>maximum)return fail("Уже выучено больше адресов. Увеличьте лимит или очистите список.");
             }
             if(v.contains("channelMode")){
@@ -911,7 +913,8 @@ QByteArray Bridge::dynamicState()const{
     }
     return current;
 }
-Map Bridge::fadingProfile(double x,double y,int id,Map preview)const{
+Map Bridge::fadingProfile(double x,double y,int id,Map preview,int storey)const{
+    if(storey<0||storey>rf::topStorey)return {};
     auto d=net_->get(id);
     if(!d||d->type!="ap"||!d->node->powered||!d->radio.enabled||
         !std::isfinite(x)||!std::isfinite(y)||std::abs(x)>200000||std::abs(y)>200000)return {};
@@ -921,7 +924,7 @@ Map Bridge::fadingProfile(double x,double y,int id,Map preview)const{
     List signal,spot;
     double lo=1e6,hi=-1e6;
     for(int i=-50;i<=50;++i){
-        auto path=rf::receive(site,{x+i*.05,y},walls);
+        auto path=rf::receive(site,{x+i*.05,y,storey?rf::elevation(storey):site.at.z},walls);
         signal<<path.signal;spot<<path.pointLevel;
         lo=std::min({lo,path.signal,path.pointLevel});hi=std::max({hi,path.signal,path.pointLevel});
     }

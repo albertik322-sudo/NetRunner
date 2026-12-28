@@ -1,3 +1,4 @@
+pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Layouts
 Column {
@@ -17,16 +18,28 @@ Column {
         Txt {text:parent.label;muted:true;Layout.fillWidth:true;elide:Text.ElideRight;font.pixelSize:13}
         Txt {text:parent.value;mono:true;strong:true;color:parent.tint}
     }
-    Para {visible:!graph.airPage;text:graph.locked?"Измеритель закреплён. Щёлкните на схеме для нового замера.":"Ведите курсор по схеме. Щелчок закрепит точку измерения."}
+    Para {visible:!meter.graph.airPage;text:meter.graph.relief?"Чтобы выбрать другую точку, нажмите Esc и щёлкните на схеме.":meter.graph.locked?"Измеритель закреплён. Щёлкните на схеме для нового замера.":"Ведите курсор по схеме. Щелчок закрепит точку измерения."}
     Choice {
         width:parent.width
         objectName:"meterSource"
-        model:["Лучший сигнал"].concat(graph.radios.map(d=>d.name+"  ·  "+d.ssid))
-        currentIndex:Math.max(0,graph.radios.findIndex(d=>d.id===graph.meterId)+1)
+        model:["Лучший сигнал"].concat(meter.graph.radios.map(d=>d.name+"  ·  "+d.ssid))
+        currentIndex:Math.max(0,meter.graph.radios.findIndex(d=>d.id===meter.graph.meterId)+1)
         onActivated:{
-            graph.meterId=currentIndex?graph.radios[currentIndex-1].id:0
-            graph.readSignal()
-            if(graph.airPage){graph.controller=graph.meterId;graph.openAir()}
+            meter.graph.meterId=currentIndex?meter.graph.radios[currentIndex-1].id:0
+            meter.graph.readSignal()
+            if(meter.graph.airPage){meter.graph.controller=meter.graph.meterId;meter.graph.openAir()}
+        }
+    }
+    RowLayout{
+        visible:meter.graph.multipleStoreys||meter.graph.pathsPage||meter.graph.meterStorey>0
+        width:parent.width
+        Txt {text:"Этаж замера";muted:true;strong:true;font.pixelSize:12;Layout.fillWidth:true}
+        Choice {
+            objectName:"meterStorey";Layout.preferredWidth:142
+            model:["Авто · "+meter.graph.radioStorey].concat(meter.graph.storeyNames)
+            currentIndex:meter.graph.meterStorey
+            onActivated:index=>{meter.graph.meterStorey=index;meter.graph.readSignal()}
+            help:"Авто следует за выбранным клиентом или точкой доступа. Ручной замер не перемещает устройства и не меняет сеть."
         }
     }
     Para {visible:!meter.valid;text:"Нет сигнала в этой точке. Выберите передатчик из списка для измерения за границей покрытия."}
@@ -66,7 +79,13 @@ Column {
             width:parent.width;spacing:9;visible:!meter.graph.pathsPage&&!meter.graph.airPage
         Metric {label:"До передатчика";value:Theme.distanceLabel(meter.sample.metres)}
         Para {
-            visible:!!meter.sample.measured&&!graph.barriers.length
+            visible:!!meter.sample.slabs;small:true;objectName:"slabSummary"
+            text:"Этаж "+(meter.sample.txStorey||1)+" → "+(meter.sample.rxStorey||1)+
+                 ". Перепад высоты "+(meter.sample.rise||0)+" м. Потери в перекрытиях "+
+                 (meter.sample.slabLoss||0).toFixed(1).replace(".",",")+" дБ. В расчёте плита из бетона 203 мм, без проёмов."
+        }
+        Para {
+            visible:!!meter.sample.measured&&!graph.barriers.length&&!meter.sample.slabs
             small:true
             text:"На пустой схеме сигнал распространяется в свободном пространстве. Добавьте стену через «Преграда» и сравните замеры."
         }
@@ -77,8 +96,15 @@ Column {
             model:meter.sample.hits||[]
             delegate:Btn {
                 required property var modelData
-                text:modelData.name+"   ·   −"+modelData.loss.toFixed(1)+" дБ";help:"Угол к нормали "+modelData.angle.toFixed(1)+"°. Открыть свойства преграды.";symbol:"line-segments";compact:true;alignLeft:true;width:parent.width
-                onClicked:{app.cancelTool();app.select(modelData.id)}
+                text:modelData.name+"   ·   −"+modelData.loss.toFixed(1).replace(".",",")+" дБ"
+                help:"Угол к нормали "+modelData.angle.toFixed(1)+"°. "+(modelData.slab?"Сравнить с уровнем на этаже перед этой плитой.":"Открыть свойства преграды.")
+                symbol:"line-segments";compact:true;alignLeft:true;width:parent.width
+                onClicked:{
+                    if(modelData.slab){
+                        graph.meterStorey=-modelData.id+(meter.sample.txStorey>meter.sample.rxStorey?1:0)
+                        graph.readSignal()
+                    }else{app.cancelTool();app.select(modelData.id)}
+                }
             }
         }
         Rule {}
@@ -109,4 +135,3 @@ Column {
     }
     Btn {text:"Завершить замер";symbol:"check";width:parent.width;onClicked:app.cancelTool()}
 }
-

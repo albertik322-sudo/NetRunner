@@ -323,7 +323,47 @@ static void loopback(){
     m.r.ports[lo]->up=false;m.router.linksChanged();EXPECT(!m.router.owns(cfg.ip));
     m.r.ports[lo]->up=true;m.router.linksChanged();EXPECT(m.router.owns(cfg.ip));
 }
+static void enhancedDad(){
+    // The same MAC can be cloned. Conversely a looped frame can return
+    // with a different L2 source. The Nonce distinguishes the two.
+    for(int scenario:{0,1,2}){
+        Lan m;
+        auto cfg=manual("2001:db8:20::17");
+        std::vector<v6::Bytes> probes;
+        m.l1->observe=[&](const FrameSight& s){
+            const auto& buf=*s.frame;
+            if(buf.size()<78||rd16(buf.data()+12)!=ETH_IPV6||buf.data()[54]!=135||
+               v6::Address::read(buf.data()+62)!=cfg.ip)return;
+            probes.emplace_back(buf.data()+54,buf.data()+buf.size());
+        };
+        m.left.configure(0,cfg);
+        m.run(400*MS);
+        EXPECT(probes.size()==1);
+        if(probes.empty())continue;
+        auto msg=probes.front();
+        EXPECT(msg.size()==32&&msg[24]==14&&msg[25]==1);
+        if(scenario==1)msg.back()^=1;
+        if(scenario==2)msg.resize(24); // legacy DAD
+        msg[2]=msg[3]=0;
+        auto packet=v6::Header{A{},cfg.ip.solicited(),v6::ICMP,255}.packet(msg);
+        m.a.receive6(0,packet.data(),packet.size(),scenario?m.a.nic().mac:m.r.ports[0]->mac);
+        auto state=[&](){return m.left.ports.at(0).find(cfg.ip)->state;};
+        if(scenario){
+            EXPECT(state()==v6::Duplicate);
+            m.run(5*SEC);EXPECT(!m.left.owns(cfg.ip));
+        }else{
+            EXPECT(state()==v6::Tentative);
+            m.run(2*SEC);EXPECT(state()==v6::Tentative);
+            m.run(3*SEC);EXPECT(m.left.owns(cfg.ip));
+            EXPECT(probes.size()==4);
+            std::set<v6::Bytes> seen;
+            for(const auto& p:probes)if(p.size()==32)seen.emplace(p.begin()+26,p.end());
+            EXPECT(seen.size()==4);
+        }
+    }
+}
 int main(){
+    enhancedDad();
     loopback();
     fragmentation();extensionHeaders();pathMtu();preferences();
     for(auto raw:{"::1","::","f::","2001:db8::1","1:2:3:4:5:6:7:8","fe80::200:ff:fe00:1234","1:0:1::1:0:1","ff02::1:ff00:1"}){
@@ -380,6 +420,7 @@ int main(){
         auto& p=m.left.ports[0];auto& leases=m.router.ports[0].pool;
         auto addr=ip("2001:db8:1::100");
         EXPECT(p.owns(addr)&&p.client.ip==addr&&p.client.dns==ip("2001:db8:2::53"));
+        EXPECT(p.rdn==p.client.dns);
         EXPECT(leases.size()==1&&!leases.begin()->second.offered);
         EXPECT(m.dh[1]&&m.dh[2]&&m.dh[3]&&m.dh[7]);
         EXPECT(m.left.run(m.target()));m.run();EXPECT(m.left.ping.success);

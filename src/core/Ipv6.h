@@ -3,6 +3,7 @@
 #include "Ipv6Fragments.h"
 #include "Access6.h"
 #include "Node.h"
+#include <array>
 #include <deque>
 namespace net::v6 {
 enum Mode {Off,Automatic,Manual,Managed,Local};
@@ -41,7 +42,10 @@ struct Unicast {
     Address ip;
     int bits=64,origin=Link,state=Tentative;
     Ns check=0,preferred=0,valid=0;
-    int sent=0;
+    // RFC 7527. Keep the initial probe and one full retry round.
+    std::array<uint64_t,4> dadNonces{};
+    unsigned sent=0, remaining=1;
+    bool reflected=false;
     bool ready()const{return state==Preferred||state==Deprecated;}
 };
 struct Neighbor {

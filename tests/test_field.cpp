@@ -24,6 +24,21 @@ int main(int argc,char** argv){
     EXPECT(!empty.isNull()&&shape==QSize(4,4*RadioImage::layers));
     EXPECT(qRed(empty.pixel(0,0))==64&&qGreen(empty.pixel(0,0))==255&&qBlue(empty.pixel(0,0))==0);
     Site ap{1,{0,0},{24,6,20},15,.10,true,true,1,800,true};
+    {
+        auto across=render("14,-45,-45,90,90,1,1,v2,15,1,2/"+source+",1");
+        EXPECT(!across.isNull()&&across.width()>4&&across.height()%RadioImage::layers==0);
+        const auto w=across.width(),h=across.height()/RadioImage::layers;
+        for(int y=0;y<h;y+=7)for(int x=0;x<w;x+=7){
+            Point p{-45+(x+.5)*90./w,-45+(y+.5)*90./h,elevation(2)};
+            const auto beam=receive(ap,p,{});
+            EXPECT(beam.slabs==1&&std::abs((qRed(across.pixel(x,y))-64)*.5-beam.slabLoss)<.251);
+        }
+        EXPECT(render("14,-45,-45,90,90,1,1,v2,15,1,0/"+source).isNull());
+        EXPECT(render(view+source+",17").isNull());
+        EXPECT(render(view+source+room+",0").isNull());
+        auto upstairs=render("14,-45,-45,90,90,1,1,v2,15,1,2/"+source+",2");
+        EXPECT(upstairs.width()==4&&qRed(upstairs.pixel(0,0))==64);
+    }
     Site other{2,{170,15},{24,8,20},2,.45,true,true,1,800,true};
     std::vector<Wall> panels{{3,{0,-80},{170,-80},28,36,39,Material::Metal,0.,1},
                              {4,{50,-40},{50,100},9,13,16,Material::Brick,0.,1}};
@@ -60,6 +75,172 @@ int main(int argc,char** argv){
         }
     }
     EXPECT(opaque>10&&bounces>10&&bends>10);
+    {
+        // The slow pulse reads path lengths from the atlas. It must not be
+        // a phase animation wrapped at every wavelength.
+        const auto timed=render("56,-200,-150,400,300,1,1,v2/"+source+room);
+        const int tw=timed.width(),th=timed.height()/RadioImage::layers;
+        int reflected=0,diffracted=0;
+        for(int y=0;y<th;y+=7)for(int x=0;x<tw;x+=7){
+            Point p{-200+(x+.5)*400./tw,-150+(y+.5)*300./th};
+            const auto beam=receive(ap,p,panels,-130.,8);
+            EXPECT(std::abs(qRed(timed.pixel(x,y))*.5-std::min(127.5,beam.wallLoss))<.251);
+            auto matches=[&](int layer,const auto& ray){
+                auto tile=timed.pixel(x,y+layer*th);
+                const double scale=qBlue(tile);
+                if(!scale)return false;
+                const double extra=std::pow((qRed(tile)*256.+qGreen(tile))/scale,2.);
+                return std::abs(extra+beam.metres-ray.metres)<.10&&
+                       std::abs(scale*120./255.-155.+ap.power-ray.dbm)<.236;
+            };
+            // Slots follow wall identities for continuity. Verify a
+            // one-to-one assignment, including both levels and lengths.
+            if(beam.echoes.size()>=2&&beam.echoes[1].dbm>-105.){
+                EXPECT((matches(1,beam.echoes[0])&&matches(2,beam.echoes[1]))||
+                       (matches(2,beam.echoes[0])&&matches(1,beam.echoes[1])));
+                reflected+=2;
+            }else if(!beam.echoes.empty()&&beam.echoes[0].dbm>-105.){
+                EXPECT(matches(1,beam.echoes[0])||(beam.echoes.size()>1&&matches(2,beam.echoes[0])));
+                ++reflected;
+            }
+            if(beam.echoes.empty())EXPECT(!qBlue(timed.pixel(x,y+th)));
+            if(!beam.edges.empty()&&beam.edges.front().dbm>-105.){
+                EXPECT(matches(4+beam.edges.front().side,beam.edges.front()));++diffracted;
+            }
+        }
+        EXPECT(reflected>10&&diffracted>10);
+        EXPECT(render("60,-10,-10,20,20,1,1,v2/"+source).isNull());
+        EXPECT(render("57,-10,-10,20,20,1,1,v2/"+source).isNull());
+    }
+    {
+        // Three panels from 26-air. Adjacent texels may choose unrelated
+        // paths for the same display slot. Blending their *times* creates
+        // a phantom crest that no physical ray can reach.
+        auto atlas=render("56,-350,-300,900,650,.95,1,v2/"+source+
+                          "/w,155,-106,155,98,5,14,22,3,0,1/w,-49,-156,345,-156,80,80,80,5,0,1"
+                          "/w,155,98,410,98,1,2,2,1,0,1");
+        const int tw=atlas.width(),th=atlas.height()/RadioImage::layers;
+        int seams=0,valid=0;
+        for(int layer:{1,2,4,5}){
+            auto gate=[&](int x,int y){
+                auto p=atlas.pixel(x,y+(layer<3?7:3)*th);
+                return layer==1||layer==5?qGreen(p):layer==2?qBlue(p):qRed(p);
+            };
+            for(int y=1;y<th;++y)for(int x=1;x<tw;++x){
+                auto here=atlas.pixel(x,y+layer*th);
+                if(qBlue(here)<68)continue;
+                auto extra=[](QRgb p){return std::pow((256.*qRed(p)+qGreen(p))/qBlue(p),2.);};
+                if(gate(x,y)>150)++valid;
+                for(int dir:{0,1}){
+                    const int u=x-dir,v=y-1+dir;
+                    auto prev=atlas.pixel(u,v+layer*th);
+                    if(qBlue(prev)<68)continue;
+                    // A fixed image source has distance gradient at most
+                    // one. Subtract the direct ray and allow for rounding.
+                    const double step=dir?90./tw:65./th;
+                    if(std::abs(extra(here)-extra(prev))>2*step+.34&&(gate(x,y)>8||gate(u,v)>8))
+                        ++seams;
+                }
+            }
+        }
+        std::cout<<"visible delay discontinuities "<<seams<<", clear arrivals "<<valid<<"\n";
+        EXPECT(seams==0&&valid>1000);
+    }
+    {
+        // A ray entering the brick panel acquires a material phase. Interpolating
+        // the two complex samples across a large jump can flash a false crest.
+        auto atlas=render("24,-350,-300,900,650,.95,1,v2/"+source+
+                          "/w,155,-106,155,98,5,14,22,3,0,1");
+        const int tw=atlas.width(),th=atlas.height()/RadioImage::layers;
+        int jumps=0,bright=0,whole=0;
+        auto mask=[&](int x,int y){return qRed(atlas.pixel(x,y+7*th));};
+        auto phase=[&](int x,int y){
+            double a=qGreen(atlas.pixel(x,y))-128,b=qGreen(atlas.pixel(x,y+3*th))-128;
+            return std::atan2(b,a);
+        };
+        for(int y=1;y<th;++y)for(int x=1;x<tw;++x){
+            if(mask(x,y)==255)++whole;
+            for(int k=0;k<2;++k){
+                int u=x-k,v=y-1+k;
+                if(std::abs(std::remainder(phase(x,y)-phase(u,v),2.*std::acos(-1.)))>.80){
+                    ++jumps;
+                    if(mask(u,v)>8||mask(x,y)>8)++bright;
+                }
+            }
+        }
+        std::cout<<"visible phase discontinuities "<<bright<<"/"<<jumps<<"\n";
+        EXPECT(jumps>50&&bright==0&&whole>tw*th*.80);
+    }
+    {
+        // At natural scale the carrier uses c/f. Compare the complex samples
+        // with independent free-space phase and a finite mirror at y = -8 m.
+        auto envelope=[](const QImage& image,int x,int y,bool reflected){
+            int h=image.height()/4;
+            auto voltage=[&](int layer){
+                auto p=image.pixel(x,y+(layer+(reflected?0:2))*h);
+                return (qRed(p)*256.+qGreen(p)-32768.)/32767.;
+            };
+            return std::complex<double>{voltage(0),voltage(1)};
+        };
+        for(auto band:{Band{24,6,20},Band{50,36,20},Band{60,113,20}}){
+            const auto part=QString("s,1,0,0,%1,%2,20,15,10,7,1").arg(band.ghz).arg(band.channel);
+            auto url="72,125,-2,4,4,1,1,v2/"+part;
+            for(bool reflected:{false,true}){
+                const auto tile=render(url+(reflected?"/w,-200,-80,250,-80,28,36,39,5,0,1":""));
+                EXPECT(tile.width()>=81&&tile.height()==tile.width()*4&&tile.width()%2==1);
+                if(tile.width()<81||tile.height()!=tile.width()*4)continue;
+                int y=tile.width()/2;
+                double maxPhase=0,mirror=0;
+                for(int x=0;x<tile.width();++x){
+                    const auto direct=envelope(tile,x,y,false);
+                    const auto actual=envelope(tile,x,y,true);
+                    const double metres=(125+(x+.5)*4./tile.width())*.1;
+                    const double turns=metres*band.frequency()*1.e6/299792458.;
+                    auto expected=std::polar(std::abs(direct),2*std::acos(-1.)*turns);
+                    maxPhase=std::max(maxPhase,std::abs(direct-expected));
+                    mirror=std::max(mirror,std::abs(actual-direct));
+                }
+                EXPECT(maxPhase<3.e-5);
+                EXPECT(reflected?mirror>.15:mirror<1.e-7);
+                EXPECT(std::abs(envelope(tile,y,y,false))>.26);
+            }
+        }
+        // Four short partitions rank ahead of both long corridor walls in
+        // the overview. At true scale keep the same paths as the RF meter.
+        std::vector<Wall> corridor;
+        auto url="72,125,-2,4,4,1,1,v2/"+source;
+        auto partition=[&](int a,int b,int y){
+            corridor.push_back({int(corridor.size())+2,{double(a),double(y)},{double(b),double(y)},
+                                9,13,16,Material::Brick,0.,1});
+            url+=QString("/w,%1,%3,%2,%3,9,13,16,3,0,1").arg(a).arg(b).arg(y);
+        };
+        for(int y:{19,22,25,28})partition(56,58,y);
+        for(int y:{-80,80,-125,125})partition(-200,360,y);
+        timer.restart();
+        const auto tile=render(url);
+        const int n=tile.width();
+        std::cout<<"close-up, 8 walls "<<n<<"x"<<n<<": "<<timer.elapsed()<<"ms\n";
+        EXPECT(n>=81&&tile.height()==n*4&&n%2==1);
+        double worst=0.;
+        bool paired=false;
+        for(int x=0;x<n;x+=7){
+            const auto path=receive(ap,{125.+(x+.5)*4./n,0.},corridor);
+            std::complex<double> ratio{1.,0.};
+            for(const auto& ray:path.echoes){
+                ratio+=std::polar(std::sqrt(mw(ray.dbm-path.directLevel)),-ray.phase);
+                paired|=ray.twice();
+            }
+            const auto total=envelope(tile,x,n/2,true);
+            const auto direct=envelope(tile,x,n/2,false);
+            worst=std::max(worst,std::abs(total-direct*ratio));
+        }
+        std::cout<<"close-up worst normalized voltage error "<<worst<<"\n";
+        EXPECT(paired&&worst<2.e-4);
+        EXPECT(render(url)==tile);
+        EXPECT(render("96,0,0,4,4,1,1,v2/"+source).isNull());
+        EXPECT(render("65,0,0,4,4,1,1,v2/"+source).isNull());
+        EXPECT(render("64,0,0,60,60,1,1,v2/"+source).isNull());
+    }
     // The animation's feathered envelopes must never replace measured
     // loss, complex phase or noise in the diagnostic tiles.
     const auto heat=render(QString(view).replace("10,-","14,-")+source+peer+room);
@@ -125,6 +306,10 @@ int main(int argc,char** argv){
     auto office=render(view+mixed);
     std::cout<<"200 mixed panels "<<shape.width()<<"x"<<shape.height()/RadioImage::layers<<": "<<timer.elapsed()<<"ms\n";
     EXPECT(!office.isNull()&&office.size()==dense.size());
+    timer.restart();
+    auto patch=render("72,125,-2,4,4,1,1,v2/"+mixed);
+    std::cout<<"close-up, 200 panels "<<patch.width()<<"x"<<patch.height()/4<<": "<<timer.elapsed()<<"ms\n";
+    EXPECT(patch.width()>=81&&patch.height()==patch.width()*4);
     std::cout<<checks<<" coverage checks, "<<failures<<" failures\n";
     return failures?1:0;
 }

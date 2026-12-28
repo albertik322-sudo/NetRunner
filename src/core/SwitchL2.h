@@ -142,7 +142,9 @@ public:
         bool portfast=false, guard=false, secure=false, sticky=false;
         int maximum=1;
         std::string violation="shutdown";
-        std::set<Mac> learned;
+        // All secure slots. Explicit bindings are a subset, never converted
+        // to sticky addresses when automatic learning is toggled.
+        std::set<Mac> learned,configuredMac;
         unsigned violations=0;
         uint16_t voice=0,group=0;
         uint32_t stormPps=0,dhcpPps=0;

@@ -125,12 +125,46 @@ auto port=[&sw](Args& a,Cli& c)->std::string{
             cfg.nonegotiate=!no;
         }else if(a[no?2:1]=="port-security"){
             if(val=="port-security")cfg.secure=!no;
-            else if(a[2]=="maximum"){if(n<1||n>128)return invalid;cfg.maximum=n;}
+            else if(a[2]=="maximum"){
+                if(n<1||n>128)return invalid;
+                if(n<int(cfg.learned.size()))return "% Сначала освободите занятые MAC-адресами места на порту.\n";
+                cfg.maximum=n;
+            }
             else if(a[2]=="violation"){
                 if(val!="protect"&&val!="restrict"&&val!="shutdown")return invalid;
                 cfg.violation=val;
-            }else if(val=="sticky")cfg.sticky=true;
-            else{auto mac=Mac::parse(val);if(!mac||mac->str()!=val)return invalid;cfg.learned.insert(*mac);}
+            }else if(val=="sticky")cfg.sticky=!no;
+            else{
+                if(!cfg.secure&&!no)return "% Сначала включите switchport port-security.\n";
+                if(indexes.size()!=1)return "% Выберите один порт для MAC-адреса.\n";
+                const bool sticky=a.at(no?4:3)=="sticky";
+                auto text=Cli::keyword(val);
+                if(text.size()==14&&text[4]=='.'&&text[9]=='.'){
+                    text.erase(9,1);text.erase(4,1);
+                    for(size_t k=10;k>0;k-=2)text.insert(k,1,':');
+                }
+                if(text.size()!=17)return invalid;
+                for(size_t k=0;k<text.size();++k)if(k%3==2?text[k]!=':':
+                    std::string_view("0123456789abcdef").find(text[k])==std::string_view::npos)return invalid;
+                auto mac=Mac::parse(text);
+                if(!mac||mac->isZero()||mac->isMulticast())return invalid;
+                if(no){
+                    if(!cfg.learned.count(*mac)||sticky==bool(cfg.configuredMac.count(*mac))||
+                       (sticky&&!cfg.sticky))return "% Такого адреса с этим типом привязки нет на порту.\n";
+                    cfg.learned.erase(*mac);cfg.configuredMac.erase(*mac);
+                }else{
+                    if(!cfg.learned.count(*mac)&&int(cfg.learned.size())>=cfg.maximum)
+                        return "% Достигнут лимит MAC-адресов на порту. Проверьте show port-security.\n";
+                    if(sticky&&cfg.configuredMac.count(*mac))return "% Этот MAC уже закреплён вручную.\n";
+                    for(const auto& [other,entry]:sw.portCfg)if(other!=p&&entry.secure&&entry.learned.count(*mac)&&
+                        (entry.accessVlan==cfg.accessVlan||entry.mode==SwitchL2::PortMode::Trunk||
+                         cfg.mode==SwitchL2::PortMode::Trunk))
+                        return "% Этот MAC уже закреплён за другим портом.\n";
+                    cfg.learned.insert(*mac);
+                    if(sticky)cfg.sticky=true;
+                    else cfg.configuredMac.insert(*mac);
+                }
+            }
         }else if(a[1]=="mode"){
             if(a[2]=="dynamic"){
                 if(cfg.nonegotiate||!(val=="auto"||val=="desirable"))return invalid;

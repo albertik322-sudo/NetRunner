@@ -50,7 +50,7 @@ Column {
     property var channelInfo:{
         let r=app.revision
         if(!spectrum||!ap)return []
-        const change={dbm:txLevel,load:Number(duty.text),reflections:reflect.checked,
+        const change={dbm:txLevel,storey:level.currentIndex+1,load:Number(duty.text),reflections:reflect.checked,
                       measured:actual.checked,wifi6:six||highEfficiency.checked}
         return sim.forecastChannels(uid,chosenBand,bandwidth,change)
     }
@@ -79,7 +79,7 @@ Column {
         let db=txLevel,ch=Number(channel.currentText),load=Number(duty.text)
         if(!Number.isFinite(db)||db< -5||db>32||!ch||!Number.isInteger(load)||load<0||load>95)return
         previewOwner=uid
-        app.board.tune(uid,{dbm:db,band:chosenBand,rfWidth:bandwidth,channel:ch,load:load,
+        app.board.tune(uid,{dbm:db,storey:level.currentIndex+1,band:chosenBand,rfWidth:bandwidth,channel:ch,load:load,
                          reflections:reflect.checked,measured:actual.checked,wifi6:six||highEfficiency.checked})
     }
     function clearForecast(){
@@ -98,8 +98,10 @@ Column {
             values.load=Number(duty.text)
             values.measured=actual.checked
             values.trustDscp=priority.checked
+            if(six)values.unsolicited=discovery.checked
         }else values.band=[0,24,50,60][clientBand.currentIndex]||0
         values.powerDbm=txLevel
+        values.storey=level.currentIndex+1
         if(sim.configure(uid,values)){
             clearForecast()
             if(guided)app.study.saved=true
@@ -219,9 +221,24 @@ Column {
         }
         Para {visible:wifi.ap&&wifi.tuning;small:true;text:actual.checked?"На карте виден прогноз. Прибавка мощности помогает услышать точку, а для ответа важен передатчик клиента.":"Прежняя калибровка. Включите расчёт по измерениям, чтобы учитывать оба направления связи."}
         Para {visible:wifi.ap&&!!wifi.previewOwner&&!wifi.tuning;small:true;text:"Предпросмотр. Нажмите «Применить», чтобы изменить сеть.";color:Theme.amber}
+        RowLayout{
+            width:parent.width;visible:!wifi.guided
+            Caption {text:"Этаж";Layout.fillWidth:true}
+            Choice {
+                id:level;objectName:"radioStorey";Layout.preferredWidth:135
+                model:wifi.app.board.storeyNames;currentIndex:(wifi.setup.storey||1)-1
+                onActivated:wifi.forecast()
+                help:"Между этажами 3 м. Перекрытие из бетона толщиной 203 мм ослабляет сигнал. Отдельно укажите этаж клиента и стен."
+            }
+        }
         Btn {text:wifi.six?"Параметры Wi-Fi 6E":"Режим Wi-Fi и потоки";id:modeButton;visible:!wifi.guided;objectName:"wifiMode";compact:true;checkable:true;symbol:checked?"caret-down":"caret-right"}
         Column {
             width:parent.width;visible:modeButton.checked&&!wifi.guided;spacing:7
+            Check {
+                id:discovery;objectName:"sixDiscovery";visible:wifi.ap&&wifi.six;width:parent.width
+                checked:wifi.setup.unsolicited!==false;text:"Ускорять поиск сети на 6 ГГц"
+                help:"Точка дополнительно объявляет сеть каждые 20,48 мс. Без этих объявлений клиент ждёт маяк или посылает запрос с именем сети на канале PSC, например 5 или 21."
+            }
             Check {id:highEfficiency;objectName:"radioHE";onClicked:Qt.callLater(wifi.forecast);width:parent.width;text:wifi.six?"Wi-Fi 6E · 802.11ax":"Wi-Fi 6 · 802.11ax";enabled:!wifi.six;checked:wifi.six||wifi.setup.wifi6!==false}
             RowLayout{
                 width:parent.width;visible:wifi.six||highEfficiency.checked

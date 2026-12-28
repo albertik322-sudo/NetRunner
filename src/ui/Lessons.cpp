@@ -1,5 +1,6 @@
 #include "Bridge.h"
 #include "GuardTrial.h"
+#include "OspfWire.h"
 #include <QSet>
 #include <QCryptographicHash>
 #include <QFutureWatcher>
@@ -129,7 +130,7 @@ List builtins(){
             bool ospf=mode==2;QString proto=ospf?"OSPF":"RIPv2";
             QString help="В CLI каждого роутера по очереди введите:\nenable\nconfigure terminal\n"+QString(ospf?"router ospf 1\nnetwork 10.0.0.0 0.0.255.255 area 0":"router rip\nversion 2\nno auto-summary\nnetwork 10.0.0.0")+"\nend\nshow ip route";
             store(n,"Маршрутизация "+proto,"Научите R3 и R4 обмениваться маршрутами по "+proto+".",
-                ospf?"Область 0 объединяет соседей. Обмен LSA описывает связи, затем каждый роутер рассчитывает кратчайшие пути.":"RIPv2 выбирает путь по числу переходов. Метрика 16 означает недоступную сеть.",
+                ospf?"Область 0 объединяет соседей. Роутеры обмениваются описаниями связей (LSA) и выбирают кратчайшие пути. После настройки обоих роутеров дайте им несколько секунд и повторите show ip route. Ищите строки с буквой O.":"RIPv2 выбирает путь по числу переходов. Метрика 16 означает недоступную сеть.",
                 {rule(ospf?"ospf":"rip",3,"10.0.2.0/24","Получите маршрут на R3",help),rule(ospf?"ospf":"rip",4,"10.0.0.0/24","Получите обратный маршрут на R4",help),ping(1,2)});
         }
     }
@@ -253,6 +254,20 @@ static List checkSnapshot(const Map& doc,int code,QString& error){
         for(int i=0;i<h->adapterCount();++i)if(h->adapter(i).dhcpClientOn)
             warmup=std::max(warmup,tree?85:24);
     for(auto& [_,device]:trial.devices)if(auto r=device.router()){
+        if(r->powered&&r->ospfId){
+            // A neighbor can reach Full before either Router-LSA is due.
+            // Leave time for the DR election and a second LSA interval at
+            // the area border. Only the isolated copy advances here.
+            int election=0;
+            for(int i=0;i<int(r->ifaces.size());++i){
+                if(!r->online(i)||r->ospfSilent(i)||!r->areaFor(i,r->ospfNetworks)||r->pointToPoint(i))continue;
+                auto link=r->ports[r->physical(i)]->link;
+                if(link&&link->end[0]&&link->end[1]&&
+                   !dynamic_cast<Host*>(link->end[0]->owner)&&!dynamic_cast<Host*>(link->end[1]->owner))
+                    election=std::max(election,std::min(120,int(r->ifaces[i].deadInterval)));
+            }
+            warmup=std::max(warmup,(tree?42:0)+election+2*ospf_wire::minInterval+2);
+        }
         for(auto& [key,g]:r->standby){
             int elections=int((4*g.lifetimeNs()+g.periodNs()+SEC-1)/SEC);
             warmup=std::max(warmup,(tree?42:2)+elections);

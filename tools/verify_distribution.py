@@ -2,6 +2,7 @@
 from pathlib import Path
 from zipfile import ZipFile
 from hashlib import sha256
+import re
 import sys
 from refinery.lib.inno.archive import InnoArchive
 from updates.release_guard import check_app
@@ -44,5 +45,14 @@ def check(folder, version):
     assert installed == entries, 'The installer differs from the app tree'
     print(f'{len(entries)} files match the app tree in both the installer and portable archive.')
 
+def project_version(root):
+    cmake = (root / 'CMakeLists.txt').read_text(encoding='utf-8')
+    match = re.search(r'(?im)^\s*project\(\s*nettracer\s+VERSION\s+(\d+\.\d+\.\d+)\b', cmake)
+    if not match:
+        raise ValueError('Cannot identify the version in CMakeLists.txt')
+    return match.group(1)
+
+
 if __name__ == '__main__':
-    check(Path(__file__).resolve().parents[1] / 'dist',sys.argv[1] if len(sys.argv)>1 else '1.6.0')
+    root = Path(__file__).resolve().parents[1]
+    check(root / 'dist', sys.argv[1] if len(sys.argv) > 1 else project_version(root))

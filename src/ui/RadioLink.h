@@ -11,6 +11,7 @@ inline void tuneWirelessLink(Link& link,const rf::Site& site,const Radio& access
     auto& mac=link.wifi;
     mac.band=mode.band.ghz;mac.guardNs=mode.guardNs;mac.phyMbps=unsigned(best.phy);
     mac.streams=best.usedStreams;mac.he=mode.wifi6;
+    mac.bits6=phy::dataSixths(mac.he,mode.band.width,mac.streams,best.mcs);
     mac.protectedData=access.security()!="open";
     mac.share=best.airtime;mac.trustDscp=access.trustDscp;
     mac.rtsThreshold[0]=unsigned(access.rtsThreshold);mac.rtsThreshold[1]=unsigned(local.rtsThreshold);
@@ -23,10 +24,11 @@ inline void tuneWirelessLink(Link& link,const rf::Site& site,const Radio& access
     if(mode.measured){
         auto required=mode.threshold()+offset-mode.floorDbm();
         link.air->atAP[link.stationId]={best.returnLevel,std::max(1.,required)};
-        auto client=mode;client.id=station.id;client.at={station.node->x,station.node->y};client.power=local.power;
+        auto client=mode;client.id=station.id;
+        client.at={station.node->x,station.node->y,rf::elevation(local.storey)};client.power=local.power;
         spectrum.station(site.id,link.stationId,{client,best.path.signal,best.returnLevel,best.noise,
             best.returnNoise,mac.margin[0],mac.margin[1],best.downMargin,best.upMargin});
     }
-    link.lengthM=std::hypot(station.node->x-site.at.x,station.node->y-site.at.y)/10.;
+    link.lengthM=best.path.metres;
     link.end[0]->speed=link.end[1]->speed=uint64_t(best.mbps)*1000000;
 }

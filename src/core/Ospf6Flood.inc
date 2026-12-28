@@ -42,6 +42,14 @@ void Ospf6::originate(Key k,const Bytes& body){
     owned.insert(k);
     if(it!=database.end()&&age(it->second)<refreshAt&&it->second.wire.size()==body.size()+20&&
        std::equal(body.begin(),body.end(),it->second.wire.begin()+20))return;
+    if(it!=database.end()){
+        const auto dueAt=it->second.install+ospf_wire::minInterval*SEC;
+        if(ip.now()<dueAt){
+            if(!calculate||calculate>dueAt)calculate=dueAt;
+            wake(calculate);
+            return;
+        }
+    }
     auto& seq=sequences[k];
     if(seq==0x7fffffffu){flush(k);seq=0;schedule();return;}
     seq=seq?seq+1:0x80000001u;
@@ -72,12 +80,16 @@ void Ospf6::update(Peer source,const uint8_t* p,size_t n){
         }
         auto k=o6::key(area,i,h);
         auto wanted=peer.wanted.find(k);
-        if(wanted!=peer.wanted.end()){
-            if(compare(h,wanted->second.data())<0){transition(source,ExStart);return;}
-            peer.outstanding.erase(k);peer.wanted.erase(wanted);
+        if(wanted!=peer.wanted.end()&&compare(h,wanted->second.data())<0){
+            transition(source,ExStart);return;
         }
         auto current=database.find(k);
         auto newer=current==database.end()?1:compare(h,instance(current->second,false).data());
+        if(newer>0&&current!=database.end()&&k.adv!=rid&&
+           ip.now()<current->second.install+ospf_wire::minArrival*SEC)continue;
+        if(wanted!=peer.wanted.end()){
+            peer.outstanding.erase(k);peer.wanted.erase(wanted);
+        }
         auto pending=peer.pending.find(k);
         if(pending!=peer.pending.end()&&compare(h,pending->second.wire.data())>=0)
             peer.pending.erase(pending);

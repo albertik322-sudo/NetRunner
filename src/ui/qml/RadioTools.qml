@@ -4,14 +4,20 @@ import QtQuick.Layouts
 Rectangle {
     id:tools
     required property var graph
-    readonly property bool narrow:graph.width<730
+    readonly property bool narrow:graph.width<(graph.canProject?784:730)
     readonly property bool tiny:graph.width<550
     readonly property bool wall:graph.wallTool
     readonly property bool meter:graph.meterTool
     width:actions.width+12;height:42;radius:5;color:Theme.paper;border.color:Theme.edge
     Row {
         id:actions;anchors.centerIn:parent;spacing:3
-        Btn {visible:!tools.wall;text:tools.tiny?"":"Волны";symbol:"broadcast";objectName:"fieldWaves";active:!graph.heatMap&&!graph.airPage;compact:true;help:"Гребни волн показаны в замедлении и раздвинуты в 40 раз. Сверяйте расстояние по линейке внизу слева. Для проверки связи выберите «Замер».";onClicked:{graph.airPage=false;graph.heatMap=false}}
+        Btn {visible:!tools.wall;text:tools.tiny?"":"Волны";symbol:"broadcast";objectName:"fieldWaves";active:!tools.graph.heatMap&&!tools.graph.airPage&&!tools.graph.pulseActive;compact:true;help:"Гребни волн замедлены и раздвинуты в 40 раз. Расстояния сверяйте по линейке. Чтобы увидеть, когда придёт отражение, выберите «Замер» → «Пути» → «Показать импульс».";onClicked:{tools.graph.pulseActive=false;tools.graph.airPage=false;tools.graph.heatMap=false}}
+        Btn {
+            visible:tools.graph.canProject;objectName:"fieldRelief";symbol:"stack";compact:true
+            text:tools.graph.width>724?"Рельеф":tools.graph.width>452?"3D":""
+            help:"Рельеф поля. Вращайте сцену мышью. Кнопка «Крупный план» покажет реальную длину волны рядом с приёмником."
+            onClicked:tools.graph.relief=true
+        }
         Btn {visible:!tools.wall;text:tools.tiny?"":"Уровень";symbol:"cell-signal-full";objectName:"fieldHeat";active:graph.heatMap;compact:true;help:"Карта запаса связи с учётом помех и ответа клиента";onClicked:{graph.airPage=false;graph.heatMap=true}}
         Btn {visible:!tools.wall;text:graph.width<410?"":"Эфир";symbol:"pulse";objectName:"openAir";active:graph.airPage;compact:true;help:"Проверить мощность, помехи и ответ клиента на разных каналах";onClicked:graph.airPage?graph.page(0):graph.openAir()}
         Btn {visible:!tools.wall&&!graph.heatMap&&graph.width>365;text:tools.narrow?"":"Отражения";symbol:"arrows-merge";active:graph.showEchoes;compact:true;objectName:"echoToggle";help:"Показать отражённые фронты янтарным цветом. На расчёт эта кнопка не влияет.";onClicked:graph.showEchoes=!graph.showEchoes}
@@ -30,4 +36,3 @@ Rectangle {
         }}
     }
 }
-

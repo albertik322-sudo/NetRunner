@@ -52,7 +52,7 @@ public:
     List specimens()const{return Network::specimens();}
     Q_INVOKABLE int wall(QVariantMap data);
     Q_INVOKABLE bool applyAirPlan(QVariantMap changes);
-    Q_INVOKABLE QVariantMap fadingProfile(double x,double y,int id,QVariantMap preview={})const;
+    Q_INVOKABLE QVariantMap fadingProfile(double x,double y,int id,QVariantMap preview={},int storey=0)const;
     Q_INVOKABLE QVariantMap radioLens(QVariantMap settings)const{
         rf::Site site;
         Network::previewSite(site,settings);
@@ -60,14 +60,14 @@ public:
                 {"floor",site.floorDbm()},{"threshold",site.threshold()},{"slope",site.slope()},
                 {"spacing",rf::c0/site.band.frequency()*4.e-4}};
     }
-    Q_INVOKABLE QVariantList measureFor(double x,double y,int id,double tx,int receiver=0)const{
+    Q_INVOKABLE QVariantList measureFor(double x,double y,int id,double tx,int receiver=0,int storey=0)const{
         if(!std::isfinite(tx)||tx< -5||tx>32)return {};
-        return net_->measure(x,y,id,false,nullptr,nullptr,tx,receiver);
+        return net_->measure(x,y,id,false,nullptr,nullptr,tx,receiver,storey);
     }
     Q_INVOKABLE QVariantList measure(double x,double y,int id)const{return net_->measure(x,y,id);}
-    Q_INVOKABLE QVariantMap previewRadio(double x,double y,int ap,QVariantMap moved,QVariantList draft,double tx=15.,int receiver=0)const{
+    Q_INVOKABLE QVariantMap previewRadio(double x,double y,int ap,QVariantMap moved,QVariantList draft,double tx=15.,int receiver=0,int storey=0)const{
         if(ap<0||draft.size()>257||!std::isfinite(tx)||tx< -5||tx>32)return {};
-        return net_->measure(x,y,ap,false,&moved,&draft,tx,receiver).value(0).toMap();
+        return net_->measure(x,y,ap,false,&moved,&draft,tx,receiver,storey).value(0).toMap();
     }
     Q_INVOKABLE QVariantList channels(int ap)const{return net_->channels(ap);}
     Q_INVOKABLE QVariantList channelPlan(int ap,int band,int width)const{return net_->channels(ap,band,width);}

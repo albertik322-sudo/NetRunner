@@ -15,6 +15,8 @@ extern "C" int nt_wlan_auth(uint32_t,const uint8_t*,const uint8_t*,const char*,s
 Map Radio::data(bool detail)const{
     Map config{{"enabled",enabled},{"ssid",ssid},{"secure",secure},{"key",key},{"channel",channel},{"radius",radius},{"band",band},{"width",width},{"powerDbm",power},{"load",load},
         {"streams",streams},{"guardNs",guardNs},{"wifi6",wifi6},{"auth",security()},{"reflections",reflections}};
+    if(storey!=1||detail)config["storey"]=storey;
+    if(band==60&&(!unsolicited||detail))config["unsolicited"]=unsolicited;
     if(measured)config["measured"]=true;
     if(!trustDscp)config["trustDscp"]=false;
     if(rtsThreshold!=2347)config["rtsThreshold"]=rtsThreshold;
@@ -55,6 +57,10 @@ QString Radio::set(const Map& config,bool accessPoint){
        config.value("ssid").typeId()!=QMetaType::QString||config.value("key").typeId()!=QMetaType::QString)
         return "Проверьте параметры Wi-Fi.";
     bool on=flag(config,"enabled"),lock=flag(config,"secure");
+    const int level=config.contains("storey")?num(config,"storey",-1):storey;
+    if(level<1||level>rf::topStorey)return "Укажите этаж от 1 до 16.";
+    if(config.contains("unsolicited")&&config.value("unsolicited").typeId()!=QMetaType::Bool)
+        return "Проверьте настройку объявлений точки доступа.";
     int freq=num(config,"band",accessPoint?24:0);
     int bandwidth=num(config,"width",20),busy=num(config,"load",10);
     int ch=num(config,"channel",freq==60?5:freq==50?36:6),limit=num(config,"radius",300);
@@ -100,7 +106,8 @@ QString Radio::set(const Map& config,bool accessPoint){
     measured=accessPoint&&flag(config,"measured");
     trustDscp=!accessPoint||config.value("trustDscp",true).toBool();rtsThreshold=rts;
     ssid=network;secure=lock;key=lock?pass:QString();channel=ch;band=freq;width=bandwidth;
-    power=tx;load=busy;enabled=on;
+    power=tx;load=busy;enabled=on;storey=level;
+    unsolicited=!accessPoint||band!=60||config.value("unsolicited",true).toBool();
     radius=accessPoint?int(std::lround(site(0,0,0).radius())):300;
     if(accessPoint)state=enabled?"Точка доступа":"Радио выключено";
     ++generation;return {};
@@ -225,7 +232,7 @@ void Network::syncWireless(){
         }
         // Find eligible transmitters before doing the interference calculation.
         // Do not materialize lists of UI maps for every station and every radio.
-        rf::RadioProbe probe({sta.node->x,sta.node->y},sources,obstacles,plan);
+        rf::RadioProbe probe({sta.node->x,sta.node->y,rf::elevation(radio.storey)},sources,obstacles,plan);
         std::vector<size_t> candidates;
         bool mismatch=false;
         for(size_t i=0;i<sources.size();++i){
@@ -314,7 +321,7 @@ void Network::syncWireless(){
         if(sources[i].measured&&bss.members.size()>1){
             auto endpoint=[&](Device& d){
                 auto s=d.radio.clientMode().link(sources[i]);
-                s.id=d.id;s.power=d.radio.power;s.at={d.node->x,d.node->y};
+                s.id=d.id;s.power=d.radio.power;s.at={d.node->x,d.node->y,rf::elevation(d.radio.storey)};
                 return s;
             };
             for(auto rxId:bss.members){

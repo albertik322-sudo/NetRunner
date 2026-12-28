@@ -199,6 +199,12 @@ void routingTick(bool restart=false) {
     eng->scheduleEpochFor(this,SEC,&routingEpoch,routingEpoch,[this](){routingTick();});
 }
 void refreshRoutingLinks(){
+    // An unrelated port coming up must not interrupt forwarding on a live link.
+    for(int i=0;i<int(ifaces.size());++i){
+        const auto& in=ifaces[i];
+        if(in.arp.empty()&&in.arpPending.empty()&&waiters.empty())continue;
+        if(!powered||!online(i))clearArp(i);
+    }
     if(!wan.empty())syncWan();
     // Retain unaffected adjacencies, LSAs and learned routes on a link change.
     ++routingEpoch;

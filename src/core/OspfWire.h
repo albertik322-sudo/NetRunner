@@ -5,6 +5,8 @@
 #include <cstdlib>
 namespace net::ospf_wire {
 constexpr int maxAge=3600,refreshAt=1800;
+// RFC 2328 Appendix D, seconds. Apply independently to each LSA key.
+constexpr int minInterval=5,minArrival=1;
 inline bool validChecksum(const uint8_t* p,size_t size){
     if(size<20||size>65535)return false;
     int x=0,y=0;

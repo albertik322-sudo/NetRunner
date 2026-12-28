@@ -41,6 +41,23 @@ void Router::ospfOriginate(uint32_t area,int type,uint32_t id,Bytes b,bool force
     b[2]=type==7?(b[2]&8):type5Area(area)?2:0;b[3]=uint8_t(type);
     if(!force&&it!=database.end()&&ospfAge(it->second)<refreshAt&&it->second.raw[2]==b[2]&&
        b.size()==it->second.raw.size()&&std::equal(b.begin()+20,b.end(),it->second.raw.begin()+20))return;
+    // Rate-limit each self-originated LSA, not the whole process. Keep a
+    // single wake-up for the earliest pending change and recompute from
+    // live links then. A newer event may reverse the change entirely.
+    if(!force&&it!=database.end()){
+        const auto due=it->second.seen+ospf_wire::minInterval*SEC;
+        if(eng->now()<due){
+            if(!ospfOriginDue||due<ospfOriginDue){
+                ospfOriginDue=due;
+                eng->scheduleEpochFor(this,due-eng->now(),&ospfEpoch,ospfEpoch,[this,due]{
+                    if(ospfOriginDue!=due)return;
+                    ospfOriginDue=0;
+                    ospfRebuild();
+                });
+            }
+            return;
+        }
+    }
     wr16(b.data(),0);wr32(b.data()+4,id);wr32(b.data()+8,rid());
     if(lsaSequence==0x7fffffffu)lsaSequence=0x80000000u;
     wr32(b.data()+12,++lsaSequence);wr16(b.data()+18,uint16_t(b.size()));checksum(b);
@@ -86,12 +103,16 @@ void Router::ospfReceiveUpdate(NeighborKey key,const uint8_t* p,size_t len){
         if(!validLsa(h,size)||!acceptsLsa(area,h[3]))continue;
         auto k=lsaKey(area,h);
         auto req=nb.requests.find(k);
-        if(req!=nb.requests.end()){
-            if(compare(h,req->second.data())<0){ospfTransition(key,State::ExStart);return;}
-            nb.requests.erase(req);
+        if(req!=nb.requests.end()&&compare(h,req->second.data())<0){
+            ospfTransition(key,State::ExStart);return;
         }
         auto it=database.find(k);
         int order=it==database.end()?1:compare(h,ospfInstance(it->second).data());
+        // RFC 2328 §13 (5a): leave rapid newer instances unacknowledged
+        // so the sender retransmits after MinLSArrival.
+        if(order>0&&it!=database.end()&&rd32(h+8)!=rid()&&
+           eng->now()<it->second.seen+ospf_wire::minArrival*SEC)continue;
+        if(req!=nb.requests.end())nb.requests.erase(req);
         auto pending=nb.pending.find(k);
         if(pending!=nb.pending.end()&&compare(h,pending->second.raw.data())>=0)nb.pending.erase(pending);
         if(order<0){ospfSendLsa(key,ospfInstance(it->second));continue;}

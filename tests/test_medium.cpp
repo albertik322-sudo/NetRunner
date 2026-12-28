@@ -95,6 +95,22 @@ struct Dcf {
         radio.band=24;EXPECT(radio.difs()==28*US);radio.phyMbps=24;
         EXPECT(radio.response(false,false,100)==44*US+200);
         EXPECT(radio.duration(512,1'000'000,false,false)<radio.duration(512,1'000'000,true,false));
+        // A 4096-octet HT20 PSDU at MCS 0 uses 26 data bits per 4 us
+        // symbol. Rounding 6.5 to 7 Mbit/s on screen must not speed it up.
+        radio.phyMbps=7;
+        radio.bits6=phy::dataSixths(false,20,1,0);
+        EXPECT(radio.bits6==156&&phy::rateMbps(false,20,1,0,800)==6.5);
+        EXPECT(radio.psduBytes(4072,false)==4096);
+        EXPECT(radio.duration(4072,7'000'000,false,false)==5090*US);
+        // HE SU, 2x LTF + 0.8 us GI, a single symbol at MCS 11.
+        radio.he=true;radio.band=60;radio.phyMbps=143;radio.guardNs=800;
+        radio.bits6=phy::dataSixths(true,20,1,11);
+        EXPECT(radio.duration(40,143'000'000,false,false)==56800);
+        EXPECT(radio.preamble()==43200);
+        radio.guardNs=1600;EXPECT(radio.preamble()==44000);
+        radio.guardNs=3200;EXPECT(radio.preamble()==52000);
+        radio.streams=3;EXPECT(radio.preamble()==100000);
+        EXPECT(!phy::dataSixths(true,20,1,-1)&&!phy::dataSixths(false,20,1,10));
         auto ap=std::make_shared<Air>(),peer=std::make_shared<Air>();
         peer->nearby.push_back(ap);ap->nearby.push_back(peer);
         EXPECT(ap->submit(e,1,job(choose(3)),1));

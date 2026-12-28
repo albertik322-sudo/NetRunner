@@ -14,6 +14,8 @@ inline bool fragmented(const Ipv4Hdr& h){return h.flagsFrag&(mf|offsetMask);}
 inline size_t start(const Ipv4Hdr& h){return (h.flagsFrag&offsetMask)*8u;}
 bool valid(const Ipv4Hdr& h);
 bool mayReplyWithError(const uint8_t* original);
+// available may be smaller than IPv4 total length after reassembly timeout.
+Bytes errorMessage(const uint8_t* original,size_t available,uint8_t type,uint8_t code,uint16_t mtu=0);
 std::vector<Bytes> split(const Bytes& packet,unsigned mtu);
 
 struct Reassembly {

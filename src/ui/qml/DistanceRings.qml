@@ -1,3 +1,4 @@
+pragma ComponentBehavior: Bound
 import QtQuick
 
 // A plan overlay, independent of propagation, wall attenuation and animation.
@@ -95,7 +96,8 @@ Canvas {
             Txt {
                 id:label;anchors.centerIn:parent;font.pixelSize:12;strong:true
                 color:rings.night?"#d1ebfa":"#21485e"
-                text:Theme.distanceLabel(parent.number*rings.interval)
+                text:Theme.distanceLabel(Math.hypot(parent.number*rings.interval,
+                        3*(rings.graph.radioStorey-(rings.graph.radios.find(d=>d.id===rings.graph.rangeOrigin)?.storey||1))))
             }
         }
     }

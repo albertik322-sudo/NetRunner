@@ -476,6 +476,37 @@
             if(which)tutor.point({id:6,section:"services",part:which},"")
             else tutor.point({id:1,section:"tools",part:name==="ntpTool"?"ntp":"trace",extra:"192.168.20.10"},"")
         }
+        if(["waveShow","waveShowDark","wavePulse","wavePulseDark","waveRelief","waveReliefDark","waveReliefSix","waveReliefFive","waveMicro","waveMicroDark","waveMicroSix","waveSiteDark"].includes(name)){
+            sim.openPreset("26-air")
+            Theme.dark=name.endsWith("Dark")||name.endsWith("Six")||name.endsWith("Five")
+            select(2,"radio")
+            stage.showCoverage=false
+            stage.fit()
+            sim.play(false,1)
+            stage.carrierClock=.0001
+            if(name.startsWith("wavePulse")){
+                stage.openAir()
+                stage.page(1)
+                stage.pulseActive=true
+                Qt.callLater(()=>stage.seekPulse(0))
+            }
+            if(name.startsWith("waveRelief")){
+                if(name.endsWith("Six")||name.endsWith("Five")){
+                    stage.openAir()
+                    stage.tune(2,name.endsWith("Six")?{band:60,channel:113}:{band:50,channel:36})
+                    stage.page(0)
+                }
+                stage.relief=true
+            }
+            if(name.startsWith("waveMicro")||name==="waveSiteDark"){
+                stage.openAir()
+                if(name.endsWith("Six"))stage.tune(2,{band:60,channel:113})
+                stage.page(0)
+                stage.relief=true
+                stage.naturalScale=name.startsWith("waveMicro")
+            }
+            toast=""
+        }
         if(["waveLab","waveDark","waveClean","waveBusy","waveFive","waveSix","waveWalk","waveWall","wavePower","waveReply","waveEdge","waveEdgeSix","waveRuler","waveRulerDark","waveNoGrid","waveFar","waveNear","waveCorner","waveCornerDark"].includes(name)){
             sim.openPreset("26-air")
             let wall=6

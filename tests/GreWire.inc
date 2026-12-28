@@ -160,6 +160,8 @@ static void greLiveness(){
     EXPECT(cli.execute("shutdown").empty());s.run(5*SEC);
     EXPECT(!s.l.online(2)&&!s.r.online(2));
     EXPECT(cli.execute("no shutdown").empty());s.run(5*SEC);
+    EXPECT(s.full());
+    s.run(2*SEC); // wait for MinLSInterval after the GRE link returned
     EXPECT(s.full()&&s.reaches(s.b,s.a.ip));
 }
 static void greProtection(){
@@ -271,7 +273,11 @@ static void greV6(bool small){
             ospf.insert(b[1]);
         }
         if(v->next==58&&v->length>=8&&b[0]==135){
-            ++dad;EXPECT(v->src.empty()&&v->length==24&&!v->sum(b,v->length));
+            ++dad;
+            // Enhanced DAD adds a six-octet Nonce even on a point-to-point
+            // tunnel. There must still be no source link-layer option.
+            EXPECT(v->src.empty()&&v->length==32&&b[24]==14&&b[25]==1&&
+                   (rd16(b+26)||rd32(b+28))&&!v->sum(b,v->length));
         }
     };
     s.install();s.setup('O');

@@ -1177,11 +1177,17 @@ int main(int argc,char** argv){
             EXPECT(b.walls().size()==3&&num(b.walls().first().toMap(),"id")==6);
             auto first=b.measure(68,5,2).value(0).toMap();
             EXPECT(flag(first,"available")&&flag(first,"measured")&&num(first,"channel")==6);
-            EXPECT(std::abs(first["sinr"].toDouble()-8.3)<.1);
-            EXPECT(first["hits"].toList().size()==1&&first["echoes"].toList().size()==1);
+            EXPECT(std::abs(first["sinr"].toDouble()-8.19)<.05);
+            const auto paths=first["echoes"].toList();
+            EXPECT(first["hits"].toList().size()==1&&paths.size()==2);
+            auto bounce=paths.value(1).toMap();
+            EXPECT(num(bounce,"id")==7&&num(bounce,"secondId")==8);
+            // Unfold y = -124 then y = 130 from (-211,32) to (68,5).
+            EXPECT(std::abs(bounce["metres"].toDouble()-std::hypot(27.9,53.5))<1e-6);
             Map noise{{"4",Map{{"dbm",23}}}};
             auto loud=b.previewRadio(68,5,2,noise,b.walls());
-            EXPECT(!flag(loud,"available")&&std::abs(loud["sinr"].toDouble()+7.7)<.1);
+            EXPECT(!flag(loud,"available")&&std::abs(loud["sinr"].toDouble()+7.81)<.05);
+            EXPECT(std::abs(first["sinr"].toDouble()-loud["sinr"].toDouble()-16.)<.02);
             EXPECT(loud["totalLevel"]==first["totalLevel"]&&loud["background"]==first["background"]);
             EXPECT(!b.dirty()&&b.measure(68,5,2).value(0).toMap()==first);
 #ifdef NETTRACER_WIREGUARD

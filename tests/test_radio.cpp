@@ -52,6 +52,74 @@ static Map active(int band=24,int channel=6){
     return {{"op","radio"},{"enabled",true},{"ssid","Laboratory"},{"secure",true},{"key","test-only"},
         {"channel",channel},{"band",band},{"width",20},{"load",10},{"powerDbm",15}};
 }
+static void reflectedCorridor(){
+    Bridge b(nullptr,true);
+    EXPECT(b.example(-1));
+    int ap=b.add("ap",0,0);
+    Map cfg=active(50,36);cfg["reflections"]=true;cfg["measured"]=true;
+    EXPECT(b.configure(ap,cfg));
+    for(int y:{-30,30}){
+        auto wall=b.specimens().at(5).toMap();
+        wall["x"]=-40;wall["x2"]=170;wall["y"]=wall["y2"]=y;
+        EXPECT(b.wall(wall)>0);
+    }
+    const auto rays=b.measureFor(100,0,ap,15).at(0).toMap()["echoes"].toList();
+    int pairs=0;
+    for(const auto& item:rays){
+        const auto ray=item.toMap();
+        if(!ray.contains("secondId"))continue;
+        ++pairs;
+        EXPECT(num(ray,"secondId")!=num(ray,"id")&&!str(ray,"secondName").isEmpty());
+        EXPECT(num(ray,"x")==25&&num(ray,"x2")==75);
+        EXPECT(num(ray,"y")==-num(ray,"y2")&&std::abs(num(ray,"y"))==30);
+        EXPECT(std::abs(ray["middle"].toDouble()-std::sqrt(61.))<1e-6);
+        EXPECT(std::abs(ray["angle"].toDouble()-ray["angle2"].toDouble())<1e-6);
+    }
+    EXPECT(pairs==2);
+}
+static void storeyPlans(){
+    Bridge b(nullptr,true);EXPECT(b.example(-1));b.play(false,1);
+    int ap=b.add("ap",0,0),sta=b.add("laptop",40,0),server=b.add("server",-140,-30);
+    EXPECT(b.connectPorts(server,"",ap,"","auto",8)>0);
+    EXPECT(b.configure(server,{{"op","host"},{"ip","10.1.2.1"},{"prefix",24}}));
+    EXPECT(b.configure(sta,{{"op","host"},{"ip","10.1.2.2"},{"prefix",24}}));
+    auto cfg=active(50,36);cfg["measured"]=true;cfg["reflections"]=false;cfg["load"]=0;
+    auto mobile=active(0);mobile["storey"]=3;
+    EXPECT(b.configure(ap,cfg)&&b.configure(sta,mobile));b.advance(SEC);
+    auto read=[&](){return b.measureFor(40,0,ap,15,sta).value(0).toMap();};
+    auto at=read();EXPECT(num(at,"slabs")==2&&!flag(at,"available"));
+    EXPECT(num(at,"txStorey")==1&&num(at,"rxStorey")==3);
+    EXPECT(at["hits"].toList().size()==2&&b.survey(sta).empty());
+    EXPECT(std::abs(at["metres"].toDouble()-std::sqrt(52.))<1e-8);
+    auto before=b.snapshot();
+    auto up=b.previewRadio(40,0,ap,{{QString::number(ap),Map{{"storey",3}}}},b.walls(),15,sta);
+    EXPECT(num(up,"slabs")==0&&flag(up,"available")&&num(up,"txStorey")==3);
+    EXPECT(b.measureFor(40,0,ap,15,sta,2).value(0).toMap()["slabs"].toInt()==1);
+    EXPECT(b.measureFor(40,0,ap,15,sta,17).empty());
+    EXPECT(before==b.snapshot());
+    Map wall{{"x",10},{"y",-80},{"x2",10},{"y2",80},{"material","brick"},{"storey",2}};
+    for(auto invalid:List{true,0,-1,17,1.5,"не этаж"}){
+        auto bad=wall;bad["storey"]=invalid;
+        EXPECT(b.wall(bad)<1&&b.snapshot()==before);
+        bad=mobile;bad["storey"]=invalid;EXPECT(!b.configure(sta,bad)&&b.snapshot()==before);
+    }
+    int id=b.wall(wall);EXPECT(id>0);
+    cfg["storey"]=3;EXPECT(b.configure(ap,cfg));b.advance(SEC);
+    EXPECT(read()["hits"].toList().empty()&&b.survey(sta).size()==1);
+    EXPECT(b.probe(sta,server));b.advance(SEC);EXPECT(b.probeStatus()["received"]==1);
+    wall["id"]=id;wall["storey"]=3;EXPECT(b.wall(wall)==id);
+    EXPECT(read()["hits"].toList().size()==1);
+    auto same=b.fadingProfile(40,0,ap,{},3);
+    auto below=b.fadingProfile(40,0,ap,{},1);
+    EXPECT(below["high"].toDouble()<same["low"].toDouble()-45.);
+    auto doc=b.snapshot();QTemporaryDir dir;auto url=QUrl::fromLocalFile(dir.filePath("levels.ntt"));
+    EXPECT(b.save(url)&&b.open(url));b.advance(SEC);
+    EXPECT(doc==b.snapshot()&&num(read(),"rxStorey")==3&&num(read(),"txStorey")==3);
+    EXPECT(num(b.walls().at(0).toMap(),"storey")==3);
+    EXPECT(b.applyAirPlan({{QString::number(ap),Map{{"storey",1}}}}));
+    EXPECT(!flag(read(),"available")&&num(read(),"slabs")==2);
+    b.undo(false);EXPECT(doc==b.snapshot());
+}
 static void sharing(){
     Network n;
     for(int i=1;i<=2;++i){
@@ -452,7 +520,7 @@ static void crowd(){
     EXPECT(n.get(18)->radio.aid==1&&n.get(18)->radio.bssid==*bssids.begin());
 }
 int main(int argc,char** argv){
-    QCoreApplication app(argc,argv);physics();sharing();hiddenStations();topology();roomTest();clientLimits();movement();interruption();crowd();
+    QCoreApplication app(argc,argv);physics();reflectedCorridor();storeyPlans();sharing();hiddenStations();topology();roomTest();clientLimits();movement();interruption();crowd();
     std::cout<<checks<<" checks, "<<failures<<" failures\n";return failures?1:0;
 }
 

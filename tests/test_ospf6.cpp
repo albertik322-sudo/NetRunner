@@ -119,9 +119,45 @@ struct Lab {
         EXPECT(r&&r->origin==origin&&r->distance==110&&r->port==port&&r->metric==metric&&r->gateway.local());
     }
 };
+static void minArrival(){
+    Lab l;l.link(0,0,1,0,circuit());l.run(8*SEC);
+    auto& proc=l.proc(0);auto& neighbor=proc.neighbors.at({0,2});
+    o::Key key{0,-1,o::routerType,0,2};
+    auto& current=proc.database.at(key);
+    auto next=current.wire;
+    wr32(next.data()+12,rd32(next.data()+12)+1);ospf_wire::checksum(next);
+    neighbor.wanted[key]={next.begin(),next.begin()+20};
+    neighbor.outstanding.insert(key);
+    B body{0,0,0,1};body.insert(body.end(),next.begin(),next.end());
+    v6::Header h{neighbor.source,o::allSpf,89,1};
+    auto packet=o::packet(h,4,2,0,0,body);
+    auto acks=proc.stats.sent[5];
+    current.install=l.engine.now()-999*MS;
+    proc.receive(0,h,packet.data()+40,packet.size()-40);
+    EXPECT(current.wire!=next&&neighbor.wanted.count(key)&&neighbor.outstanding.count(key));
+    EXPECT(proc.stats.sent[5]==acks);
+    current.install=l.engine.now()-SEC;
+    proc.receive(0,h,packet.data()+40,packet.size()-40);
+    EXPECT(current.wire==next&&neighbor.wanted.empty()&&neighbor.outstanding.empty());
+    EXPECT(proc.stats.sent[5]==acks+1);
+}
 static void triangle(){
+    {
+        Lab p;p.link(0,0,1,0,circuit(0,4));p.host(0,1,true);p.host(1,1,false);p.run(14*SEC);
+        p.route(0,0,6);
+        // Two cost changes affect the same LSA. Only the newest value
+        // is announced after the hold period, and no adjacency is lost.
+        auto lan=circuit(0,6);lan.passive=true;
+        EXPECT(p.proc(1).configure(1,lan));p.run(100*MS);
+        p.route(0,0,10);
+        lan.cost=12;EXPECT(p.proc(1).configure(1,lan));p.run(100*MS);
+        p.route(0,0,10);
+        lan.cost=22;EXPECT(p.proc(1).configure(1,lan));p.run(4*SEC);
+        p.route(0,0,10);
+        p.run(SEC);p.route(0,0,26);EXPECT(p.proc(0).full()==1);
+    }
     Lab l;l.link(0,0,2,0,circuit(0,3));l.link(0,1,1,0,circuit(0,5));l.link(1,1,2,1,circuit(0,7));
-    l.host(0,2,true);l.host(2,2,false);l.lo(2);l.run(8*SEC);
+    l.host(0,2,true);l.host(2,2,false);l.lo(2);l.run(12*SEC);
     for(int i:{0,1,2})EXPECT(l.proc(i).full()==2);
     for(int i:{1,2,3,4,5})EXPECT(l.sent[i]>0);
     EXPECT(l.bad==0);
@@ -134,7 +170,7 @@ static void triangle(){
 }
 static void backbone(){
     Lab l;l.link(0,0,1,0,circuit(10,1));l.link(1,1,2,0,circuit(0,3));l.link(2,1,3,0,circuit(20,5));
-    l.host(0,1,true,10);l.host(3,1,false,20);l.lo(3,20);l.run(8*SEC);
+    l.host(0,1,true,10);l.host(3,1,false,20);l.lo(3,20);l.run(12*SEC);
     for(int i:{0,1,2,3})EXPECT(l.proc(i).full()==size_t(i==0||i==3?1:2));
     l.route(0,0,11,'I');l.route(1,1,10,'I');l.route(2,1,7);l.route(3,0,11,'I',"2001:db8:1::a");
     EXPECT(l.ping());EXPECT(l.ping("2001:db8::4"));
@@ -150,13 +186,13 @@ static void backbone(){
     l.ip6[0]->statics.clear();
     l.line(1,false);l.run(500*MS);
     EXPECT(!l.ip6[0]->lookup(server));
-    l.line(1,true);l.run(6*SEC);l.route(0,0,11,'I');EXPECT(l.ping());
+    l.line(1,true);l.run(11*SEC);l.route(0,0,11,'I');EXPECT(l.ping());
     l.proc(1).stop();l.run(6*SEC);EXPECT(!l.ip6[0]->lookup(server));
     EXPECT(l.bad==0);
 }
 static void parallel(){
     Lab l;l.link(0,0,1,0,circuit());l.link(0,1,1,1,circuit());
-    l.host(0,2,true);l.host(1,2,false);l.run(5*SEC);
+    l.host(0,2,true);l.host(1,2,false);l.run(11*SEC);
     EXPECT(l.proc(0).full()==2&&l.proc(1).full()==2);
     std::set<int> ports;auto net=ip("2001:db8:2::");
     for(int i=1;i<=128;i++){
@@ -168,7 +204,7 @@ static void parallel(){
     EXPECT(ports.size()==2);
     EXPECT(l.proc(0).configure(0,circuit(0,30)));l.run(500*MS);
     l.route(0,1,3);EXPECT(l.ping());
-    l.line(1,false);l.run(500*MS);l.route(0,0,32);EXPECT(l.ping());
+    l.line(1,false);l.run(6*SEC);l.route(0,0,32);EXPECT(l.ping());
     EXPECT(l.bad==0);
 }
 static void lan(){
@@ -398,6 +434,6 @@ static void jumboHello(){
 #include "External6.inc"
 int main(){
     extensionCodec();externalBackbone();externalChoices();externalForwarding();
-    codec();jumboHello();ring();triangle();unnumbered();parallel();backbone();lan();faults();
+    codec();minArrival();jumboHello();ring();triangle();unnumbered();parallel();backbone();lan();faults();
     std::cout<<checks<<" OSPFv3 checks, "<<failures<<" failures\n";return failures?1:0;
 }

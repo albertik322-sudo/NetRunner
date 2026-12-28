@@ -1301,9 +1301,31 @@ class Audit:
         """Reconstruct forward playout on the campus using input and output wires."""
         from ipaddress import ip_address
         results = []
-        for profile in ('fifo', 'qos'):
+        for profile in ('fifo', 'qos', 'starved', 'protected'):
             streams = []
             background = []
+            reverse = []
+            at_end = None
+            starved = profile == 'starved'
+            self.where = 'campus-' + profile + '-backup.pcap'
+            backup = folder / self.where
+            if not self.check(backup.is_file(), 'missing control-plane capture'):
+                return
+            hellos = []
+            with backup.open('rb') as file:
+                for stamp, raw in dpkt.pcap.Reader(file):
+                    ip = dpkt.ethernet.Ethernet(raw).data
+                    if not isinstance(ip, dpkt.ip.IP) or ip.p != 89 or ip.src != ip_address('10.255.0.9').packed:
+                        continue
+                    packet = bytes(ip.data)
+                    if packet[:2] == b'\x02\x01':
+                        self.check(len(packet) >= 44 and struct.unpack_from('!HxxI', packet, 28) == (1, 4),
+                                   'OSPF Hello and Dead intervals changed')
+                        hellos.append(float(stamp))
+            if not self.check(len(hellos) >= 3, 'missing OSPF Hello stream on the standby'):
+                continue
+            gap = max(b-a for a,b in zip(hellos, hellos[1:]))
+            self.check(gap > 4 if starved else gap < 4, 'four-second OSPF inactivity threshold')
             for part in ('voice','listener','data'):
                 label = 'campus-' + profile + ('' if part == 'data' else '-' + part)
                 self.where = label + '.pcap'
@@ -1314,7 +1336,12 @@ class Audit:
                 with path.open('rb') as file:
                     for stamp, raw in dpkt.pcap.Reader(file):
                         ip = dpkt.ethernet.Ethernet(raw).data
-                        if not isinstance(ip, dpkt.ip.IP) or ip.p != 17:
+                        if not isinstance(ip, dpkt.ip.IP):
+                            continue
+                        if (part == 'data' and ip.p == 6 and ip.data.dport == 5201
+                                and bytes(ip.data.data) == b'\x04' and at_end is None):
+                            at_end = len(packets)
+                        if ip.p != 17:
                             continue
                         udp = ip.data
                         payload = bytes(udp.data)
@@ -1322,6 +1349,8 @@ class Audit:
                             seq = int.from_bytes(payload[8:12], 'big')
                             self.check(ip.tos >> 2 == 8 and seq not in packets, 'CS1 transfer on a routed wire')
                             packets[seq] = payload
+                        if part == 'voice' and udp.sport == 4000 and ip.dst == ip_address('10.64.40.10').packed:
+                            reverse.append(float(stamp))
                         if udp.sport != 4000 or ip.src != ip_address('10.64.40.10').packed:
                             continue
                         self.check(len(payload) == 172 and ip.tos >> 2 == 46, 'campus PCMU EF')
@@ -1332,7 +1361,12 @@ class Audit:
                 background.append(packets)
             sent, received, _ = streams
             offered, _, delivered = background
-            if not self.check(len(sent) == 400 and len(received) > 200, 'forward speech observations'):
+            if not self.check(len(reverse) > 300, 'missing reverse voice stream'):
+                continue
+            interruption = max(b-a for a,b in zip(reverse, reverse[1:]))
+            self.check(interruption > 1 if starved else interruption < .25, 'reverse speech during OSPF failure')
+            self.check(len(sent) == 400, 'forward speech source')
+            if not self.check(0 < len(received) < 200 if starved else len(received) > 200, 'forward speech observations'):
                 continue
             t0 = next(iter(received.values()))[0]
             s0 = next(iter(sent))
@@ -1341,13 +1375,22 @@ class Audit:
             for key, (stamp, data) in received.items():
                 self.check(key in sent and sent[key][1] == data, 'unchanged RTP packet')
                 late += float(stamp-t0) > .060 + .020*((key-s0) % 65536)
-            self.check(len(offered) == 1500 and len(offered) > len(delivered) > 900, 'UDP offered and received counts')
+            self.check(len(offered) == 1500 and len(offered) > len(delivered), 'UDP offered and received counts')
+            self.check(0 < len(delivered) < 900 if starved else len(delivered) > 900, 'UDP delivery during failover')
             self.check(all(offered.get(k) == v for k,v in delivered.items()), 'CS1 payload integrity')
             lost = len(sent)-len(received)
+            if not self.check(at_end is not None, 'missing iPerf3 TEST_END'):
+                continue
+            after_end = len(delivered) - at_end
+            self.check(after_end > 0 if profile in ('qos','protected') else after_end == 0,
+                       'separate control connection overtakes CS1 only with priority')
             results.append((lost+late, len(offered)-len(delivered)))
-            print(f'campus {profile}: {lost}/400 RTP missing, {late} late, {results[-1][1]}/1500 UDP missing')
-        self.check(len(results)==2 and results[0][0]>80 and results[1][0]<12 and results[1][1]>results[0][1],
+            print(f'campus {profile}: {lost}/400 RTP missing, {late} late, {results[-1][1]}/1500 UDP missing, '
+                  f'Hello gap {gap:.3f}s, reverse RTP gap {interruption:.3f}s, after TEST_END {after_end}')
+        self.check(len(results)==4 and results[0][0]>80 and results[1][0]<12 and results[1][1]>results[0][1],
                    'priority protects speech at the expense of background throughput')
+        self.check(len(results)==4 and results[2][0]>200 and results[3][0]<12 and results[2][1]>results[3][1],
+                   'protecting OSPF preserves speech and data during sustained overload')
 
     def outside(self, folder):
         """Check withdrawal and recovery on three independent, timestamped wires."""
@@ -1999,6 +2042,67 @@ class Audit:
                            f'{name} filter, wanted {int(expected)} got {actual}: {stack[:120]}')
             self.layer_frames += 1
 
+    def backup_context(self, path):
+        """Recover the iPerf3 control handshake for a capture that starts at TEST_END.
+
+        The primary route carried the start of this TCP session, so the first
+        payload on the spare is one byte, not the 37-byte cookie TShark expects.
+        Use only real earlier frames observed at the server. Keep every byte of
+        the spare capture, including any malformed frames, in the dissection.
+        """
+        if path.name not in {f'campus-{profile}-backup.pcap'
+                             for profile in ('fifo', 'qos', 'starved', 'protected')}:
+            return None, set()
+
+        def trace(file):
+            with file.open('rb') as stream:
+                return list(dpkt.pcap.Reader(stream))
+
+        def control(frames):
+            for stamp, raw in frames:
+                ip = dpkt.ethernet.Ethernet(raw).data
+                if isinstance(ip, dpkt.ip.IP) and isinstance(ip.data, dpkt.tcp.TCP):
+                    tcp = ip.data
+                    if 5201 in (tcp.dport, tcp.sport):
+                        yield (ip.src, ip.dst, bytes(tcp)), stamp, raw
+
+        original = trace(path)
+        partial = list(control(original))
+        if not partial:
+            return None, set()
+        server = path.with_name(path.name.removesuffix('-backup.pcap') + '.pcap')
+        whole = list(control(trace(server)))
+        observed = [r[0] for r in partial]
+        expected = [r[0] for r in whole]
+        starts = [i for i in range(len(whole)) if expected[i:i+len(observed)] == observed]
+        if not self.check(len(starts) == 1, 'standby control segments differ from the server capture'):
+            return None, set()
+        start = starts[0]
+        if not start:
+            return None, set()
+        first = dpkt.tcp.TCP(observed[0][2])
+        initial = dpkt.tcp.TCP(expected[0][2])
+        prefix = [(stamp, raw) for _, stamp, raw in whole[:start]]
+        if not self.check(first.dport == 5201 and first.data == b'\x04' and initial.flags & dpkt.tcp.TH_SYN
+                          and prefix[-1][0] < partial[0][1], 'unexpected iPerf3 connection boundary'):
+            return None, set()
+
+        # Interleave the earlier packets by time without changing the order of
+        # the original frames. Only the added context is removed for counting.
+        import io
+        import heapq
+        out = io.BytesIO()
+        writer = dpkt.pcap.Writer(out, nano=True)
+        added = set()
+        source = ((t, False, raw) for t, raw in original)
+        context = ((t, True, raw) for t, raw in prefix)
+        for n, (stamp, extra, raw) in enumerate(heapq.merge(source, context, key=lambda x:x[0])):
+            writer.writepkt(raw, stamp)
+            if extra:
+                added.add(n)
+        print(f'{path.name}: {len(partial)} TCP segments match the server, {len(prefix)} earlier frames for iPerf3')
+        return out.getvalue(), added
+
     def dissect(self, folder, executable, layers=None):
         self.layer_frames = 0
         # Deliberately pass -r (never -i) and suppress host name resolution.
@@ -2007,7 +2111,8 @@ class Audit:
         frames = warnings = 0
         for path in files:
             self.where = str(path.relative_to(folder))
-            args = [str(executable), '-n', '-r', str(path), '-T', 'fields',
+            capture, added = self.backup_context(path)
+            args = [str(executable), '-n', '-r', '-' if capture else str(path), '-T', 'fields',
                     '-o', 'ip.check_checksum:TRUE', '-o', 'tcp.check_checksum:TRUE',
                     '-o', 'udp.check_checksum:TRUE', '-e', 'frame.number', '-e', '_ws.malformed',
                     '-e', '_ws.expert.severity', '-e', '_ws.expert.message']
@@ -2016,16 +2121,20 @@ class Audit:
                 before = args.index('-e')
                 args[before:before] = ['-e', 'frame.protocols', '-e', 'ip.version', '-e', 'ipv6.version',
                                        '-e', 'vlan.id', '-e', 'mpls.label']
-            result = subprocess.run(args, check=True, capture_output=True, timeout=60, encoding='utf8', errors='replace')
-            lines = result.stdout.splitlines()
+            result = subprocess.run(args, input=capture, check=True, capture_output=True, timeout=60)
+            lines = result.stdout.decode('utf8', errors='replace').splitlines()
+            if added:
+                lines = [text for index, text in enumerate(lines) if index not in added]
             if compare:
                 self.compare_layers(path, lines, layers)
                 lines = [text.split('\t', 5)[-1] for text in lines]
                 self.where = str(path.relative_to(folder))
             with path.open('rb') as stream:
                 self.check(len(lines) == sum(1 for _ in dpkt.pcap.Reader(stream)), 'TShark frame count')
-            for line in lines:
+            for original, line in enumerate(lines, start=1):
                 number, malformed, severity, msg = line.split('\t', 3)
+                if added:
+                    number = str(original)
                 # PI_ERROR and PI_WARN values from Wireshark's expert_info.
                 levels = [int(n) for n in severity.split(',') if n]
                 self.check(not malformed and not any(level >= 0x800000 for level in levels),

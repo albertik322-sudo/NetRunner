@@ -274,7 +274,7 @@ public:
             if(!eng)return;
             auto result=fragments.input(*eng,this,i,*h,p,[this](int port,const auto& first){
                 if(powered&&port>=0&&port<adapterCount()&&adapter(port).ip.v==rd32(first.data()+16))
-                    icmpSendError(Ipv4(rd32(first.data()+12)),first.data(),ICMP_TIME_EXCEEDED,1);
+                    icmpSendError(Ipv4(rd32(first.data()+12)),first.data(),first.size(),ICMP_TIME_EXCEEDED,1);
             });
             if(result.status==ip4::Reassembly::Result::Delivered){
                 onIpv4(result.packet.data(),result.packet.size(),i);
@@ -301,7 +301,7 @@ public:
             bool consumed=udp.input(h->src,h->dst,payload,plLen);
             ingress=previous;
             if (!consumed && plLen >= 8 && h->dst == ip)
-                icmpSendUnreachable(h->src, p, ICMP_UNREACH_PORT); // порт закрыт — как в жизни
+                icmpSendError(h->src,p,len,ICMP_DEST_UNREACH,ICMP_UNREACH_PORT);
         }
         else if (h->proto == PROTO_TCP) {
             if(h->dst!=ip||!ip.v||!h->src.v||isLocalBroadcast(h->src,i)||(h->src.v>>28)>=14){
@@ -312,7 +312,7 @@ public:
             if(httpServerOn&&!httpServer.running)httpServer.pump(tcp,eng);
             if(tcp.input(h->src,h->dst,payload,plLen,ecn::get(h->tos)))pumpWeb();
         }else if(h->dst==ip&&ip.v){
-            icmpSendUnreachable(h->src,p,ICMP_UNREACH_PROTO);
+            icmpSendError(h->src,p,len,ICMP_DEST_UNREACH,ICMP_UNREACH_PROTO);
             decision="Протокол IPv4 не поддерживается. Возвращаем ICMP Protocol Unreachable.";
         }
     }
@@ -448,16 +448,10 @@ public:
     }
 
     // ICMP destination unreachable с копией начала исходного пакета (RFC 792)
-    void icmpSendError(Ipv4 dst,const uint8_t* origPkt,uint8_t type,uint8_t code){
-        if(!ip4::mayReplyWithError(origPkt))return;
-        auto n=std::min<size_t>(rd16(origPkt+2),Ipv4Hdr::LEN+8);
-        std::vector<uint8_t> pl(8+n);
-        pl[0]=type;pl[1]=code;std::copy_n(origPkt,n,pl.data()+8);
-        wr16(pl.data()+2,ipChecksum(pl.data(),pl.size()));
+    void icmpSendError(Ipv4 dst,const uint8_t* origPkt,size_t available,uint8_t type,uint8_t code){
+        auto pl=ip4::errorMessage(origPkt,available,type,code);
+        if(pl.empty())return;
         ipSend(dst,PROTO_ICMP,pl,128,Ipv4(rd32(origPkt+16)));
-    }
-    void icmpSendUnreachable(Ipv4 dst,const uint8_t* origPkt,uint8_t code){
-        icmpSendError(dst,origPkt,ICMP_DEST_UNREACH,code);
     }
 
     // ---------- ping ----------

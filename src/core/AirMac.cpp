@@ -5,6 +5,30 @@
 #include "AirSpectrum.h"
 
 namespace net::phy {
+Ns AirFormat::preamble()const{
+    const unsigned ltf=streams<=1?1:streams==2?2:4;
+    // HT mixed on 2.4 GHz or VHT SU (including SIG-B) on 5 GHz.
+    if(!he)return ((band==24?32:36)+4*ltf)*US;
+    // HE SU: 2x HE-LTF with 0.8/1.6 us GI, 4x HE-LTF with 3.2 us GI.
+    return 36*US+ltf*((guardNs==3200?12800:6400)+guardNs);
+}
+Ns AirFormat::duration(size_t octets,uint64_t bps,bool group,bool management)const{
+    const auto psdu=psduBytes(octets,management);
+    const Ns extension=band==24?6*US:0;
+    if(group||management)return basic(psdu,6)+extension;
+    const Ns symbol=symbolNs(he,guardNs);
+    uint64_t payload6=bits6;
+    if(!payload6){
+        // A synthetic link can specify only its bit rate (no negotiated MCS).
+        const uint64_t rate=phyMbps?uint64_t(phyMbps)*1'000'000:bps;
+        payload6=std::max<uint64_t>(6,(6*rate*symbol+500'000'000)/1'000'000'000);
+    }
+    // 16-bit SERVICE and one equivalent 6-bit tail. The model rounds
+    // to whole symbols and does not simulate LDPC codeword padding.
+    const auto count=((16+psdu*8+6)*6+payload6-1)/payload6;
+    return preamble()+symbol*count+extension;
+}
+
 Ns AirMedium::available(Ns earliest,uint64_t listener)const{
     if(!listener||hidden.empty())earliest=std::max(earliest,busy);
     else for(auto [sender,until]:reservations)if(senses(listener,sender))earliest=std::max(earliest,until);

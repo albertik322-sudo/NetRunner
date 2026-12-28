@@ -51,6 +51,7 @@ uint32_t ospfIdentity=0;
 int ospfProcess=0;
 std::set<Prefix> ospfAdvertised;
 uint32_t lsaSequence=0x80000000u,ddSerial=0,ospfEpoch=0;
+Ns ospfOriginDue=0,ospfTimerDue=0;
 bool spfScheduled=false,ospfConnected=false,ospfStatic=false;
 int ospfDefault=0,ospfMetric=20,ospfMetricType=2,ospfPaths=4;
 int ospfReference=100; // reference bandwidth, Mbps

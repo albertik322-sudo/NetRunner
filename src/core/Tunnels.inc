@@ -441,7 +441,7 @@ void tunnelSend(vpn::Tunnel& t,Bytes inner,bool canIcmp=true,int ingress=-1){
         }
         ++s.dfDrops;++mtuErrors;
         tunnelDrop(t,"Размер "+std::to_string(inner.size())+" больше MTU "+std::to_string(mtu)+".");
-        if(canIcmp)decision+=icmpSend(ICMP_DEST_UNREACH,4,header->src,inner.data(),uint16_t(mtu),ingress)?
+        if(canIcmp)decision+=icmpSend(ICMP_DEST_UNREACH,4,header->src,inner.data(),inner.size(),uint16_t(mtu),ingress)?
             " Отправлено ICMP 3/4.":" Ответ ICMP 3/4 подавлен. Отправитель не узнает MTU туннеля.";
         return;
     }

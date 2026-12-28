@@ -305,10 +305,16 @@ void Stack::update(int i){
         auto& a=*it;
         if(a.valid&&a.valid<=now()){it=addresses.erase(it);continue;}
         if(a.state==Tentative&&a.check<=now()){
-            if(!a.sent){
-                solicit(i,a.ip,{},true);a.sent=1;a.check=now()+SEC;
+            if(!a.remaining&&a.reflected){
+                a.remaining=3; // MAX_MULTICAST_SOLICIT, RFC 7527 §4.1
+                a.reflected=false;
+            }
+            if(a.remaining){
+                --a.remaining;
+                solicit(i,a.ip,{},true);
+                a.check=now()+Ns(p.retransmitMs)*MS;
             }else{
-                a.state=Preferred;a.check=0;
+                a.state=Preferred;a.check=0;a.dadNonces.fill(0);
                 if(a.origin==Delegated)p.raDue=p.raLast?std::max(now(),p.raLast+3*SEC):now();
                 if(log)log("IPv6 · "+node.ports[i]->name+" · "+a.ip.str()+" готов к работе.");
             }

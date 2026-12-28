@@ -19,6 +19,22 @@ bool mayReplyWithError(const uint8_t* original){
     switch(original[header]){case 3:case 4:case 5:case 11:case 12:return false;}
     return true;
 }
+Bytes errorMessage(const uint8_t* original,size_t available,uint8_t type,uint8_t code,uint16_t mtu){
+    // RFC 1812 section 4.3.2.3. Leave space for both outer headers.
+    // Do not copy Ethernet padding or trust the advertised size of an
+    // expired fragment when only the beginning of that fragment was kept.
+    constexpr size_t limit=576-header-8;
+    if(!original||available<header)return {};
+    const auto length=std::min({available,size_t(rd16(original+2)),limit});
+    if(original[9]==PROTO_ICMP&&length<header+8)return {};
+    if(!mayReplyWithError(original))return {};
+    Bytes message(8+length);
+    message[0]=type;message[1]=code;
+    if(mtu)wr16(message.data()+6,mtu);
+    std::copy_n(original,length,message.data()+8);
+    wr16(message.data()+2,ipChecksum(message.data(),message.size()));
+    return message;
+}
 std::vector<Bytes> split(const Bytes& packet,unsigned mtu){
     auto h=Ipv4Hdr::parse(packet.data(),packet.size());
     if(!h||!valid(*h)||h->totalLen!=packet.size()||mtu<68)return {};

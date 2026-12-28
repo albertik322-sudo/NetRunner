@@ -41,8 +41,8 @@ namespace {
 // evaluation, including the sign change where the direct ray disappears.
 // The result is a field relative to the free-space ray without propagation
 // phase. The latter is restored by the excess delay in diffract().
-Phasor halfPlane(const Band& band,const Wall& wall,Point tip,Point tangent,
-                 Point source,Point receiver,double s1,double s2,double direct){
+Phasor halfPlane(const Band& band,const Wall& wall,const Point& tip,const Point& tangent,
+                 const Point& source,const Point& receiver,double s1,double s2,double direct){
     const auto a=scaled(source-tip,.1/s1);
     const auto b=scaled(receiver-tip,.1/s2);
     const auto ca=std::clamp(dot(a,tangent),-1.,1.);
@@ -64,9 +64,9 @@ Phasor halfPlane(const Band& band,const Wall& wall,Point tip,Point tangent,
     return -direct/(s1+s2)*(signedTransition(minus)+r*signedTransition(plus));
 }
 
-bool exposed(const Wall& screen,Point tip,const std::vector<Wall>& walls){
+bool exposed(const Wall& screen,const Point& tip,const std::vector<Wall>& walls){
     for(auto& w:walls){
-        if(w.id==screen.id)continue;
+        if(w.id==screen.id||w.storey!=screen.storey)continue;
         auto delta=tip-w.start,axis=w.end-w.start;
         if(std::abs(cross(delta,axis))>1.e-5)continue;
         if(dot(delta,axis)>=-1.e-6&&dot(tip-w.end,axis)<=1.e-6)return false;
@@ -75,9 +75,11 @@ bool exposed(const Wall& screen,Point tip,const std::vector<Wall>& walls){
 }
 } // namespace
 
-void diffract(Path& path,const Site& ap,Point p,const std::vector<Wall>& walls,
+void diffract(Path& path,const Site& ap,const Point& p,const std::vector<Wall>& walls,
               double floor,AngularGrid* grid){
-    if(path.metres<1.)return;
+    // The lateral UTD approximation is for a vertical edge at equal heights.
+    // Do not create a shortcut around a slab using a 2-D construction.
+    if(path.metres<1.||p.z!=ap.at.z)return;
     std::vector<Hit> scratch;
     const double lambda=c0/(ap.band.frequency()*1.e6);
     // Keep at most the two strongest first-order lateral paths. A ray
@@ -89,12 +91,13 @@ void diffract(Path& path,const Site& ap,Point p,const std::vector<Wall>& walls,
         return a.point.y<b.point.y;
     };
     for(auto& w:walls){
-        if(!w.specimen||w.material!=Material::Metal)continue;
+        if(!w.specimen||w.material!=Material::Metal||!w.covers(ap.at.z))continue;
         auto vector=w.end-w.start;
         if(cross(vector,ap.at-w.start)*cross(vector,p-w.start)>=0.)continue;
         const auto axis=unit(vector);
         for(int side:{0,1}){
-            const auto tip=side?w.end:w.start;
+            auto tip=side?w.end:w.start;
+            tip.z=ap.at.z;
             const double s1=(tip-ap.at).length()*.1,s2=(tip-p).length()*.1;
             if(std::min(s1,s2)<lambda)continue;
             const auto coefficient=halfPlane(ap.band,w,tip,side?scaled(axis,-1.):axis,ap.at,p,s1,s2,path.metres);

@@ -6,6 +6,7 @@ Column {
     readonly property var sample:board.reading||({})
     readonly property var echoes:(sample.echoes||[]).concat(sample.edges||[])
     readonly property var ray:echoes[board.echoIndex]||echoes[0]||({})
+    readonly property bool twice:ray.secondId!==undefined
     readonly property color ink:ray.edge?(Theme.dark?"#6ed8ff":"#00628b"):Theme.dark?"#ffbb58":"#a43f11"
     readonly property real interference:{
         const energy=echoes.reduce((sum,r)=>sum+Math.pow(10,r.signal*.1),Math.pow(10,(sample.directLevel||0)*.1))
@@ -19,12 +20,13 @@ Column {
         Para {text:parent.label;muted:true;font.pixelSize:13;Layout.fillWidth:true;Layout.preferredWidth:180}
         Txt {text:parent.dataText;strong:true;mono:true}
     }
+    PulseControl {width:parent.width;board:paths.board;visible:!!paths.sample.measured;sample:paths.sample;echoes:paths.echoes}
     Value {label:"Прямой путь";dataText:(paths.sample.metres||0).toFixed(1)+" м"}
     Value {label:"Только прямой сигнал";dataText:(paths.sample.directLevel||0).toFixed(1)+" дБм"}
     Value {label:"Длина волны";dataText:(paths.sample.wavelength||0).toFixed(1)+" см"}
     Value {visible:!!paths.sample.loss;label:"На прямом пути";dataText:"−"+(paths.sample.loss||0).toFixed(1)+" дБ"}
     Column {
-        visible:!!paths.sample.measured;width:parent.width;spacing:4
+        visible:!!paths.sample.measured&&!board.pulseActive;width:parent.width;spacing:4
         Check {
             objectName:"fresnelSwitch";text:"Первая зона Френеля";width:parent.width
             checked:paths.board.showZone;onClicked:paths.board.showZone=checked
@@ -40,13 +42,24 @@ Column {
         visible:!!paths.echoes.length;width:parent.width;spacing:9
         Choice {
             width:parent.width;objectName:"reflectionChoice"
-            model:paths.echoes.map((r,i)=>(i+1)+"   "+(r.edge?"Кромка "+(r.side?"Б":"А"):r.name)+"   ·   "+r.signal.toFixed(1)+" дБм")
+            model:paths.echoes.map((r,i)=>(i+1)+"   "+(r.edge?"Кромка "+(r.side?"Б":"А"):r.secondId!==undefined?"Два отражения":r.name)+"   ·   "+r.signal.toFixed(1)+" дБм")
             currentIndex:paths.board.echoIndex<paths.echoes.length?paths.board.echoIndex:0
-            onActivated:{paths.board.echoIndex=currentIndex;paths.board.showEchoes=true}
+            onActivated:{
+                paths.board.echoIndex=currentIndex;paths.board.showEchoes=true
+                if(paths.board.pulseActive)paths.board.seekPulse(currentIndex)
+            }
         }
-        Para {text:paths.ray.edge?"Голубая линия показывает дифракцию. Часть волны огибает край металлического листа и попадает в его тень.":"Янтарная линия показывает путь через отражение. Угол падения и угол отражения одинаковы.";small:true}
+        Para {
+            text:paths.ray.edge?"Голубая линия показывает дифракцию. Часть волны огибает край металлического листа и попадает в его тень.":
+                paths.twice?"Волна отражается дважды. Сначала от стены «"+paths.ray.name+"», затем от стены «"+paths.ray.secondName+"». Из-за более длинного пути она приходит позже.":
+                "Янтарная линия показывает путь через отражение. Угол падения и угол отражения одинаковы."
+            small:true
+        }
         Value {label:paths.ray.edge?"Путь вокруг края":"Путь с отражением";dataText:(paths.ray.metres||0).toFixed(2)+" м"}
-        Value {visible:!paths.ray.edge;label:"Угол к нормали";dataText:(paths.ray.angle||0).toFixed(1)+"°"}
+        Value {
+            visible:!paths.ray.edge;label:paths.twice?"Углы к нормали":"Угол к нормали"
+            dataText:(paths.ray.angle||0).toFixed(1)+"°"+(paths.twice?" → "+paths.ray.angle2.toFixed(1)+"°":"")
+        }
         Value {label:"Опоздание";dataText:"+"+(paths.ray.delay||0).toFixed(2)+" нс"}
         Value {label:paths.ray.edge?"Потери на кромке":"Потери при отражении";dataText:(paths.ray.edgeDb||paths.ray.reflectionDb||0).toFixed(1)+" дБ"}
         Value {visible:!!paths.ray.wallLoss;label:"Через другие стены";dataText:(paths.ray.wallLoss||0).toFixed(1)+" дБ"}
@@ -72,7 +85,7 @@ Column {
                 width:parent.width;height:128;color:Theme.desk;radius:5
                 readonly property var profile:{
                     let s=paths.sample
-                    return visible&&s.id&&paths.board.locked?sim.fadingProfile(paths.board.samplePoint.x,paths.board.samplePoint.y,s.id,paths.board.preview):({})
+                    return visible&&s.id&&paths.board.locked?sim.fadingProfile(paths.board.samplePoint.x,paths.board.samplePoint.y,s.id,paths.board.preview,paths.board.radioStorey):({})
                 }
                 property int index:50
                 Canvas {
@@ -118,5 +131,5 @@ Column {
             Txt {text:"Среднее    "+Number(chart.profile.average?.[chart.index]||0).toFixed(1)+" дБм";small:true;color:Theme.green;strong:true}
         }
     }
-    Para {small:true;text:"Расчёт на одном этаже. На пути возможно одно отражение или огибание одной кромки. Видимые гребни разнесены в 40 раз шире для наглядности."}
+    Para {small:true;text:"Расчёт на одном этаже. На пути возможно "+(paths.sample.measured?"до двух отражений или огибание одной кромки.":"одно отражение.")+" Видимые гребни разнесены в 40 раз шире для наглядности."}
 }

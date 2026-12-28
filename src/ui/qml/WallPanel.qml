@@ -17,6 +17,11 @@ Column {
     }
     Para {text:"Длина  "+(Math.hypot(spec.x-spec.x2,spec.y-spec.y2)/10).toFixed(1)+" м";muted:false;strong:true}
     Para {text:"За середину можно переместить стену. За край — изменить длину и угол."}
+    Choice {
+        id:storey;width:parent.width;objectName:"wallStorey"
+        model:editor.app.board.storeyNames;currentIndex:(editor.spec.storey||1)-1
+        help:"Стена действует только на своём этаже. При переходе на другой этаж луч пересекает бетонную плиту."
+    }
     Check {
         id:reference;objectName:"referenceWall";width:parent.width
         text:"Учитывать образец и угол";checked:!!editor.spec.specimen
@@ -82,6 +87,7 @@ Column {
     Para {visible:!reference.checked;small:true;text:"В ручном режиме потери задаются для одного пересечения стены. Для своей комнаты подставьте результаты замеров."}
     Btn {primary:true;objectName:"wallApply";symbol:"check";text:"Применить";width:parent.width;onClicked:{
         let wall=Object.assign({},editor.spec,{material:editor.preset.material,specimen:editor.preset.specimen||0,db24:a.text,db5:b.text,db6:c.text,rough:Number(rough.text.replace(",","."))})
+        wall.storey=storey.currentIndex+1
         if(sim.wall(wall)>0)app.message("Потери сигнала пересчитаны")
     }}
     Rule {}

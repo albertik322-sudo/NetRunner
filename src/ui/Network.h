@@ -41,6 +41,8 @@ inline Ipv4 address(const QString& text){return Ipv4::parse(text.toStdString()).
 QString dhcpRouteText(const DhcpRoute::List& routes);
 QString readDhcpRoutes(const QString& text,DhcpServer& pool);
 struct Radio {
+    int storey=1;
+    bool unsolicited=true;
     bool enabled=false,secure=false,wifi6=true,reflections=true,measured=false,trustDscp=true;
     int streams=1,guardNs=800,mcs=-1,rtsThreshold=2347;
     List hiddenPeers;
@@ -59,7 +61,7 @@ struct Radio {
     double power=15;
     std::shared_ptr<Link::Medium> medium;
     rf::Site site(int id,double x,double y)const{
-        return {id,{x,y},{band,channel,width},power,load/100.,reflections,wifi6,streams,guardNs,measured};
+        return {id,{x,y,rf::elevation(storey)},{band,channel,width},power,load/100.,reflections,wifi6,streams,guardNs,measured};
     }
     QString ssid,key,state;
     int generation=0,associatedFrequency=0;
@@ -169,7 +171,7 @@ public:
     static void previewSite(rf::Site& site,const Map& change);
     std::vector<rf::Wall> barriers(const List* preview=nullptr)const;
     std::vector<rf::Site> radios()const;
-    List measure(double x,double y,int only=0,bool usable=false,const Map* moved=nullptr,const List* preview=nullptr,double clientPower=15.,int receiver=0)const;
+    List measure(double x,double y,int only=0,bool usable=false,const Map* moved=nullptr,const List* preview=nullptr,double clientPower=15.,int receiver=0,int storey=0)const;
     List channels(int ap,int band=0,int width=0,const Map& forecast={})const;
     QString title="Новая схема";
     Map lesson;

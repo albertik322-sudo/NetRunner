@@ -147,6 +147,43 @@ static void udpAndAcl(){
     EXPECT(p.probe("-l 4000 10.0.2.2").received==1);
     EXPECT(p.cli.execute("no ip access-group 102 in").empty());send();EXPECT(received==2);
 }
+// RFC 1812 section 4.3.2.3. Linux returns the complete small datagram,
+// capped to fit inside a 576-byte reply. The ICMP checksum covers the quote.
+static void quotedDatagram(){
+    auto expired=packet(1200);
+    expired.resize(28);
+    auto timeout=ip4::errorMessage(expired.data(),expired.size(),ICMP_TIME_EXCEEDED,1);
+    EXPECT(timeout.size()==36&&ipChecksum(timeout.data(),timeout.size())==0);
+    EXPECT(ip4::errorMessage(expired.data(),19,ICMP_TIME_EXCEEDED,1).empty());
+    expired[9]=PROTO_ICMP;expired[20]=ICMP_DEST_UNREACH;
+    EXPECT(ip4::errorMessage(expired.data(),expired.size(),ICMP_TIME_EXCEEDED,1).empty());
+    EXPECT(ip4::errorMessage(expired.data(),20,ICMP_TIME_EXCEEDED,1).empty());
+    Path p;p.a.wireStacks();p.b.wireStacks();
+    Bytes last;int count=0;
+    p.cables[0]->observe=[&](const FrameSight& s){
+        const auto* f=s.frame->data();
+        if(!s.dir||s.frame->size()<42||rd16(f+12)!=ETH_IPV4||f[23]!=PROTO_ICMP)return;
+        const auto* icmp=f+34;
+        if(icmp[0]!=ICMP_DEST_UNREACH&&icmp[0]!=ICMP_TIME_EXCEEDED)return;
+        auto total=rd16(f+16);
+        EXPECT(total>=28&&total<=576&&14u+total<=s.frame->size());
+        if(total<28||14u+total>s.frame->size())return;
+        EXPECT(ipChecksum(icmp,total-20)==0);
+        ++count;last.assign(icmp+8,icmp+total-20);
+    };
+    for(unsigned size:{6,520,521,1200}){
+        auto bytes=data(size);int before=count;
+        p.a.udp.sendTo(p.a.ip,5000,p.b.ip,9012,bytes.data(),bytes.size());p.advance(SEC);
+        EXPECT(count==before+1);
+        EXPECT(last.size()==std::min(28u+size,548u));
+        if(last.size()>=28){
+            EXPECT(rd16(last.data()+2)==28+size&&rd16(last.data()+22)==9012);
+            EXPECT(last.size()-28<=bytes.size()&&std::equal(last.begin()+28,last.end(),bytes.begin()));
+        }
+    }
+    int before=count;p.a.ping(p.b.ip,1,700,false,1);p.advance(SEC);
+    EXPECT(count==before+1&&last.size()==548);
+}
 static void arpAndTimers(){
     Path p;
     ArpPkt request;request.op=1;request.sha=p.b.nic().mac;request.spa=ip("10.0.0.9");request.tpa=ip("10.0.0.17");
@@ -237,6 +274,7 @@ static void echoIdentity(){
     EXPECT(!p.a.pings.at(id).failure.empty()&&p.a.pings.at(id).sentAt.empty());
 }
 int main(){
+    quotedDatagram();
     echoIdentity();
     pathMtu();
     codec();hops();udpAndAcl();arpAndTimers();

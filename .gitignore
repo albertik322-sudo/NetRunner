@@ -41,3 +41,6 @@ __pycache__/
 /tools/updates/*
 !/tools/updates/release_guard.py
 !/tools/updates/release-key.hex
+# Local development fixtures and offline lab
+/tools/netlab/
+/outputs/

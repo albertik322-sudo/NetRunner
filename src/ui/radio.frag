@@ -27,6 +27,8 @@ layout(std140, binding = 0) uniform buf {
     float reflections;
     float inset;
     float density;
+    float heightDifference;
+    float pulseMetres;
 } u;
 layout(binding = 1) uniform sampler2D lossMap;
 
@@ -52,13 +54,29 @@ float front(float cycles,float pixel){
     float tail=exp(-abs(d)*14.)*(1.-smoothstep(-.02,.06,d));
     return (.53*line+.13*shoulder+.24*tail)*(1.-smoothstep(.10,.24,pixel));
 }
-float reflection(vec2 encoded,float time,float px){
+// Signed field and soft crest of the same delayed path. The unit
+// vector encodes phase, its length encodes gain in dB.
+vec2 waveSample(vec2 encoded,vec2 phase,float time,float px){
     vec2 ray=decode(encoded);
     float len=length(ray);
-    if(len<.01)return 0.;
-    float db=len*120.-155.+u.dbm;
-    float level=smoothstep(-106.,-37.,db);
-    return level*front(argument(ray)-time,px*1.14);
+    if(len<.01)return vec2(0.);
+    float level=smoothstep(-106.,-37.,len*120.-155.+u.dbm);
+    float height=dot(ray/len,phase)*(1.-smoothstep(.10,.24,px));
+    return level*vec2(height,front(argument(ray)-time,px*1.14));
+}
+// A single impulse, in geometric time. Its visible trail is widened in
+// screen pixels. The leading edge follows the travelled distance.
+float impulse(float lag,float pixel){
+    float d=max(0.,lag)/pixel;
+    float crest=exp(-.10*d*d);
+    float wake=exp(-.042*d);
+    return smoothstep(-.6,.6,lag/pixel)*(.68*crest+.32*wake);
+}
+float arrival(vec3 code,float lag,float pixel){
+    if(code.b<.01)return 0.;
+    float root=(code.r*256.+code.g)/code.b;
+    float level=code.b*120.-155.+u.dbm;
+    return smoothstep(-106.,-37.,level)*impulse(lag-root*root,pixel);
 }
 void main() {
     const float h=1./8.; // RadioImage::layers
@@ -70,8 +88,29 @@ void main() {
     vec3 back=texture(lossMap,uv+vec2(0.,3.*h)).rgb;
 
     vec2 pos=vec2(u.leftEdge,u.topEdge)+qt_TexCoord0*vec2(u.spanX,u.spanY);
-    float range=length(pos);
+    float range=length(vec3(pos,u.heightDifference));
     float freeDb=u.oneMetre-u.slope*log10e*log(max(1.,range*.1));
+    vec3 teal=mix(vec3(.006,.437,.394),vec3(.135,.84,.754),u.dark);
+    vec3 blue=mix(vec3(.038,.306,.685),vec3(.28,.65,1.),u.dark);
+    vec3 iris=mix(vec3(.263,.235,.63),vec3(.65,.61,1.),u.dark);
+    vec3 tint=u.mhz<3000.?teal:(u.mhz<5925.?blue:iris);
+    vec3 echoInk=mix(vec3(.89,.305,.028),vec3(1.,.67,.235),u.dark);
+    if(u.pulseMetres>=0.){
+        float lag=u.pulseMetres-range*.1;
+        float pixel=.1/max(.012,u.zoom);
+        vec3 gates=texture(lossMap,uv+vec2(0.,7.*h)).rgb;
+        vec3 edgeA=texture(lossMap,uv+vec2(0.,4.*h)).rgb;
+        vec3 edgeB=texture(lossMap,uv+vec2(0.,5.*h)).rgb;
+        float a=gates.r*smoothstep(-106.,-37.,freeDb-sheet.r*127.5)*impulse(lag,pixel);
+        float b=u.reflections*(gates.g*arrival(echoes,lag,pixel)+gates.b*arrival(airData,lag,pixel));
+        float c=back.r*arrival(edgeA,lag,pixel)+back.g*arrival(edgeB,lag,pixel);
+        vec3 edgeInk=mix(vec3(.0,.38,.54),vec3(.43,.85,1.),u.dark);
+        float sum=a+b+c;
+        vec3 rgb=(tint*a+echoInk*b+edgeInk*c)/max(sum,.001);
+        float alpha=min(.88,sum)*u.qt_Opacity;
+        fragColor=vec4(rgb*alpha,alpha);
+        return;
+    }
     float signal=freeDb-(sheet.r*255.-64.)*.5;
     vec2 through=decode(vec2(sheet.g,back.g));
     float direct=freeDb-clamp(127.*(1.-length(through)),0.,127.);
@@ -101,33 +140,38 @@ void main() {
     float time=u.clockPhase*u.mhz;
     float primary=range/u.spacing-time-shift;
     float ring=front(primary,px)*u.waves*(.76+.24*cos((range/u.spacing-time)*tau/3.));
-    float travel=smoothstep(-104.,-28.,direct)*gates.r;
+    // Along a shadow boundary the optical thickness can change by several
+    // carrier periods inside a single pixel. Suppress that undefined phase.
+    float falloff=1.-.91*smoothstep(2.,11.,spread);
+    float travel=smoothstep(-104.,-28.,direct)*gates.r*falloff;
+    float filt=(1.-smoothstep(.10,.24,px))*u.waves;
+    float height=travel*cos(tau*primary)*filt;
+    vec2 phaseKey=vec2(cos(tau*time),sin(tau*time));
     float bounce=0.;
     if(u.reflections*u.waves>.5 && u.heat<.5){
-        bounce=gates.g*reflection(echoes.rg,time,px)+.36*gates.b*reflection(vec2(echoes.b,airData.r),time,px);
+        vec2 echoesAtTime=gates.g*waveSample(echoes.rg,phaseKey,time,px)+
+                          gates.b*waveSample(vec2(echoes.b,airData.r),phaseKey,time,px);
+        height+=.56*falloff*echoesAtTime.x;
+        bounce=echoesAtTime.y*mix(.32,1.,falloff);
     }
 
     float bend=0.;
     if(u.waves>.5 && u.heat<.5){
         vec3 aTile=texture(lossMap,uv+vec2(0.,4.*h)).rgb;
         vec3 bTile=texture(lossMap,uv+vec2(0.,5.*h)).rgb;
-        float a=aTile.b*reflection(aTile.rg,time,px);
-        float b=bTile.b*reflection(bTile.rg,time,px);
+        vec2 edgeAtTime=aTile.b*waveSample(aTile.rg,phaseKey,time,px)+
+                        bTile.b*waveSample(bTile.rg,phaseKey,time,px);
+        height+=.32*falloff*edgeAtTime.x;
         // The geometric shadow boundary switches the phase of an edge
         // contribution. Ease that change where the local loss varies sharply.
-        bend=(a+b)*(1.-.77*smoothstep(-104.,-28.,direct))*(1.-.86*smoothstep(3.,11.,spread));
+        bend=edgeAtTime.y*(1.-.77*smoothstep(-104.,-28.,direct))*(falloff);
     }
     // Amber is a delayed copy of our own transmission. Crimson is from a
     // different network. Their power is never summed as coherent amplitude.
-    vec3 teal=mix(vec3(.006,.437,.394),vec3(.135,.84,.754),u.dark);
-    vec3 blue=mix(vec3(.038,.306,.685),vec3(.28,.65,1.),u.dark);
-    vec3 iris=mix(vec3(.263,.235,.63),vec3(.65,.61,1.),u.dark);
-    vec3 tint=u.mhz<3000.?teal:(u.mhz<5925.?blue:iris);
-    vec3 echoInk=mix(vec3(.89,.305,.028),vec3(1.,.67,.235),u.dark);
     vec3 otherInk=mix(vec3(.77,.038,.227),vec3(1.,.34,.425),u.dark);
     float paint=(.026+.13*strength)*useful+ring*(.09+.54*travel)*travel;
     paint*=mix(1.,.8,u.air);
-    float echoAlpha=min(.56,bounce*.54)*(1.-.38*u.air);
+    float echoAlpha=min(.56,bounce*.46)*(1.-.38*u.air);
     vec3 color=mix(tint,echoInk,clamp(echoAlpha/max(.001,paint+echoAlpha)*1.23,0.,1.));
     float alpha=paint+echoAlpha;
     vec3 edgeInk=mix(vec3(.015,.38,.56),vec3(.30,.81,1.),u.dark);
@@ -135,6 +179,43 @@ void main() {
     color=mix(color,edgeInk,edgeAlpha/max(.001,alpha+edgeAlpha));
     alpha+=edgeAlpha;
 
+    // Use the display-scale field to illuminate the wave fronts. These
+    // contrast weights never feed back into the radio model or meter.
+    vec2 grad=vec2(dFdx(height),dFdy(height))/max(.001,tau*px);
+    if(u.heat<.5 && u.waves>.5){
+        // A discontinuity in a path mask is not a steep physical wave.
+        grad*=1.-smoothstep(1.19,1.92,length(grad));
+        float riseKey=dot(grad,vec2(-.49,-.87));
+        float slope=clamp(length(grad),0.,1.15);
+        float key=clamp(riseKey,-1.,1.);
+        float peaks=smoothstep(.04,1.14,height);
+        float troughs=smoothstep(.15,1.15,-height);
+        float line=ring*travel;
+        float contact=clamp(line+.7*bounce+.7*bend,0.,1.);
+        vec3 blueSky=mix(vec3(.012,.33,.79),vec3(.06,.68,1.),u.dark);
+        vec3 cyan=mix(vec3(.0,.56,.63),vec3(.08,.98,.90),u.dark);
+        vec3 purple=mix(vec3(.36,.14,.82),vec3(.60,.24,1.),u.dark);
+        vec3 sky=mix(vec3(.08,.45,.69),vec3(.16,.76,1.),u.dark);
+        vec3 lowColor=u.mhz<3000.?blueSky:purple;
+        vec3 peakColor=u.mhz<3000.?cyan:(u.mhz<5925.?sky:blueSky);
+        vec3 relief=mix(lowColor,peakColor,.55+.4*key);
+        vec3 glint=mix(vec3(.0,.59,.78),vec3(.59,1.,1.),u.dark);
+        float spec=smoothstep(.59,1.03,key)*smoothstep(-.31,.68,height);
+        vec2 mesh=pos*u.zoom/5.5;
+        mesh.y-=height*.64;
+        vec2 dist=(fract(mesh+.5)-.5)*5.5;
+        float grain=exp(-dot(dist,dist)*1.00);
+        float samples=grain*(.08*abs(height)+.34*peaks+.48*contact);
+        float crest=.36*peaks+.095*troughs+.082*slope+.22*max(0.,key);
+        float ink=(crest+samples+.29*spec)*mix(.53,1.12,u.dark)*mix(1.,.79,u.air);
+        float reflected=clamp(.65*bounce+.73*bend,0.,1.);
+        relief=mix(relief,echoInk,clamp(.6*bounce,0.,1.));
+        relief=mix(relief,edgeInk,clamp(bend,0.,1.));
+        color=mix(color,relief,ink/max(.001,ink+alpha));
+        color=mix(color,glint,clamp(.77*line+.78*samples+.58*spec,0.,.9));
+        color=mix(color,echoInk,clamp(.87*bounce,0.,1.));
+        alpha=alpha*.94+ink+.23*reflected;
+    }
     if(u.heat>.5){
         vec3 amber=vec3(.89,.44,.037);
         color=mix(amber,vec3(.89,.68,.07),smoothstep(0.,8.,quality));

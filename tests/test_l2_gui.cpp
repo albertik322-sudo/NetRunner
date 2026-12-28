@@ -85,6 +85,24 @@ int main(int argc,char** argv){
     saveReload(4);
     auto p=b.info(3)["ports"].toList().first().toMap();
     EXPECT(num(p,"maximum")==3&&num(p,"voice")==52&&flag(p,"sticky")&&flag(p,"nonegotiate"));
+    // Keep a configured address across a UI edit, forgetting sticky entries and a file round trip.
+    b.execute(3,"enable\nconf t\nint Fa0/1\nswitchport port-security mac-address 0200.0102.0304\n"
+                "switchport port-security mac-address sticky 0200.0102.0305\nend");
+    auto sec=[&](){return b.info(3)["ports"].toList().first().toMap();};
+    auto fixed=[&](){return sec()["fixedMac"].toStringList();};
+    auto learned=[&](){return sec()["learned"].toStringList();};
+    QStringList allowed{"02:00:01:02:03:04"};
+    EXPECT(fixed()==allowed);
+    EXPECT(learned().contains("02:00:01:02:03:05"));
+    saveReload(404);
+    EXPECT(fixed()==allowed&&learned().contains("02:00:01:02:03:05"));
+    port["maximum"]=1;
+    EXPECT(!b.configure(3,port));
+    port["forget"]=true;
+    EXPECT(b.configure(3,port));
+    EXPECT(fixed()==allowed&&learned()==allowed);
+    saveReload(405);
+    EXPECT(fixed()==allowed&&learned()==allowed&&num(sec(),"maximum")==1);
     std::cout<<checks<<" L2 checks, "<<failures<<" failures\n";
     return failures?1:0;
 }

@@ -29,6 +29,16 @@ int main(int argc,char** argv){
     EXPECT(!port(3,1)["leases"].toList().isEmpty());
     EXPECT(before==b.snapshot());
     EXPECT(!b.events("NDP",0).isEmpty()&&!b.events("DHCPv6",0).isEmpty());
+    bool sawNonce=false;
+    for(auto raw:b.events("NDP",0)){
+        for(auto layer:b.details(raw.toMap()["serial"].toULongLong())["layers"].toList()){
+            if(str(layer.toMap(),"fields").contains("Nonce")){
+                sawNonce=true;
+                EXPECT(str(layer.toMap(),"why").contains("метк"));
+            }
+        }
+    }
+    EXPECT(sawNonce);
     b.execute(1,"ping -6 "+addr(2));b.advance(SEC);EXPECT(flag(status(1),"ok"));
     b.execute(1,"ipconfig /6\nroute print -6\nnetsh interface ipv6 show neighbors\ntracert -6 "+addr(2));
     b.advance(SEC);EXPECT(flag(status(1),"trace")&&flag(status(1),"ok"));
@@ -275,6 +285,8 @@ int main(int argc,char** argv){
     b.execute(4,"enable\nconf t\nint Gi0/1\nipv6 ospf instance 5\nend");b.advance(7*SEC);
     EXPECT(num(process(3),"full")==0&&str(lines(3).value(1).toMap(),"note").contains("Instance ID"));
     b.execute(4,"conf t\nint Gi0/1\nipv6 ospf instance 2\nend");b.advance(5*SEC);
+    EXPECT(num(process(3),"full")==1);
+    b.advance(2*SEC); // the new Router-LSA follows adjacency formation
     EXPECT(probe6());
     EXPECT(apply(4,{{"action","forward"},{"forward",false}}));b.advance(6*SEC);
     EXPECT(num(process(3),"full")==0&&num(process(4),"full")==0);
