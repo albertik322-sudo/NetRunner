@@ -45,4 +45,4 @@ def check(folder, version):
     print(f'{len(entries)} files match the app tree in both the installer and portable archive.')
 
 if __name__ == '__main__':
-    check(Path(__file__).resolve().parents[1] / 'dist',sys.argv[1] if len(sys.argv)>1 else '1.5.0')
+    check(Path(__file__).resolve().parents[1] / 'dist',sys.argv[1] if len(sys.argv)>1 else '1.6.0')

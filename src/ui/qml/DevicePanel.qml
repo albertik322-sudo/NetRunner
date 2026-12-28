@@ -180,11 +180,16 @@ Column {
             }
             Choice {id:method;visible:!interfaces.guided||interfaces.autoStep||!!interfaces.card.dhcp;objectName:"addressMethod";help:"Вручную вы выбираете адрес сами. DHCP запрашивает его у сервера в сети.";width:parent.width;model:["Вручную","Автоматически (DHCP)"];currentIndex:interfaces.card.dhcp?1:0}
             RowLayout {
-                width:parent.width;spacing:9;visible:interfaces.editable&&(!interfaces.autoStep||method.currentIndex===1&&!!interfaces.card.dhcp)
-                FormField {id:ip;label:"IPv4";placeholder:interfaces.guided?"Введите адрес":"192.168.1.10";value:interfaces.card.ip||"";Layout.fillWidth:true;readOnly:method.currentIndex===1;hint:"Уникальный адрес этого устройства"}
+                width:parent.width;spacing:9;visible:interfaces.editable&&(!interfaces.autoStep||method.currentIndex===1&&!!interfaces.card.dhcp)&&(!leaseStatus.probing||method.currentIndex===0)
+                FormField {id:ip;label:"IPv4";placeholder:method.currentIndex===1?"От сервера":interfaces.guided?"Введите адрес":"192.168.1.10";value:interfaces.card.ip||"";Layout.fillWidth:true;readOnly:method.currentIndex===1;hint:"Уникальный адрес этого устройства"}
                 FormField {id:prefix;label:"Префикс";value:String(interfaces.card.prefix||24);Layout.preferredWidth:78;readOnly:method.currentIndex===1;hint:"Число сетевых битов. 24 соответствует 255.255.255.0"}
             }
-            DhcpClientStatus {app:panel.app;uid:panel.uid;port:interfaces.card.name||"";visible:!interfaces.guided&&method.currentIndex===1&&!!interfaces.card.dhcp}
+            DhcpClientStatus {
+                id:leaseStatus
+                app:panel.app;uid:panel.uid;port:interfaces.card.name||""
+                tracking:method.currentIndex===1&&!!interfaces.card.dhcp
+                visible:tracking&&!interfaces.guided
+            }
             Para {visible:!interfaces.guided&&(method.currentIndex!==1||!interfaces.card.dhcp);text:method.currentIndex===1?"Для получения адреса нужен доступный сервер DHCP.":(sim.calculate(ip.value||"1.2.3.4",prefix.value).mask?"Маска  "+sim.calculate(ip.value||"1.2.3.4",prefix.value).mask:"Проверьте адрес и префикс.");font.pixelSize:12}
             FormField {id:gateway;visible:!interfaces.guided||interfaces.fields.gateway!==undefined;label:"Основной шлюз";placeholder:"Для доступа к другим сетям";value:interfaces.card.gateway||"";readOnly:method.currentIndex===1;hint:"IPv4 порта маршрутизатора в этой же подсети"}
             Btn {visible:panel.app.study.part==="gateway"&&!!interfaces.proposal&&interfaces.proposal!==gateway.value;objectName:"suggestGateway";compact:true;outline:true;text:"Подставить "+interfaces.proposal;symbol:"arrow-right";help:"Подставить адрес шлюза в поле. Перед сохранением проверьте его.";onClicked:gateway.value=interfaces.proposal}
@@ -192,7 +197,32 @@ Column {
             Btn {visible:panel.app.study.part==="dns"&&!!interfaces.proposal&&interfaces.proposal!==dns.value;objectName:"suggestDns";compact:true;outline:true;text:"Подставить "+interfaces.proposal;symbol:"arrow-right";help:"Вставить адрес активного DNS из этого сегмента.";onClicked:dns.value=interfaces.proposal}
             FormField {id:metric;visible:interfaces.multiple;label:"Метрика интерфейса";value:String(interfaces.card.metric||10);hint:"Если два пути имеют одинаковый префикс, система выбирает меньшее число. Диапазон 1–9999."}
             Para {visible:interfaces.multiple;text:"У каждой карты собственный адрес. Команда route get с адресом назначения покажет выбор пути.";small:true}
-            Apply {visible:!interfaces.autoStep||method.currentIndex===1;objectName:method.currentIndex?"requestLease":"Применить";text:method.currentIndex?"Запросить адрес":"Применить";onClicked:panel.apply({op:"host",port:interfaces.card.name||"",metric:metric.value,dhcp:method.currentIndex===1,ip:ip.value,prefix:prefix.value,gateway:gateway.value,dns:dns.value})}
+            Rectangle {
+                objectName:"addressCheck"
+                visible:leaseStatus.probing&&sim.running
+                color:Theme.desk;width:parent.width;height:36;radius:5
+                Txt {
+                    anchors.centerIn:parent;strong:true;font.pixelSize:13
+                    color:Theme.accent
+                    text:"Проверка адреса   "+(leaseStatus.lease.probes||0)+" из 3"
+                }
+                Rectangle {
+                    anchors.bottom:parent.bottom;height:3;radius:1.5;color:Theme.accent
+                    width:parent.width*(leaseStatus.lease.probes||0)/3
+                    Behavior on width {enabled:Theme.motion;NumberAnimation {duration:160;easing.type:Easing.OutCubic}}
+                }
+            }
+            Apply {
+                visible:(!interfaces.autoStep||method.currentIndex===1)&&(!leaseStatus.probing||!sim.running)
+                objectName:method.currentIndex?"requestLease":"Применить"
+                text:leaseStatus.probing?"Продолжить проверку":method.currentIndex?"Запросить адрес":"Применить"
+                symbol:leaseStatus.probing?"play":"check"
+                onClicked:{
+                    if(leaseStatus.probing){sim.play(true,sim.speed);return}
+                    panel.apply({op:"host",port:interfaces.card.name||"",metric:metric.value,dhcp:method.currentIndex===1,
+                                 ip:ip.value,prefix:prefix.value,gateway:gateway.value,dns:dns.value})
+                }
+            }
             Connections {
                 target:panel
                 function onDataMapChanged(){
@@ -236,10 +266,12 @@ Column {
             spacing:10
             property var list:panel.portSettings
             property var current:list[choose.currentIndex]||({})
+            readonly property bool canLease:panel.router&&!current.gre&&!current.loopback&&!current.vrf&&(!current.sub||current.vlan>0)
+            readonly property bool dynamicIP:canLease&&wanMethod.checked
             property bool trunk:mode.currentIndex===1
             property bool negotiate:mode.currentIndex>=2
             property var channelModes:["","active","passive","desirable","auto","on"]
-            property bool advanced:["relay","lacp","nat"].includes(app.study.part)||app.fullPanel||!!current.helper||!!current.nat||!!current.edge||!!current.guard||!!current.secure||!!current.group||!!current.storm||[12,17,18,20,22,23].includes(sim.lesson.code)
+            property bool advanced:["relay","lacp","nat"].includes(app.study.part)||app.fullPanel||!!current.helper||!!current.trustCircuit||!!current.nat||!!current.edge||!!current.guard||!!current.secure||!!current.group||!!current.storm||[12,17,18,20,22,23].includes(sim.lesson.code)
             property bool more:app.study.part==="lacp"||!!current.group||!!current.storm
             property var live:{let t=app.heartbeat;return sim.info(panel.uid).ports?.[choose.currentIndex]||({})}
             RowLayout {
@@ -248,7 +280,7 @@ Column {
                 Btn {visible:panel.router&&!portPage.guided;objectName:"router6";text:"IPv6";compact:true;outline:true;help:"Настроить IPv6, разослать префикс или выдать адреса DHCPv6";onClicked:{app.desiredPort=portPage.current.name||"";app.section="ipv6"}}
             }
             Choice {
-                id:choose;visible:!portPage.guided;help:"У занятого порта указано устройство на другом конце кабеля.";objectName:"portChoice";width:parent.width;model:portPage.list.map(p=>p.name+(p.peer?"   →   "+p.peer:p.sub?"   ·   подынтерфейс":"   ·   свободен"))
+                id:choose;visible:!portPage.guided;help:"У занятого порта указано устройство на другом конце кабеля.";objectName:"portChoice";width:parent.width;model:portPage.list.map(p=>p.name+(p.peer?"   →   "+p.peer:p.gre?"   ·   GRE":p.loopback?"   ·   виртуальный":p.sub?"   ·   подынтерфейс":"   ·   свободен"))
                 function restorePort(){
                     let idx=portPage.list.findIndex(p=>p.name===app.desiredPort)
                     if(count>0)currentIndex=Math.max(0,idx)
@@ -259,26 +291,76 @@ Column {
             }
             RowLayout {
                 width:parent.width
-                Check {id:up;help:"Снять административное отключение. Для связи нужен и активный сосед.";text:"Включён";checked:!!portPage.current.up;Layout.fillWidth:true}
+                Check {id:up;help:portPage.current.gre?"Разрешить обмен через GRE. Для работы нужен внешний маршрут к соседу.":portPage.current.loopback?"Адрес доступен при включённом питании даже без подключённого кабеля.":"Снять административное отключение. Для связи нужен и активный сосед.";text:"Включён";checked:!!(portPage.current.admin??portPage.current.up);Layout.fillWidth:true}
                 Txt {text:Theme.port(portPage.live.state)||"";small:true;strong:true;color:Theme.status(portPage.live.state)}
             }
-            Para {visible:!portPage.guided&&!portPage.current.up;text:"Порт отключён. Включите его и примените настройки.";color:Theme.amber}
-            RowLayout {
-                width:parent.width;visible:panel.router
-                FormField {id:ip;label:"IPv4";value:portPage.current.ip||"";placeholder:portPage.guided?"Введите адрес":"192.168.1.1";Layout.fillWidth:true}
-                FormField {id:prefix;label:"Префикс";value:String(portPage.current.prefix||24);Layout.preferredWidth:78;hint:"Для маски 255.255.255.0 введите 24"}
+            Btn {visible:panel.sw&&!!portPage.live.fault;symbol:"shield-check";text:"Порт заблокирован. Открыть защиту";width:parent.width;help:"Сверьте причину и журнал перед повторным включением.";onClicked:{app.desiredPort=portPage.current.name;app.section="protection"}}
+            Para {visible:!portPage.guided&&!portPage.live.fault&&!(portPage.current.admin??portPage.current.up);text:"Порт отключён. Включите его и примените настройки.";color:Theme.amber}
+            Check {
+                id:wanMethod;objectName:"wanMethod";width:parent.width
+                visible:portPage.canLease&&(!portPage.guided||!!portPage.current.dhcp)
+                text:"Получать IPv4 по DHCP"
+                checked:!!portPage.current.dhcp
+                help:"Порт сам попросит адрес у провайдера. Сервер может также выдать маршруты или шлюз."
             }
-            Btn {visible:panel.router&&!portPage.guided;compact:true;symbol:"arrows-left-right";text:"Подынтерфейсы 802.1Q";objectName:"taggedTab";help:"Подключить несколько VLAN к одному физическому порту";onClicked:app.select(panel.uid,"subinterfaces",portPage.current.parent||portPage.current.name)}
+            Column {
+                width:parent.width;spacing:6;visible:portPage.dynamicIP
+                Para {
+                    visible:!portPage.current.dhcp;small:true
+                    text:"При применении порт запросит адрес. Для этого в сети нужен DHCP-сервер."+
+                        (portPage.current.helper?" Пересылка DHCP на этом порту отключится.":"")
+                }
+                Para {visible:!!portPage.current.dhcp&&!!portPage.live.ip;strong:true;mono:true
+                    text:(portPage.live.ip||"")+"/"+(portPage.live.prefix||"")+(portPage.live.gateway?"   →   "+portPage.live.gateway:"")}
+                DhcpClientStatus {app:panel.app;uid:panel.uid;port:portPage.current.name||"";visible:!!portPage.current.dhcp;router:true}
+                FormField {label:"Дистанция маршрута DHCP";id:distanceWan;visible:portPage.advanced||!!portPage.current.dhcp&&portPage.current.leaseDistance!==254
+                    hint:"От 1 до 254. При равной длине префикса меньшее число предпочтительнее. С 254 можно оставить DHCP в резерве."
+                    value:String(portPage.current.leaseDistance||254)}
+            }
+            RowLayout {
+                width:parent.width;visible:panel.router&&!portPage.dynamicIP
+                FormField {id:ip;label:"IPv4";readOnly:!!portPage.current.gre;value:portPage.current.dhcp?"":portPage.current.ip||"";placeholder:portPage.guided?"Введите адрес":"192.168.1.1";Layout.fillWidth:true}
+                FormField {id:prefix;label:"Префикс";value:portPage.current.loopback?"32":String(portPage.current.prefix||24);readOnly:!!portPage.current.loopback||!!portPage.current.gre;Layout.preferredWidth:78;hint:portPage.current.loopback?"Префикс /32 обозначает один адрес.":"Для маски 255.255.255.0 введите 24"}
+            }
+            Btn {
+                visible:!!portPage.current.gre;width:parent.width;compact:true;outline:true
+                text:"Адреса и состояние GRE";objectName:"portGreSetup"
+                help:"Внутренний IPv4 этого порта меняется в параметрах туннеля."
+                onClicked:app.gotoIssue({id:panel.uid,section:"protocols",protocol:"tunnel",pointer:{id:panel.uid,section:"protocols",part:"info",text:"",extra:String(portPage.current.gre)}})
+            }
+            Para {
+                visible:!!portPage.current.loopback;small:true
+                text:"Это адрес самого маршрутизатора. Добавьте его в OSPF, чтобы при обрыве кабеля соседи нашли к нему другой путь."
+            }
+            RowLayout {
+                visible:panel.router&&!portPage.guided;width:parent.width
+                Btn {visible:!portPage.current.gre&&!portPage.current.loopback;compact:true;symbol:"arrows-left-right";text:"802.1Q";objectName:"taggedTab";help:"Подынтерфейсы 802.1Q. Подключить несколько VLAN к одному физическому порту";onClicked:app.select(panel.uid,"subinterfaces",portPage.current.parent||portPage.current.name)}
+                Btn {
+                    objectName:"addLoopback";compact:true;symbol:"plus";text:"Loopback"
+                    help:"Создать постоянный IPv4-адрес маршрутизатора. Для него не нужен кабель. Удобно для OSPF и BGP."
+                    onClicked:{
+                        let number=0
+                        while(portPage.list.some(p=>p.name==="Loopback"+number))++number
+                        if(!sim.configure(panel.uid,{op:"loopback",number:number}))return
+                        app.desiredPort="Loopback"+number
+                        Qt.callLater(choose.restorePort)
+                        app.message("Введите IPv4 для "+app.desiredPort+" и нажмите «Применить».")
+                    }
+                }
+            }
             Btn {
                 visible:panel.router&&!portPage.guided&&!!(portPage.current.vrf||portPage.current.mpls)
                 symbol:"stack";compact:true;text:portPage.current.vrf?"VRF "+String(portPage.current.vrf).slice(0,19):portPage.current.ldp?"MPLS и LDP":"MPLS вручную"
                 help:"Таблица и способ пересылки для "+portPage.current.name
                 onClicked:{app.protocolPage="mpls";app.section="protocols"}
             }
-            Btn {visible:panel.router&&!portPage.guided&&!portPage.current.vrf;compact:true;symbol:portPage.advanced?"caret-down":"caret-right";text:"DHCP Relay и NAT";help:"Передать запросы к удалённому серверу и указать роль порта для трансляции";onClicked:portPage.advanced=!portPage.advanced}
-            FormField {id:relay;visible:panel.router&&!portPage.guided&&!portPage.current.vrf&&portPage.advanced;label:"DHCP Relay";value:portPage.current.helper||"";placeholder:"IPv4 сервера, если он в другой сети";hint:"Ретрансляция запросов DHCP, ip helper-address"}
-            LabelText {visible:panel.router&&!portPage.guided&&!portPage.current.vrf&&portPage.advanced;text:"Роль NAT"}
-            Choice {visible:panel.router&&!portPage.guided&&!portPage.current.vrf&&portPage.advanced;id:nat;help:"Внутренний порт обращён к вашей сети, внешний обычно ведёт к провайдеру.";width:parent.width;model:["Без NAT","Внутренняя (inside)","Внешняя (outside)"];currentIndex:portPage.current.nat||0}
+            Btn {visible:panel.router&&!portPage.guided&&!portPage.current.loopback&&!portPage.current.vrf;compact:true;symbol:portPage.advanced?"caret-down":"caret-right";text:portPage.dynamicIP?"Дистанция DHCP и NAT":"DHCP Relay и NAT";help:portPage.dynamicIP?"Изменить приоритет полученного маршрута и роль порта для трансляции.":"Передать запросы к удалённому серверу и указать роль порта для трансляции";onClicked:portPage.advanced=!portPage.advanced}
+            FormField {id:relay;visible:panel.router&&!portPage.dynamicIP&&!portPage.guided&&!portPage.current.loopback&&!portPage.current.vrf&&portPage.advanced;label:"DHCP Relay";value:portPage.current.helper||"";placeholder:"IPv4 сервера, если он в другой сети";hint:"Ретрансляция запросов DHCP, ip helper-address"}
+            Check {id:trustAgent;objectName:"trustRelay82";width:parent.width;visible:relay.visible
+                text:"Принимать опцию 82 от коммутатора";checked:!!portPage.current.trustCircuit
+                help:"Только для порта к доверенному коммутатору. Его метка с номером порта клиента проходит до DHCP-сервера и возвращается обратно."}
+            LabelText {visible:panel.router&&!portPage.guided&&!portPage.current.loopback&&!portPage.current.vrf&&portPage.advanced;text:"Роль NAT"}
+            Choice {visible:panel.router&&!portPage.guided&&!portPage.current.loopback&&!portPage.current.vrf&&portPage.advanced;id:nat;help:"Внутренний порт обращён к вашей сети, внешний обычно ведёт к провайдеру.";width:parent.width;model:["Без NAT","Внутренняя (inside)","Внешняя (outside)"];currentIndex:portPage.current.nat||0}
             LabelText {visible:panel.sw;text:"Режим порта"}
             Choice {id:mode;objectName:"switchMode";help:"Access обычно подключает ПК. Trunk нужен между устройствами, которые передают несколько VLAN.";visible:panel.sw;width:parent.width;model:["Access · одна VLAN","Trunk · несколько VLAN","DTP · desirable","DTP · auto"];currentIndex:portPage.current.dynamic==="desirable"?2:portPage.current.dynamic==="auto"?3:portPage.current.trunk?1:0}
             Para {visible:panel.sw&&portPage.negotiate;text:"Рабочий режим  "+(portPage.live.trunk?"Trunk":"Access")+". Чтобы согласовать транк, выберите desirable хотя бы на одном конце."}
@@ -309,7 +391,7 @@ Column {
             Para {visible:group.visible;text:bundle.currentIndex<=2?"Настройте LACP на обоих концах. Хотя бы один порт должен быть active.":bundle.currentIndex<=4?"Для PAgP нужен сосед с режимом desirable или два порта desirable.":"Выберите on на обоих концах каждой линии. При ошибке возможна петля."}
             FormField {id:storm;visible:bundle.visible;label:"Лимит Broadcast  ·  кадров/с";value:String(portPage.current.storm||0);hint:"0 снимает ограничение. Сверх лимита широковещательные кадры будут отброшены."}
             Para {visible:bundle.visible&&!!portPage.live.stormDrops;text:"Отброшено кадров  "+(portPage.live.stormDrops||0);color:Theme.amber}
-            Apply {onClicked:panel.apply({op:"port",port:portPage.current.name,up:up.checked,ip:ip.value,prefix:prefix.value,helper:relay.value,nat:nat.currentIndex,vlan:vlan.value,dynamic:mode.currentIndex===2?"desirable":mode.currentIndex===3?"auto":"",group:group.value,channelMode:portPage.channelModes[bundle.currentIndex]||"",storm:storm.value,trunk:portPage.trunk,allowed:allowed.value,edge:edge.checked,guard:guard.checked,secure:secure.checked,voice:voice.value,nonegotiate:nonegate.checked,maximum:maximum.value,violation:["shutdown","restrict","protect"][violation.currentIndex],sticky:sticky.checked,forget:forget.checked})}
+            Apply {onClicked:panel.apply({op:"port",port:portPage.current.name,up:up.checked,ip:ip.value,prefix:portPage.current.loopback?32:prefix.value,dhcp:portPage.dynamicIP,leaseDistance:distanceWan.value,helper:portPage.current.loopback||portPage.dynamicIP?"":relay.value,trustCircuit:!portPage.dynamicIP&&trustAgent.checked,nat:portPage.current.loopback?0:nat.currentIndex,vlan:vlan.value,dynamic:mode.currentIndex===2?"desirable":mode.currentIndex===3?"auto":"",group:group.value,channelMode:portPage.channelModes[bundle.currentIndex]||"",storm:storm.value,trunk:portPage.trunk,allowed:allowed.value,edge:edge.checked,guard:guard.checked,secure:secure.checked,voice:voice.value,nonegotiate:nonegate.checked,maximum:maximum.value,violation:["shutdown","restrict","protect"][violation.currentIndex],sticky:sticky.checked,forget:forget.checked})}
             Para {visible:!portPage.guided;text:panel.router?"Шлюз для нескольких VLAN можно добавить через «Подынтерфейсы 802.1Q».":portPage.trunk?"Trunk переносит кадры разных VLAN. Для Native VLAN тег не добавляется.":"Порт Access передаёт нетегированные кадры одной VLAN. Для связи внутри сети укажите один номер на обоих портах."}
             Rule {visible:!portPage.guided}
             Para {visible:!portPage.guided;mono:true;text:(portPage.current.mac||"")+"    "+(portPage.current.speed||0)+" Мбит/с"}
@@ -396,7 +478,7 @@ Column {
                 Flow {
                     x:12;y:52;width:parent.width-24;spacing:6
                     Repeater {
-                        model:(panel.dataMap.ports||[]).filter(p=>!p.sub&&!p.radio)
+                        model:(panel.dataMap.ports||[]).filter(p=>!p.sub&&!p.loopback&&!p.radio)
                         delegate:Rectangle {
                             required property var modelData
                             width:26;height:23;color:"#0c151d";border.color:"#8394a6";radius:2

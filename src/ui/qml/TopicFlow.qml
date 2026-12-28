@@ -59,8 +59,10 @@ Column {
     }
     Item {
         id:diagram
-        width:parent.width;height:flow.info.branch?108:75
+        readonly property bool diamond:!!flow.info.diamond
+        width:parent.width;height:diamond?158:flow.info.branch?108:75
         function position(n){
+            if(diamond)return Qt.point(width*[.133,.5,.5,.867][n],[69,24,111,69][n])
             if(flow.info.branch){
                 const x=[.095,.395,.72,.72][n]
                 return Qt.point(x*width,[44,44,26,81][n])
@@ -75,7 +77,11 @@ Column {
                 from:diagram.position(Number(modelData[0]));to:diagram.position(Number(modelData[1]))
                 backward:flow.frame[2].includes(modelData[1]+modelData[0])
                 enabledPath:backward||flow.frame[2].includes(modelData)
-                ink:flow.ink;fraction:flow.fraction;present:true;pad:flow.nodes.length>4?20:26
+                // One request traverses the two links on its path in sequence.
+                // Parallel delivery diagrams (ARP, DHCP) keep a shared clock.
+                readonly property int hop:flow.frame[2].indexOf(backward?modelData[1]+modelData[0]:modelData)
+                ink:flow.ink;present:true;pad:flow.nodes.length>4?20:26
+                fraction:diagram.diamond?flow.fraction*flow.frame[2].length-hop:flow.fraction
             }
         }
         Repeater {
@@ -85,7 +91,7 @@ Column {
                 required property var modelData
                 required property int index
                 readonly property point pos:diagram.position(index)
-                readonly property bool side:flow.info.branch&&index>1
+                readonly property bool side:flow.info.branch&&!diagram.diamond&&index>1
                 readonly property bool receiver:flow.frame[2].some(e=>Number(e[1])===index)
                 x:pos.x;y:pos.y
                 DeviceMark {
@@ -94,7 +100,7 @@ Column {
                     Behavior on scale {enabled:Theme.motion;NumberAnimation {duration:140;easing.type:Easing.OutCubic}}
                 }
                 Txt {
-                    text:unit.modelData[1];width:unit.side?diagram.width-unit.x-30:Math.floor(diagram.width/(flow.info.branch?4:flow.nodes.length))-2
+                    text:unit.modelData[1];width:diagram.diamond?Math.floor(diagram.width*(index===0||index===3 ? .26 : .44))-2:unit.side?diagram.width-unit.x-30:Math.floor(diagram.width/(flow.info.branch?4:flow.nodes.length))-2
                     x:unit.side?29:-width/2;y:unit.side?-height/2:26
                     horizontalAlignment:unit.side?Text.AlignLeft:Text.AlignHCenter;elide:Text.ElideRight
                     font.pixelSize:13;color:unit.receiver?flow.ink:Theme.ink;strong:unit.receiver

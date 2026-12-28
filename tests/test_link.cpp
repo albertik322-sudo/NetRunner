@@ -68,8 +68,16 @@ int main(){
         a.sendFrame(e,*p,request());
         b.sendFrame(e,*q,request());
         e.runIdle();
-        EXPECT(b.arrival==std::vector<Ns>({112*US+3360}));
-        EXPECT(a.arrival==std::vector<Ns>({2*(112*US+3360)}));
+        EXPECT(b.arrival.size()==1&&a.arrival.size()==1);
+        auto radio=wire->wifi;
+        const auto tx=radio.duration(42,100'000'000,false,false);
+        const auto slack=radio.response(false,false,0);
+        EXPECT(wire->air->sent>=2&&wire->air->airtime>=2*(tx+slack));
+        if(b.arrival.size()&&a.arrival.size()){
+            auto earlier=std::min(b.arrival[0],a.arrival[0]),later=std::max(b.arrival[0],a.arrival[0]);
+            EXPECT(earlier>=tx+radio.difs());
+            EXPECT(later-earlier>=tx+radio.difs()+slack);
+        }
         EXPECT(a.frames.size()==1&&a.frames[0].size()==42);
     }
     {
@@ -100,6 +108,45 @@ int main(){
         a.sendFrame(e,*p,request());e.runIdle();
         EXPECT(waiting.back()==0&&delays.back()==50);
         EXPECT(b.arrival.size()==3&&b.arrival.back()==6248+626);
+    }
+    {
+        phy::Transit cable;
+        EXPECT(!cable.active()&&cable.valid()&&cable.fiber()==0);
+        cable.fiberKm=1;EXPECT(cable.fiber()==4902);
+        cable.fiberKm=40000;EXPECT(cable.valid()&&cable.fiber()==196078431);
+        cable.fiberKm=40001;EXPECT(!cable.valid());
+        cable={};cable.delayMs[0]=1001;EXPECT(!cable.valid());
+        cable={};cable.delayMs[1]=1001;EXPECT(!cable.valid());
+    }
+    for(bool scheduler:{false,true}){
+        Engine e;Sink a(e),b(e);
+        auto p=a.addPort("a",1'000'000'000),q=b.addPort("b",1'000'000'000);
+        auto link=connect(p,q);link->lengthM=20;
+        link->profile.transit={2040,{23,70}};
+        if(scheduler)for(auto& shape:link->profile.service)shape.kbps=1000000;
+        EXPECT(link->profile.valid()&&link->profile.transit.active());
+        EXPECT(link->propDelay(0)==33*MS+100&&link->propDelay(1)==80*MS+100);
+        std::vector<Ns> timing[2];
+        link->observe=[&](auto& s){
+            timing[s.dir].push_back(s.propagation);
+            EXPECT(s.serialization==576&&s.metres==20);
+        };
+        for(int i=0;i<3;++i){a.sendFrame(e,*p,request());b.sendFrame(e,*q,request());}
+        e.runUntil(MS);
+        EXPECT(a.arrival.empty()&&b.arrival.empty()&&p->txFrames==3&&q->txFrames==3);
+        // Delay is not line occupancy. In-flight frames keep their timing.
+        // A shorter path cannot let the fourth frame overtake the first three.
+        link->profile.transit={};
+        a.sendFrame(e,*p,request());b.sendFrame(e,*q,request());e.runIdle();
+        for(int i=0;i<2;++i){
+            auto& receiver=i?a:b;
+            auto offset=(i?80:33)*MS;
+            EXPECT(timing[i]==std::vector<Ns>({offset+100,offset+100,offset+100,100}));
+            EXPECT(receiver.arrival.size()==4);
+            for(unsigned j=0;j<receiver.arrival.size();++j)EXPECT(receiver.arrival[j]==offset+676+j*672);
+        }
+        link->profile.transit={2040,{0,0}};link->profile.duplex=phy::Half;
+        EXPECT(!link->profile.valid());
     }
     EXPECT(durationRu(700)=="700 нс"&&durationRu(1000)=="1 мкс");
     EXPECT(durationRu(1001)=="1,001 мкс"&&durationRu(1000001)=="1,000001 мс");

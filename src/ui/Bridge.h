@@ -1,5 +1,7 @@
 #pragma once
 #include "Network.h"
+#include "TftpTrace.h"
+#include "TraceSelector.h"
 #include <QObject>
 #include <QTimer>
 #include <QElapsedTimer>
@@ -30,9 +32,13 @@ class Bridge: public QObject {
     Q_PROPERTY(bool redoAvailable READ redoAvailable NOTIFY changed)
     Q_PROPERTY(bool running READ running NOTIFY playback)
     Q_PROPERTY(double speed READ speed NOTIFY playback)
+    Q_PROPERTY(bool catchingUp READ catchingUp NOTIFY workloadChanged)
     Q_PROPERTY(bool paced READ paced WRITE setPaced NOTIFY playback)
     Q_PROPERTY(double seconds READ seconds NOTIFY tick)
     Q_PROPERTY(int count READ count NOTIFY traffic)
+    Q_PROPERTY(int traceLimit READ traceLimit NOTIFY traceLimitChanged)
+    Q_PROPERTY(qulonglong overwritten READ overwritten NOTIFY traffic)
+    Q_PROPERTY(QVariantMap traceMask READ traceMask NOTIFY traceFilterChanged)
     Q_PROPERTY(QVariantList library READ library CONSTANT)
     Q_PROPERTY(QString recovery READ recovery NOTIFY recoveryChanged)
 public:
@@ -65,6 +71,8 @@ public:
     }
     Q_INVOKABLE QVariantList channels(int ap)const{return net_->channels(ap);}
     Q_INVOKABLE QVariantList channelPlan(int ap,int band,int width)const{return net_->channels(ap,band,width);}
+    Q_INVOKABLE QVariantMap compareCells(int ap,int local,int neighbor,int channel,bool down)const;
+    Q_INVOKABLE QVariantMap compareUplinks(int ap,int left,int right,int bytes)const;
     Q_INVOKABLE QVariantList forecastChannels(int ap,int band,int width,QVariantMap settings)const{return net_->channels(ap,band,width,settings);}
     Q_INVOKABLE QVariantList surveyBand(int id,int band)const{return net_->survey(id,band);}
     Map lesson()const;
@@ -74,12 +82,21 @@ public:
     bool undoAvailable()const{return !past.empty();}
     bool redoAvailable()const{return !future.empty();}
     bool running()const{return playing;}
+    bool catchingUp()const{return lagSlices>=3;}
     double speed()const{return rate;}
     bool paced()const{return paced_;}
-    void setPaced(bool on){paced_=on;hold=0;emit playback();}
-    Q_INVOKABLE bool probe(int from,int to,QString portName={});
+    void setPaced(bool on){paced_=on;hold=0;resetPacing();emit playback();}
+    Q_INVOKABLE QVariantList probeFamilies(int from,int to,QString portName={},QString sourcePort={})const;
+    Q_INVOKABLE bool probe(int from,int to,QString portName={},int family=0,QString sourcePort={});
     Q_INVOKABLE QVariantMap probeStatus() const;
     Q_INVOKABLE void captureFilter(QString protocol,int wire);
+    Q_INVOKABLE bool setTraceLimit(int frames);
+    Q_INVOKABLE QString setTraceMask(QVariantMap fields);
+    Q_INVOKABLE QVariantMap tracePage(int page)const;
+    Q_INVOKABLE bool exportShown(QUrl url);
+    int traceLimit()const{return keepFrames;}
+    qulonglong overwritten()const{return expiredFrames;}
+    QVariantMap traceMask()const{return fields_;}
     Q_INVOKABLE QVariantMap compareFrames(int before,int after) const;
     Q_INVOKABLE QVariantMap hop(int serial) const;
 #ifdef NETTRACER_QA
@@ -90,11 +107,14 @@ public:
     List library()const;
     QString recovery()const{return recovery_;}
     Q_INVOKABLE QVariantMap info(int id)const;
+    Q_INVOKABLE QVariantMap treeInfo(int id,int vlan)const;
     Q_INVOKABLE QVariantMap stationInfo(int id)const;
     Q_INVOKABLE QVariantMap providerInfo(int id)const;
     Q_INVOKABLE QVariantMap monitoringInfo(int id)const;
     Q_INVOKABLE QVariantMap applicationInfo(int id)const;
+    Q_INVOKABLE QVariantMap speedInfo(int id)const;
     Q_INVOKABLE QVariantMap ipv6Info(int id)const;
+    Q_INVOKABLE QVariantMap access6Info(int id,QString name,QVariantMap query={})const;
     Q_INVOKABLE QVariantMap firewallInfo(int id)const;
     Q_INVOKABLE QVariantMap firewallTest(int id,const QVariantMap& request)const;
     Q_INVOKABLE QVariantMap arpWalk(bool remote)const;
@@ -130,7 +150,7 @@ public:
         auto d=net_->get(id);return d?d->routingInfo(kind,live):Map{};
     }
     Q_INVOKABLE QVariantList guardTest(int id,QString port)const;
-    Q_INVOKABLE QVariantMap tunnelSuggestion(int id,int remote)const{return net_->tunnelSuggestion(id,remote);}
+    Q_INVOKABLE QVariantMap tunnelSuggestion(int id,int remote,bool routed=false)const{return net_->tunnelSuggestion(id,remote,routed);}
     Q_INVOKABLE int add(QString type,double x,double y);
     Q_INVOKABLE int connectPorts(int a,QString pa,int b,QString pb,QString kind,double length=5,bool fixed=false);
     Q_INVOKABLE bool setCableLength(int id,bool fixed,double length=5);
@@ -162,7 +182,7 @@ public:
     Q_INVOKABLE bool applyPlan(int index);
     Q_INVOKABLE void closePlans();
     bool analyzing()const{return bool(failureJob);}
-    Q_INVOKABLE void experiment(int wire,int from,int to,int seconds);
+    Q_INVOKABLE void experiment(int wire,int from,int to,int seconds,int family=0,int sampleMs=500);
     Q_INVOKABLE void cancelExperiment();
     Q_INVOKABLE QVariantList grade();
     Q_INVOKABLE void previewGrade();
@@ -204,7 +224,10 @@ signals:
     void reset();
     void playback();
     void tick();
+    void workloadChanged();
     void traffic();
+    void traceLimitChanged();
+    void traceFilterChanged();
     void problem(QString message);
     void problemSite(QString unit,int line);
     void operation(QString kind,int target);
@@ -215,9 +238,18 @@ private:
         int serial=0,wire=0,dir=0,parent=0,a=0,b=0;bool received=false;
         uint64_t sequence=0;
         Ns time=0,serialization=0,propagation=0,queued=0;
+        Ns transit()const{
+            return copper&&propagation>Link::copperDelay(metres)?propagation-Link::copperDelay(metres):0;
+        }
         double metres=0;
-        int visualMs=320;
-        bool copper=false;
+        int visualMs=320,band=-1;
+        bool copper=false,group=false,lost=false;
+        unsigned attempts=0,collisions=0;
+        phy::Access access=phy::Access::Dcf;
+        Ns ack=0,protection=0;
+        unsigned requests=0,hidden=0;
+        bool captured=false;
+        phy::ForeignSignal foreign={};
         QString from,to,protocol,summary,decision;
         Frame bytes;
     };
@@ -235,7 +267,19 @@ private:
     }
     bool failNet(const char* file=__builtin_FILE(),int line=__builtin_LINE()){return fail(net_->error,file,line);}
     std::unique_ptr<Network> net_;
+    // Append order keeps stable frame IDs for animation, delivery and parent
+    // links. A radio may report its start only when the last symbol arrives.
+    // Addresses in a deque are stable on push_back / pop_front.
+    TftpTrace tftpTrace;
     std::deque<Record> records;
+    int keepFrames=2000;
+    uint64_t expiredFrames=0;
+    net::trace::Selector selector;
+    Map fields_;
+    void trimTrace();
+    Map readTrace(const QString& filter,int cable,int page,bool applyMask)const;
+    bool writePcap(QString path,int wire,bool shown);
+    std::deque<const Record*> captureOrder;
     std::deque<QByteArray> past,future;
     std::map<std::pair<int,uint64_t>,int> pendingFrames;
     std::unique_ptr<QLockFile> autoLock,recoveryLock;
@@ -244,10 +288,12 @@ private:
     double hold=0;
     int deliveredId=0;
     int probeHost=0,probePeer=0,probeIdent=-1;
-    Ns previousEcho=0;
+    Ns previousEcho=0,previousRtt=0,probeBegan=0;
+    Map probeTiming;
+    void finishProbe(const Record& last);
     QString filterProtocol;
     int filterWire=0;
-    bool matches(const Record& r) const {return (!filterWire||filterWire==r.wire)&&(filterProtocol.isEmpty()||r.protocol==filterProtocol);}
+    bool matches(const Record& r) const {return (!filterWire||filterWire==r.wire)&&(filterProtocol.isEmpty()||r.protocol==filterProtocol)&&selector.matches(r.bytes);}
     const Record* record(int id) const;
     QByteArray status;
     void advanceFrame(Ns span);
@@ -273,7 +319,10 @@ private:
     bool writeIndex(const Map& data);
     bool readIndex(Map& destination);
     QElapsedTimer elapsed;
-    Ns lastUi=0;
+    Ns lastUi=0,pumpDebt=0,progressMark=0;
+    uint64_t stepMark=0;
+    unsigned lagSlices=0;
+    void resetPacing();
     int serial_=0,burst=0;
     Map initial;
     Map clipboard;

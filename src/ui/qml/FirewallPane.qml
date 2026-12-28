@@ -25,7 +25,7 @@ Column {
     }
     function open(index){page=index;confirm=false;reload();app.revealInspector()}
     function save(values){
-        let data={op:"firewall",enabled:setup.enabled,zones:setup.zones,rules:rules.map(x=>Object.assign({},x))}
+        let data={op:"firewall",enabled:setup.enabled,zones:setup.zones,timers:setup.timers,rules:rules.map(x=>Object.assign({},x))}
         if(sim.configure(uid,Object.assign(data,values))){
             update++
             reload()
@@ -48,7 +48,7 @@ Column {
         save({rules:list})
     }
     function edit(index){editIndex=index;open(4)}
-    function title(r){return zones[r.from]+" → "+zones[r.to]+"    "+names[protocols.indexOf(r.proto)]+(r.port?" / "+r.port:"")}
+    function title(r){return zones[r.from]+" → "+zones[r.to]+"    "+names[protocols.indexOf(r.proto)]+(r.port?" / "+r.port+(r.portEnd?"–"+r.portEnd:""):"")+(r.tftp?"   ·   TFTP":"")}
     Component.onCompleted:initial()
     onUidChanged:Qt.callLater(initial)
     Timer {interval:450;repeat:true;running:root.visible&&root.page<=3;onTriggered:root.reload()}
@@ -108,6 +108,26 @@ Column {
             Para {visible:binding.changed;text:"При применении настроек список сеансов и счётчики сбросятся.";small:true}
             Rule {}
             Para {small:true;text:"Экран проверяет пакеты между сетями. Для ограничения доступа к самому устройству настройте входящий ACL."}
+            Btn {objectName:"fwLimits";symbol:advanced.visible?"caret-down":"caret-right";text:"Таймеры и лимит сеансов";compact:true;onClicked:advanced.visible=!advanced.visible}
+            Column {
+                id:advanced;width:parent.width;spacing:7;visible:false
+                property var t:root.setup.timers||({})
+                Para {text:"Время без пакетов, с";strong:true;small:true}
+                GridLayout {
+                    width:parent.width;columns:2;rowSpacing:8;columnSpacing:8
+                    ConfigField {id:handshake;Layout.fillWidth:true;label:"Начало TCP";value:String(advanced.t.handshake||240);hint:"Сколько ждать завершения рукопожатия."}
+                    ConfigField {id:tcp;Layout.fillWidth:true;label:"Сеанс TCP";value:String(advanced.t.open||7440);hint:"Для установленного соединения, пока обе стороны не завершили передачу."}
+                    ConfigField {id:finish;Layout.fillWidth:true;label:"Конец TCP";value:String(advanced.t.closing||30);hint:"После двух сообщений FIN. На RST экран закрывает сеанс сразу."}
+                    ConfigField {id:ping;Layout.fillWidth:true;label:"Ожидание ping";value:String(advanced.t.icmp||60);hint:"До совпавшего ответа по идентификатору и номеру запроса."}
+                    ConfigField {id:udp;Layout.fillWidth:true;label:"Запрос UDP";value:String(advanced.t.udp||300);hint:"Пока пакет прошёл только в одну сторону."}
+                    ConfigField {id:exchange;Layout.fillWidth:true;label:"Обмен UDP";value:String(advanced.t.exchange||300);hint:"Для обмена в обе стороны, когда сервер уже ответил."}
+                }
+                ConfigField {id:limit;label:"Число сеансов";value:String(advanced.t.limit||4096);hint:"От 1 до 4096. При заполненной таблице новые отслеживаемые соединения останавливаются."}
+                Para {small:true;text:"Сохранение сбросит сеансы и счётчики экрана. Таймеры NAT настраиваются отдельно."}
+                Btn {objectName:"fwSaveTimers";text:"Применить таймеры";width:parent.width;primary:true;enabled:!binding.changed
+                    onClicked:root.save({timers:{handshake:handshake.value,open:tcp.value,closing:finish.value,udp:udp.value,exchange:exchange.value,icmp:ping.value,limit:limit.value}})}
+                Para {visible:binding.changed;text:"Сначала примените изменения зон.";small:true}
+            }
             Btn {objectName:"fwGoTest";width:parent.width;outline:true;text:"Проверить пакет";onClicked:root.open(5)}
         }
     }
@@ -159,10 +179,12 @@ Column {
             spacing:10
             function run(){
                 let p=withPort?port.value.trim():""
-                if((p&&!/^\d{1,5}$/.test(p))||Number(p)>65535||test&&withPort&&!Number(p)){
-                    root.app.message("Введите порт от 1 до 65535.",true);return
+                let pair=p.split(/\s*[-–]\s*/)
+                if((test&&withPort&&!p)||p&&(pair.length>(test?1:2)||pair.some(x=>!/^\d{1,5}$/.test(x)||Number(x)>65535||!Number(x))||Number(pair[0])>Number(pair[1]))){
+                    root.app.message(test?"Укажите один порт от 1 до 65535.":"Введите порт или диапазон, например 8000-8090.",true);return
                 }
-                let o={from:src.currentIndex+1,to:dst.currentIndex+1,source:source.value.trim(),target:target.value.trim(),proto:proto,port:Number(p),action:act.currentIndex}
+                let o={from:src.currentIndex+1,to:dst.currentIndex+1,source:source.value.trim(),target:target.value.trim(),proto:proto,
+                    port:Number(pair[0]),portEnd:Number(pair[1]||0),action:act.currentIndex,tftp:helper.visible&&helper.checked}
                 if(test){result=sim.firewallTest(root.uid,o);Qt.callLater(()=>root.app.revealGoal(report))}
                 else root.write(root.editIndex,o)
             }
@@ -192,14 +214,20 @@ Column {
                     onActivated:editor.result=({})
                 }
                 }
-                ConfigField {id:port;visible:editor.withPort;label:"Порт назначения";Layout.preferredWidth:130;value:editor.test?"80":(editor.rule.port||"").toString();placeholder:"Любой";onValueChanged:editor.result=({})}
+                ConfigField {id:port;visible:editor.withPort;label:"Порт назначения";Layout.preferredWidth:130;value:editor.test?"80":(editor.rule.port||"").toString()+(editor.rule.portEnd?"-"+editor.rule.portEnd:"");placeholder:editor.test?"Например, 80":"Порт или 80-90";hint:editor.test?"Один номер от 1 до 65535.":"Один номер, диапазон через дефис или пустое поле для всех портов.";onValueChanged:editor.result=({})}
             }
-            ConfigField {id:source;label:"Отправитель";placeholder:editor.test?"IP-адрес":"Любой адрес";value:editor.test?(editor.hosts[1]?.ip||""):(editor.rule.source||"");onValueChanged:editor.result=({})}
-            ConfigField {id:target;label:"Получатель";placeholder:editor.test?"IP-адрес":"Любой адрес";value:editor.test?(editor.hosts[0]?.ip||""):(editor.rule.target||"");onValueChanged:editor.result=({})}
+            ConfigField {id:source;label:"Отправитель";placeholder:editor.test?"IP-адрес":"Узел или сеть / префикс";hint:editor.test?"Для проверки укажите один IP.":"Оставьте поле пустым или укажите IP, 10.1.0.0/24 либо 2001:db8:1::/64.";value:editor.test?(editor.hosts[1]?.ip||""):(editor.rule.source||"");onValueChanged:editor.result=({})}
+            ConfigField {id:target;label:"Получатель";placeholder:editor.test?"IP-адрес":"Узел или сеть / префикс";hint:editor.test?"Для проверки укажите один IP.":"Оставьте поле пустым или укажите IP, 10.1.0.0/24 либо 2001:db8:1::/64.";value:editor.test?(editor.hosts[0]?.ip||""):(editor.rule.target||"");onValueChanged:editor.result=({})}
             Choice {
                 id:act;visible:!editor.test;width:parent.width;objectName:"fwAction"
                 model:["Разрешить с ответом","Пропустить без отслеживания","Запретить"]
                 currentIndex:editor.rule.action??0
+            }
+            Check {
+                id:helper;width:parent.width;objectName:"fwTftp";text:"Отслеживать передачу TFTP"
+                visible:!editor.test&&act.currentIndex===0&&editor.proto===17&&port.value.trim()==="69"
+                checked:!!editor.rule.tftp
+                help:"После запроса на UDP 69 принять первый подходящий ответ с нового порта этого сервера и запомнить порт для передачи."
             }
             Para {
                 small:true
@@ -217,7 +245,8 @@ Column {
         id:connections
         Column {
             spacing:10
-            Para {text:"Активные сеансы    "+(root.live.total||0);strong:true;muted:false}
+            Para {text:"Активные сеансы    "+(root.live.total||0)+" / "+(root.live.timers?.limit||4096);strong:true;muted:false}
+            Para {small:true;visible:!!root.live.expired||!!root.live.transfers;text:"Истекло "+(root.live.expired||0)+"   ·   Передачи TFTP "+(root.live.transfers||0)}
             Para {small:true;text:root.live.total?"По таймеру видно, сколько просуществует запись без новых пакетов." +(root.live.total>64?" Показаны первые 64.":""):"Откройте веб-сайт или запросите имя по DNS из внутренней сети. Запрос и ответ появятся здесь. Запись ping исчезнет сразу после ответа."}
             Repeater {
                 model:root.live.sessions||[]

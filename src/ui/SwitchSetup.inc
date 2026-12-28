@@ -16,7 +16,7 @@ Map switchingSnapshot(SwitchL2& sw){
         return QString::number(id)+" · "+qs(m.str());
     };
     return {{"vlans",vlans},{"domain",qs(sw.vtpDomain)},{"mode",qs(sw.vtpMode)},
-        {"revision",sw.vtpRevision},{"rapid",sw.rapid},{"priority",sw.bridgePriority},
+        {"revision",sw.vtpRevision},{"perVlan",sw.perVlan},{"rapid",sw.rapid},{"priority",sw.bridgePriority},
         {"root",bridgeName(sw.rootId)},{"local",bridgeName(sw.bridgeId())},
         {"isRoot",sw.rootId==sw.bridgeId()},{"cost",sw.rootPathCost},
         {"path",sw.rootPort?qs(sw.rootPort->name):QString()}};
@@ -27,9 +27,14 @@ QString switchSettings(SwitchL2& sw,const Map& v){
     if(op=="stp"){
         int n=num(v,"priority",-1);
         if(n<0||n>61440||n%4096)return "Выберите приоритет от 0 до 61440 с шагом 4096.";
-        sw.bridgePriority=uint16_t(n);
-        sw.rapid=flag(v,"rapid");
-        sw.recompute();
+        auto separate=v.contains("perVlan")?flag(v,"perVlan"):sw.perVlan;
+        int vlan=v.contains("vlan")?num(v,"vlan",-1):0;
+        if(vlan<0||vlan>4094||(vlan&&(!separate||!sw.vlans.count(vlan))))
+            return "Для отдельной настройки включите PVST+ и выберите существующую VLAN.";
+        if(!vlan)sw.bridgePriority=uint16_t(n);
+        else if(flag(v,"inherit"))sw.priorities.erase(vlan);
+        else sw.priorities[vlan]=uint16_t(n);
+        sw.setTreeMode(flag(v,"rapid"),separate);
         return {};
     }
     if(op=="vlan"){
@@ -74,6 +79,12 @@ QString switchSettings(SwitchL2& sw,const Map& v){
         if(group<=0||group>64)return "Номер группы от 1 до 64.";
         if(!QStringList{"active","passive","auto","desirable","on"}.contains(mode))return "Выберите режим объединения.";
         if(!flag(v,"remove")&&(names.size()<2||names.size()>8))return "Выберите от двух до восьми совместимых портов.";
+        bool lacp=SwitchL2::ieee(mode.toStdString())&&!flag(v,"remove");
+        int low=v.contains("minLinks")?num(v,"minLinks",-1):int(sw.minimum(uint16_t(group)));
+        int high=v.contains("maxBundle")?num(v,"maxBundle",-1):int(sw.maximum(uint16_t(group)));
+        if(lacp&&(low<1||high>8||low>high||low>names.size()))
+            return "Проверьте границы группы. Минимум должен укладываться в число выбранных линий, максимум от минимума до 8.";
+        if(lacp&&v.contains("fast")&&v.value("fast").typeId()!=QMetaType::Bool)return "Выберите режим таймера LACP.";
         std::map<Port*,SwitchL2::PortCfg> proposal;
         for(auto& pp:sw.ports){
             auto p=pp.get();
@@ -81,8 +92,10 @@ QString switchSettings(SwitchL2& sw,const Map& v){
             if(!flag(v,"remove")&&names.removeOne(qs(p->name))){
                 if(cfg.group&&cfg.group!=group)return "Порт "+qs(p->name)+" уже входит в группу "+QString::number(cfg.group)+".";
                 cfg.group=uint16_t(group);cfg.channelMode=mode.toStdString();
+                if(lacp&&v.contains("fast"))cfg.lacpFast=flag(v,"fast");
             }else if(cfg.group==group){cfg.group=0;cfg.channelMode.clear();}
             else continue;
+            if(!cfg.group||!lacp){cfg.lacpPriority=32768;cfg.lacpFast=false;}
             proposal[p]=cfg;
         }
         if(!names.empty()&&!flag(v,"remove"))return "Проверьте имена выбранных портов.";
@@ -94,6 +107,7 @@ QString switchSettings(SwitchL2& sw,const Map& v){
         for(auto& [p,c]:proposal)std::swap(sw.portCfg[p],c);
         if(!valid)return "Сверьте скорость, режим и VLAN всех портов. Защита по MAC несовместима с объединением.";
         for(auto& [p,c]:proposal)sw.setPortConfig(p,c);
+        if(lacp)sw.setLimits(uint16_t(group),unsigned(low),unsigned(high));
         return {};
     }
     return "Выберите раздел коммутации.";
@@ -101,12 +115,12 @@ QString switchSettings(SwitchL2& sw,const Map& v){
 
 QString taggedInterface(Router& r,const Map& v){
     int parent=portIndex(r,str(v,"port").toStdString());
-    if(parent<0||r.ifaces[parent].parent>=0)return "Выберите физический порт к коммутатору.";
+    if(!r.wirePort(parent))return "Выберите физический порт к коммутатору.";
     int tag=num(v,"vlan",-1),suffix=num(v,"suffix",-1),prefix=num(v,"prefix",-1);
     if(tag<1||tag>4094||suffix<1||suffix>4094)return "Тег и номер подынтерфейса должны быть от 1 до 4094.";
     if(prefix<1||prefix>32)return "Префикс должен быть от 1 до 32.";
     auto ip=str(v,"ip");
-    auto error=fieldError(ip,prefix);
+    auto error=ipv4FieldError(ip,prefix);
     if(!error.isEmpty())return error;
     auto name=r.ports[parent]->name+"."+std::to_string(suffix);
     int index=portIndex(r,name);

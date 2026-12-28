@@ -29,7 +29,7 @@ bool Network::applyStep(const Map& item){
     if(op=="port"&&r){
         auto p=r->port(str(item,"port").toStdString());if(!p||!p->link)return false;
         int idx=r->ifIndexOf(*p);
-        if(idx<0||r->ifaces[idx].ip.v||r->ifaces[idx].parent>=0)return false;
+        if(!r->wirePort(idx)||r->wan.count(idx)||r->ifaces[idx].ip.v)return false;
         r->setIp(idx,address(str(item,"ip")),num(item,"prefix"));p->up=true;
         peerChanged(id,p->link);linksChanged(id);return true;
     }
@@ -70,11 +70,15 @@ struct Space {
                     auto& a=h->adapter(i);
                     record(a.ip,a.prefixLen);
                     if(a.gateway.v)pinned.insert(a.gateway.v);
+                    if(a.dhcpClientOn&&a.dhcpClient.usable())
+                        for(auto& row:a.dhcpClient.routes)if(row.gateway.v)pinned.insert(row.gateway.v);
                     if(a.dnsServerAddr.v)pinned.insert(a.dnsServerAddr.v);
                 }
                 if(h->dhcpServerOn)pool(h->dhcpServer);
             }else if(auto r=d.router()){
                 for(auto& in:r->ifaces)record(in.ip,in.prefixLen);
+                for(auto& [index,lease]:r->wan)if(lease.client.usable())
+                    for(auto& row:lease.routes)if(row.nextHop.v)pinned.insert(row.nextHop.v);
                 for(auto& [_,ip]:r->nat.staticNat)used.insert(ip.v);
                 for(auto& f:r->nat.forwards)used.insert(f.insideGlobal.v);
                 for(auto& [_,p]:r->nat.pools)ranges.emplace_back(p.first.v,p.last.v);
@@ -317,12 +321,16 @@ class Planner {
         }
         for(auto [id,index]:group.gateways){
             auto r=n.get(id)->router();auto& in=r->ifaces[index];
+            if(r->wan.count(index)){
+                if(in.ip.v)observe(in.ip,in.prefixLen);
+                continue; // a provider-facing client is not a suggested gateway
+            }
             if(in.ip.v){
                 observe(in.ip,in.prefixLen);
                 routers.insert(in.ip);relay|=in.helper.v!=0;
                 for(const auto& [key,g]:r->standby)if(key.first==index){
                     ++participants;virtuals.insert(g.vip);activeGateways+=g.state==hsrp::Active;
-                    inconsistent|=g.disagreement.v||!r->standbyUsable(index,g)||g.state==hsrp::Initial;
+                    inconsistent|=g.disagreement.v||g.mismatch.v||!r->standbyUsable(index,g)||g.state==hsrp::Initial;
                 }
                 for(auto& [_,pool]:r->pools)if(pool.poolStart.v&&belongs(network(pool.poolStart,pool.prefixLen),in.ip))++dhcp;
             }else if(freshPort(r,index))blank.emplace_back(id,index);
@@ -500,7 +508,8 @@ class Planner {
     }
 
     bool verify(Network& n,const List& steps,const Set& changed,QStringList& evidence){
-        if(!run(n,42*SEC))return false;
+        bool waitDhcp=std::any_of(steps.begin(),steps.end(),[](auto& raw){return flag(raw.toMap(),"dhcp");});
+        if(!run(n,(waitDhcp?85:42)*SEC))return false;
         int leases=0,live=0,routeCount=0;Set added;
         for(auto raw:steps){
             auto step=raw.toMap();auto type=str(step,"type");int id=num(step,"id");
@@ -512,7 +521,7 @@ class Planner {
             if(type=="route")++routeCount;
             if(type=="address"&&flag(step,"dhcp")){
                 auto h=n.get(id)->host();
-                if(!h->ip.v||h->dhcpClient.state!=DhcpClient::State::Bound){
+                if(!h->ip.v||!h->dhcpClient.usable()){
                     explain(n.get(id)->name()+" не получил аренду в пробной сети. Проверьте пул, VLAN и DHCP Relay.");return false;
                 }
                 ++leases;

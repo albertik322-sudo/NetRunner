@@ -12,7 +12,7 @@ Column {
     readonly property var modes:["Только IPv4","MPLS вручную","MPLS и LDP"]
     readonly property var ports:live.ports||[]
     readonly property var entries:(page===1?live.routes:live.bindings)||[]
-    readonly property int tab:page<4?page:page-4
+    readonly property int tab:page>=8?4:page<4?page:page-4
     property int limit:20
     spacing:10
 
@@ -36,7 +36,7 @@ Column {
         }else if(part==="route"&&extra){
             let found=(live.routes||[]).find(p=>p.vrf+"|"+p.network+"/"+p.prefix===extra&&!p.dynamic)
             open(found?5:1,found)
-        }else open(Math.max(0,["vrf","routes","labels","ldp","port","route","binding","id"].indexOf(part)))
+        }else open(Math.max(0,["vrf","routes","labels","ldp","port","route","binding","id","vpnv4"].indexOf(part)))
     }
     function open(index,entry){
         editing=entry||{}
@@ -67,17 +67,19 @@ Column {
     }
     Component.onCompleted:initial()
     onUidChanged:Qt.callLater(initial)
-    Timer {interval:380;repeat:true;running:root.visible&&root.page<4;onTriggered:root.reload()}
+    Timer {interval:380;repeat:true;running:root.visible&&(root.page<4||root.page===8);onTriggered:root.reload()}
     SectionTabs {
-        prefix:"mplsTab";names:["Порты","Пути","Метки","LDP"]
+        prefix:"mplsTab";names:["Порты","Пути","Метки","LDP","VPNv4"]
         activeIndex:root.tab
-        onPicked:index=>root.open(index)
-        hints:["Назначить порты таблицам VRF или магистрали","Задать правило по адресу назначения","Сменить или снять входящую метку","Проверить соседей, с которыми идёт обмен метками"]
+        onPicked:index=>root.open(index===4?8:index)
+        hints:["Назначить порты таблицам VRF или магистрали","Задать правило по адресу назначения","Сменить или снять входящую метку","Проверить соседей, с которыми идёт обмен метками","Передавать сети клиентов через MP-BGP и управлять импортом по RT"]
     }
     Loader {
         width:parent.width
-        sourceComponent:[interfaces,table,table,neighbors,portForm,routeForm,bindingForm,idForm][root.page]
+        sourceComponent:[interfaces,table,table,neighbors,portForm,routeForm,bindingForm,idForm,vpnTab,vpnConfig][root.page]
     }
+    Component {id:vpnTab;VpnRoutesPane {provider:root}}
+    Component {id:vpnConfig;VpnPolicyPane {provider:root}}
     Component {
         id:interfaces
         Column {
@@ -123,6 +125,7 @@ Column {
                     spacing:6;width:parent.width
                     Txt {text:domain.modelData;Layout.fillWidth:true;strong:true;elide:Text.ElideRight}
                     Txt {small:true;muted:true;text:"Портов "+root.ports.filter(p=>p.vrf===domain.modelData).length}
+                    Btn {compact:true;text:"RT";outline:true;help:"Выбрать маршруты VPNv4 для "+domain.modelData;onClicked:root.open(9,{name:domain.modelData})}
                     Btn {compact:true;symbol:"trash";danger:true;help:"Удалить пустую VRF "+domain.modelData;onClicked:root.save("domain",{vrf:domain.modelData,remove:true})}
                 }
             }
@@ -140,7 +143,7 @@ Column {
                 onActivated:if(currentIndex)portMode.currentIndex=0
             }
             Choice {
-                id:portMode;objectName:"mplsMode";width:parent.width;model:root.modes;visible:tablePort.currentIndex===0
+                id:portMode;objectName:"mplsMode";width:parent.width;model:root.modes;visible:tablePort.currentIndex===0&&!root.editing.loopback
                 currentIndex:root.editing.mode||0
                 help:"Включите MPLS на обоих концах магистральной линии. LDP автоматически подберёт метки для известных сетей."
             }
@@ -153,7 +156,7 @@ Column {
             }
             Para {
                 small:true
-                text:tablePort.currentIndex>0?"На стороне клиента работает IPv4. Укажите его сеть в разделе «Пути».":
+                text:root.editing.loopback?"У Loopback нет линии для передачи меток. Его адрес можно объявить в OSPF.":tablePort.currentIndex>0?"На стороне клиента работает IPv4. Задайте обмен в VPNv4 или укажите путь вручную.":
                     portMode.currentIndex===2?"Для автоматического обмена включите LDP и на соседнем узле. У каждого узла должен быть свой адрес и маршрут до нужной сети.":
                     portMode.currentIndex===1?"Порт передаёт пакеты с метками. Заполните действия вручную в разделе «Метки».":"Обычный порт. Настройте адрес в разделе «Порты» устройства."
             }
@@ -198,7 +201,7 @@ Column {
                     RowLayout {
                         width:parent.width
                         Txt {Layout.fillWidth:true;strong:true;elide:Text.ElideRight;text:root.title(row.entry)}
-                        Txt {visible:!!row.entry.dynamic;text:"LDP";muted:true;small:true}
+                        Txt {visible:!!row.entry.dynamic;text:row.entry.vpn?"VPNv4":"LDP";muted:true;small:true}
                         Btn {
                             objectName:"mplsEdit"+row.index;visible:!row.entry.dynamic;compact:true;symbol:"pencil-simple"
                             help:"Изменить правило";onClicked:root.open(root.page===1?5:6,row.entry)
@@ -344,7 +347,8 @@ Column {
                         Txt {text:(neighbor.peer.ip||"")+"  ·  "+(neighbor.peer.port||"");elide:Text.ElideRight;Layout.fillWidth:true;strong:true}
                         Txt {text:neighbor.peer.state||"";color:neighbor.peer.ready?Theme.green:Theme.sub;small:true}
                     }
-                    Txt {small:true;muted:true;text:"Получено "+neighbor.peer.received+"   ·   Передано "+neighbor.peer.sent+"   ·   "+neighbor.peer.expires+" с"}
+                    Para {small:true;text:"Получено "+neighbor.peer.received+"   ·   Передано "+neighbor.peer.sent+"   ·   Release "+neighbor.peer.pending+
+                        "\nHello    "+neighbor.peer.expires+" из "+neighbor.peer.hello+" с    Сеанс    "+neighbor.peer.session+" с"}
                 }
             }
             Column {
@@ -381,11 +385,14 @@ Column {
             spacing:10
             Txt {strong:true;text:"Идентификатор LDP"}
             Field {id:rid;objectName:"ldpId";width:parent.width;text:root.live.configured||"";placeholderText:"Автоматически"}
+            ConfigField {id:period;label:"Период Hello, с";value:String(root.live.period||5);hint:"Как часто искать соседей через UDP 646. После знакомства маршрутизатор может уменьшить период."}
+            ConfigField {id:hold;label:"Ожидание Hello, с";value:String(root.live.hold||15);hint:"Если Hello не приходят, соседство пропадёт даже при работающем TCP."}
+            ConfigField {id:keep;label:"Ожидание данных TCP, с";value:String(root.live.keep||30);hint:"Любое сообщение LDP продлевает сеанс. Стороны выбирают меньший срок."}
             Para {text:"Укажите уникальный IPv4. Если поле пустое, устройство выберет наибольший адрес из общей таблицы. При смене ID соседи договорятся о метках заново.";small:true}
             RowLayout {
                 width:parent.width
                 Btn {text:"Назад";onClicked:root.open(3)}
-                Btn {objectName:"saveLdp";text:"Применить";primary:true;Layout.fillWidth:true;onClicked:root.save("identifier",{ip:rid.text},3)}
+                Btn {objectName:"saveLdp";text:"Применить";primary:true;Layout.fillWidth:true;onClicked:root.save("identifier",{ip:rid.text,period:period.value,hold:hold.value,keep:keep.value},3)}
             }
         }
     }

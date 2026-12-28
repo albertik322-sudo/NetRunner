@@ -1,0 +1,397 @@
+{
+    "cables": [
+        {
+            "a": 1,
+            "b": 3,
+            "id": 7,
+            "kind": "cross",
+            "length": 5,
+            "pa": "eth0",
+            "pb": "Gi0/0"
+        },
+        {
+            "a": 3,
+            "b": 4,
+            "id": 8,
+            "kind": "cross",
+            "length": 5,
+            "pa": "Gi0/1",
+            "pb": "Gi0/0",
+            "physical": {
+                "berExponent": 0,
+                "checkReach": false,
+                "queueLimit": 128,
+                "speedMbps": 0,
+                "transit": {
+                    "delayAB": 0,
+                    "delayBA": 0,
+                    "fiberKm": 408
+                }
+            }
+        },
+        {
+            "a": 3,
+            "b": 5,
+            "id": 9,
+            "kind": "cross",
+            "length": 5,
+            "pa": "Gi0/2",
+            "pb": "Gi0/0",
+            "physical": {
+                "berExponent": 0,
+                "checkReach": false,
+                "queueLimit": 128,
+                "speedMbps": 0,
+                "transit": {
+                    "delayAB": 0,
+                    "delayBA": 0,
+                    "fiberKm": 102
+                }
+            }
+        },
+        {
+            "a": 4,
+            "b": 6,
+            "id": 10,
+            "kind": "cross",
+            "length": 5,
+            "pa": "Gi0/1",
+            "pb": "Gi0/1",
+            "physical": {
+                "berExponent": 0,
+                "checkReach": false,
+                "queueLimit": 128,
+                "speedMbps": 0,
+                "transit": {
+                    "delayAB": 0,
+                    "delayBA": 0,
+                    "fiberKm": 408
+                }
+            }
+        },
+        {
+            "a": 5,
+            "b": 6,
+            "id": 11,
+            "kind": "cross",
+            "length": 5,
+            "pa": "Gi0/1",
+            "pb": "Gi0/2",
+            "physical": {
+                "berExponent": 0,
+                "checkReach": false,
+                "queueLimit": 128,
+                "speedMbps": 0,
+                "transit": {
+                    "delayAB": 0,
+                    "delayBA": 0,
+                    "fiberKm": 102
+                }
+            }
+        },
+        {
+            "a": 6,
+            "b": 2,
+            "id": 12,
+            "kind": "cross",
+            "length": 5,
+            "pa": "Gi0/0",
+            "pb": "eth0"
+        }
+    ],
+    "devices": [
+        {
+            "dhcp": false,
+            "dns": "",
+            "gateway": "",
+            "id": 1,
+            "ip": "",
+            "ipv6": {
+                "forward": false,
+                "ports": [
+                    {
+                        "advertise": 0,
+                        "dns": "",
+                        "first": 256,
+                        "gateway": "2001:db8:50:1::1",
+                        "index": 0,
+                        "ip": "2001:db8:50:1::10",
+                        "last": 511,
+                        "lifetime": 3600,
+                        "mode": 2,
+                        "prefix": 64
+                    }
+                ],
+                "routes": []
+            },
+            "modules": 0,
+            "name": "Редактор",
+            "power": true,
+            "prefix": 24,
+            "services": {},
+            "type": "pc",
+            "x": -420,
+            "y": 0
+        },
+        {
+            "dhcp": false,
+            "dns": "",
+            "gateway": "",
+            "id": 2,
+            "ip": "",
+            "ipv6": {
+                "forward": false,
+                "ports": [
+                    {
+                        "advertise": 0,
+                        "dns": "",
+                        "first": 256,
+                        "gateway": "2001:db8:50:2::1",
+                        "index": 0,
+                        "ip": "2001:db8:50:2::80",
+                        "last": 511,
+                        "lifetime": 3600,
+                        "mode": 2,
+                        "prefix": 64
+                    }
+                ],
+                "routes": []
+            },
+            "modules": 0,
+            "name": "Архив",
+            "power": true,
+            "prefix": 24,
+            "services": {
+                "http": true,
+                "op": "services",
+                "page": "<h2>Архив редакции</h2><p>Файл получен по IPv6. Откройте журнал и проследите, через какого оператора пришёл этот ответ.</p>"
+            },
+            "type": "server",
+            "x": 420,
+            "y": 0
+        },
+        {
+            "config": "hostname R3\ninterface Gi0/0\n no shutdown\n exit\ninterface Gi0/1\n no shutdown\n exit\ninterface Gi0/2\n no shutdown\n exit\ninterface Gi0/3\n shutdown\n exit\nipv6 prefix-list LOCAL6 seq 10 permit 2001:db8:50:1::/64\nipv6 prefix-list REMOTE6 seq 10 permit 2001:db8:50:2::/64\nrouter bgp 65003\n bgp router-id 192.0.2.3\n timers bgp 3 9\n bgp ebgp-requires-policy\n neighbor 2001:db8:50:34::4 remote-as 65004\n neighbor 2001:db8:50:34::4 ttl-security hops 1\n neighbor 2001:db8:50:34::4 local-preference 180\n neighbor 2001:db8:50:35::5 remote-as 65005\n address-family ipv6 unicast\n  neighbor 2001:db8:50:34::4 activate\n  neighbor 2001:db8:50:34::4 prefix-list REMOTE6 in\n  neighbor 2001:db8:50:34::4 prefix-list LOCAL6 out\n  neighbor 2001:db8:50:35::5 activate\n  neighbor 2001:db8:50:35::5 prefix-list REMOTE6 in\n  neighbor 2001:db8:50:35::5 prefix-list LOCAL6 out\n  network 2001:db8:50:1::/64\n exit-address-family\n exit\nend\n",
+            "id": 3,
+            "ipv6": {
+                "forward": true,
+                "ports": [
+                    {
+                        "advertise": 0,
+                        "dns": "",
+                        "first": 256,
+                        "gateway": "",
+                        "index": 0,
+                        "ip": "2001:db8:50:1::1",
+                        "last": 511,
+                        "lifetime": 3600,
+                        "mode": 2,
+                        "prefix": 64
+                    },
+                    {
+                        "advertise": 0,
+                        "dns": "",
+                        "first": 256,
+                        "gateway": "",
+                        "index": 1,
+                        "ip": "2001:db8:50:34::3",
+                        "last": 511,
+                        "lifetime": 3600,
+                        "mode": 2,
+                        "prefix": 64
+                    },
+                    {
+                        "advertise": 0,
+                        "dns": "",
+                        "first": 256,
+                        "gateway": "",
+                        "index": 2,
+                        "ip": "2001:db8:50:35::3",
+                        "last": 511,
+                        "lifetime": 3600,
+                        "mode": 2,
+                        "prefix": 64
+                    }
+                ],
+                "routes": []
+            },
+            "modules": 0,
+            "name": "R3",
+            "power": true,
+            "type": "router",
+            "x": -225,
+            "y": 0
+        },
+        {
+            "config": "hostname R4\ninterface Gi0/0\n no shutdown\n exit\ninterface Gi0/1\n no shutdown\n exit\ninterface Gi0/2\n shutdown\n exit\ninterface Gi0/3\n shutdown\n exit\nrouter bgp 65004\n bgp router-id 192.0.2.4\n timers bgp 3 9\n neighbor 2001:db8:50:34::3 remote-as 65003\n neighbor 2001:db8:50:34::3 ttl-security hops 1\n neighbor 2001:db8:50:46::6 remote-as 65006\n neighbor 2001:db8:50:46::6 ttl-security hops 1\n address-family ipv6 unicast\n  neighbor 2001:db8:50:34::3 activate\n  neighbor 2001:db8:50:46::6 activate\n exit-address-family\n exit\nend\n",
+            "id": 4,
+            "ipv6": {
+                "forward": true,
+                "ports": [
+                    {
+                        "advertise": 0,
+                        "dns": "",
+                        "first": 256,
+                        "gateway": "",
+                        "index": 0,
+                        "ip": "2001:db8:50:34::4",
+                        "last": 511,
+                        "lifetime": 3600,
+                        "mode": 2,
+                        "prefix": 64
+                    },
+                    {
+                        "advertise": 0,
+                        "dns": "",
+                        "first": 256,
+                        "gateway": "",
+                        "index": 1,
+                        "ip": "2001:db8:50:46::4",
+                        "last": 511,
+                        "lifetime": 3600,
+                        "mode": 2,
+                        "prefix": 64
+                    }
+                ],
+                "routes": []
+            },
+            "modules": 0,
+            "name": "R4",
+            "power": true,
+            "type": "router",
+            "x": 0,
+            "y": -118
+        },
+        {
+            "config": "hostname R5\ninterface Gi0/0\n no shutdown\n exit\ninterface Gi0/1\n no shutdown\n exit\ninterface Gi0/2\n shutdown\n exit\ninterface Gi0/3\n shutdown\n exit\nrouter bgp 65005\n bgp router-id 192.0.2.5\n timers bgp 3 9\n neighbor 2001:db8:50:35::3 remote-as 65003\n neighbor 2001:db8:50:35::3 transport connection-mode passive\n neighbor 2001:db8:50:56::6 remote-as 65006\n neighbor 2001:db8:50:56::6 transport connection-mode passive\n address-family ipv6 unicast\n  neighbor 2001:db8:50:35::3 activate\n  neighbor 2001:db8:50:56::6 activate\n exit-address-family\n exit\nend\n",
+            "id": 5,
+            "ipv6": {
+                "forward": true,
+                "ports": [
+                    {
+                        "advertise": 0,
+                        "dns": "",
+                        "first": 256,
+                        "gateway": "",
+                        "index": 0,
+                        "ip": "2001:db8:50:35::5",
+                        "last": 511,
+                        "lifetime": 3600,
+                        "mode": 2,
+                        "prefix": 64
+                    },
+                    {
+                        "advertise": 0,
+                        "dns": "",
+                        "first": 256,
+                        "gateway": "",
+                        "index": 1,
+                        "ip": "2001:db8:50:56::5",
+                        "last": 511,
+                        "lifetime": 3600,
+                        "mode": 2,
+                        "prefix": 64
+                    }
+                ],
+                "routes": []
+            },
+            "modules": 0,
+            "name": "R5",
+            "power": true,
+            "type": "router",
+            "x": 0,
+            "y": 118
+        },
+        {
+            "config": "hostname R6\ninterface Gi0/0\n no shutdown\n exit\ninterface Gi0/1\n no shutdown\n exit\ninterface Gi0/2\n no shutdown\n exit\ninterface Gi0/3\n shutdown\n exit\nipv6 prefix-list LOCAL6 seq 10 permit 2001:db8:50:2::/64\nipv6 prefix-list REMOTE6 seq 10 permit 2001:db8:50:1::/64\nrouter bgp 65006\n bgp router-id 192.0.2.6\n timers bgp 3 9\n bgp ebgp-requires-policy\n neighbor 2001:db8:50:46::4 remote-as 65004\n neighbor 2001:db8:50:46::4 ttl-security hops 1\n neighbor 2001:db8:50:46::4 local-preference 180\n neighbor 2001:db8:50:56::5 remote-as 65005\n address-family ipv6 unicast\n  neighbor 2001:db8:50:46::4 activate\n  neighbor 2001:db8:50:46::4 prefix-list REMOTE6 in\n  neighbor 2001:db8:50:46::4 prefix-list LOCAL6 out\n  neighbor 2001:db8:50:56::5 activate\n  neighbor 2001:db8:50:56::5 prefix-list REMOTE6 in\n  neighbor 2001:db8:50:56::5 prefix-list LOCAL6 out\n  network 2001:db8:50:2::/64\n exit-address-family\n exit\nend\n",
+            "id": 6,
+            "ipv6": {
+                "forward": true,
+                "ports": [
+                    {
+                        "advertise": 0,
+                        "dns": "",
+                        "first": 256,
+                        "gateway": "",
+                        "index": 0,
+                        "ip": "2001:db8:50:2::1",
+                        "last": 511,
+                        "lifetime": 3600,
+                        "mode": 2,
+                        "prefix": 64
+                    },
+                    {
+                        "advertise": 0,
+                        "dns": "",
+                        "first": 256,
+                        "gateway": "",
+                        "index": 1,
+                        "ip": "2001:db8:50:46::6",
+                        "last": 511,
+                        "lifetime": 3600,
+                        "mode": 2,
+                        "prefix": 64
+                    },
+                    {
+                        "advertise": 0,
+                        "dns": "",
+                        "first": 256,
+                        "gateway": "",
+                        "index": 2,
+                        "ip": "2001:db8:50:56::6",
+                        "last": 511,
+                        "lifetime": 3600,
+                        "mode": 2,
+                        "prefix": 64
+                    }
+                ],
+                "routes": []
+            },
+            "modules": 0,
+            "name": "R6",
+            "power": true,
+            "type": "router",
+            "x": 225,
+            "y": 0
+        }
+    ],
+    "format": "nettracer",
+    "lesson": {},
+    "notes": [
+        {
+            "h": 216,
+            "id": 13,
+            "text": "Редакция    /    AS 65003",
+            "w": 366,
+            "x": -506,
+            "y": -104
+        },
+        {
+            "h": 216,
+            "id": 14,
+            "text": "Архив    /    AS 65006",
+            "w": 366,
+            "x": 140,
+            "y": -104
+        },
+        {
+            "h": 202,
+            "id": 15,
+            "text": "AS 65004 · 816 км",
+            "w": 242,
+            "x": -121,
+            "y": -213
+        },
+        {
+            "h": 202,
+            "id": 16,
+            "text": "AS 65005 · 204 км",
+            "w": 242,
+            "x": -121,
+            "y": 23
+        }
+    ],
+    "title": "Два провайдера без IPv4",
+    "version": 1,
+    "walls": []
+}

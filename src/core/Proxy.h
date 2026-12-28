@@ -90,6 +90,7 @@ struct Service {
         uint32_t back=0;
         bool connected=false,closing=false;
         Bytes pending;
+        Ns due=0;
     };
     Profile profile;
     uint32_t epoch=0;
@@ -113,14 +114,24 @@ struct Service {
         tcp.abortConn(id);
         ++rejected;status=why;relays.erase(it);
     }
+    // Handshake has a hard deadline. After that, bytes transferred on
+    // either leg extend the idle deadline without creating an event per packet.
+    void arm(TcpStack& tcp,Engine& eng,uint32_t id,Ns deadline){
+        eng.scheduleFor(&tcp,std::max(deadline,eng.now()+1)-eng.now(),[this,&tcp,&eng,id,expected=epoch]{
+            if(epoch!=expected)return;
+            auto current=relays.find(id);
+            if(current==relays.end())return;
+            auto& state=current->second;
+            if(state.due>eng.now())arm(tcp,eng,id,state.due);
+            else fail(tcp,id,state.connected?"Прокси закрыл соединение из-за простоя.":"Прокси не дождался установления соединения.");
+        });
+    }
     void pump(TcpStack& tcp,Engine& eng,const std::function<Ipv4(Ipv4)>& source){
         if(!profile.is(Mode::Server))return;
         while(auto id=tcp.accept(profile.port)){
             if(relays.size()>=128){tcp.abortConn(*id);++rejected;continue;}
-            relays.emplace(*id,Session{});
-            eng.scheduleFor(&tcp,14*SEC,[this,&tcp,key=*id,expected=epoch]{
-                if(epoch==expected)fail(tcp,key,"Время учебного сеанса истекло.");
-            });
+            auto& s=relays[*id];s.due=eng.now()+60*SEC;
+            arm(tcp,eng,*id,s.due);
         }
         // Each virtual browser request owns a short-lived pair of connections.
         // Transfer stream data only after parsing the complete VLESS header.
@@ -130,6 +141,7 @@ struct Service {
                 fail(tcp,id,"Соединение с узлом прервано.");continue;
             }
             bool failed=false;
+            bool closingBefore=state.closing&&state.connected;
             auto front=tcp.recv(id,65536);
             if(!front.empty())state.pending.insert(state.pending.end(),front.begin(),front.end());
             while(auto ev=tcp.pollEvent(id)){
@@ -154,10 +166,11 @@ struct Service {
                 status="Запрос к "+info->ip.str()+" через "+src.str()+".";
             }
             auto reply=tcp.recv(state.back,65536);
-            bool finalReply=false;
+            bool finalReply=tcp.conns.at(state.back).state==TcpState::TimeWait;
             while(auto ev=tcp.pollEvent(state.back)){
                 if(ev->kind==SockEvent::Connected){
-                    state.connected=true;const uint8_t response[]={0,0};
+                    state.connected=true;state.due=eng.now()+300*SEC;
+                    const uint8_t response[]={0,0};
                     if(!tcp.send(id,response,sizeof response))failed=true;
                 }else if(ev->kind==SockEvent::PeerClosed)finalReply=true;
                 else if(ev->kind==SockEvent::Reset||ev->kind==SockEvent::ConnUnreachable||ev->kind==SockEvent::ConnRefused||ev->kind==SockEvent::Closed)
@@ -165,8 +178,11 @@ struct Service {
             }
             if(failed){fail(tcp,id,"Удалённый сайт отклонил соединение или недоступен.");continue;}
             if(!state.connected)continue;
+            if(state.closing&&!closingBefore){
+                state.due=eng.now()+SEC;arm(tcp,eng,id,state.due);
+            }else if(!reply.empty()||!state.pending.empty())state.due=eng.now()+(state.closing?SEC:300*SEC);
             if(!state.pending.empty()){
-                if(!tcp.send(state.back,state.pending.data(),state.pending.size())){fail(tcp,id,"Сайт закрыл сеанс.");continue;}
+                if(tcp.conns.at(state.back).sendBuf.size()+state.pending.size()>512*1024||!tcp.send(state.back,state.pending.data(),state.pending.size())){fail(tcp,id,"Сайт закрыл сеанс.");continue;}
                 uploaded+=state.pending.size();state.pending.clear();
             }
             if(state.closing)tcp.closeConn(state.back);

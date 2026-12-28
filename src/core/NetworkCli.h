@@ -20,8 +20,17 @@ inline std::string lower(std::string s){
     for(auto& c:s)c=char(std::tolower((unsigned char)c));
     return s;
 }
+inline int loopbackNumber(const std::string& name){
+    if(startsWith(name,"loopback"))return integer(name.substr(8),0,65535);
+    if(startsWith(name,"lo"))return integer(name.substr(2),0,65535);
+    return -1;
+}
 inline int portIndex(Node& node,std::string name){
     name=lower(name);
+    if(auto id=loopbackNumber(name);id>=0)name="loopback"+std::to_string(id);
+    if(startsWith(name,"tu")&&!startsWith(name,"tunnel")){
+        auto number=integer(name.substr(2),1,64);if(number>0)name="tunnel"+std::to_string(number);
+    }
     if(startsWith(name,"gigabitethernet")) name="gi"+name.substr(15);
     if(startsWith(name,"fastethernet")) name="fa"+name.substr(12);
     for(int i=0;i<int(node.ports.size());++i) if(lower(node.ports[i]->name)==name)return i;
@@ -53,12 +62,19 @@ inline bool parseVlans(const std::string& s,std::set<uint16_t>& set){
 inline void addCommon(Cli& c,Node& node){
     c.hostname=node.hostname;
     c.add({"show","running-config"},"текущая конфигурация",[](Args&,Cli& cl){return cl.running();});
-    c.add({"interface","<порт>"},"выбрать порт по точному имени",[&node](Args& a,Cli& cli)->std::string{
+    if(auto r=dynamic_cast<Router*>(&node))c.add({"interface","loopback","<номер>"},"виртуальный интерфейс с постоянным IPv4 /32",[r](Args& a,Cli& cli)->std::string{
+        int i=r->loopbackPort(integer(a.back(),0,65535));
+        if(i<0)return "% Номер Loopback от 0 до 65535. На маршрутизаторе может быть до 128 интерфейсов.\n";
+        cli.range.clear();cli.configIfIndex=i;cli.mode=Mode::ConfigIf;return {};
+    },false,configs);
+    c.add({"interface","<порт>"},"выбрать порт по имени, например Gi0/0 или Loopback0",[&node](Args& a,Cli& cli)->std::string{
         int i=portIndex(node,a[1]);
         if(i<0)if(auto r=dynamic_cast<Router*>(&node)){
+            if(auto id=loopbackNumber(lower(a[1]));id>=0)i=r->loopbackPort(id);
+            if(startsWith(lower(a[1]),"tunnel"))i=r->grePort(integer(a[1].substr(6),1,64));
             auto dot=a[1].find('.');
             int parent=portIndex(node,a[1].substr(0,dot));
-            if(dot!=std::string::npos&&parent>=0&&integer(a[1].substr(dot+1),1,4094)>0&&node.ports.size()<128)
+            if(dot!=std::string::npos&&r->wirePort(parent)&&integer(a[1].substr(dot+1),1,4094)>0&&node.ports.size()<128)
                 i=r->addSub(parent,node.ports[parent]->name+a[1].substr(dot));
         }
         if(i<0)return "% Проверьте имя порта в show interfaces status\n";
@@ -70,12 +86,18 @@ inline void addCommon(Cli& c,Node& node){
         for(auto i:indexes){
             if(i<0||i>=int(node.ports.size()))return invalid;
             auto p=node.ports[i].get();
+            if(auto sw=dynamic_cast<SwitchL2*>(&node))sw->resetGuard(p);
             if(p->up==up)continue;
             p->up=up;
             if(p->link){
                 ++p->link->epoch[0];++p->link->epoch[1];
                 auto peer=p->link->end[1-p->linkEnd];
-                if(peer)if(auto sw=dynamic_cast<SwitchL2*>(peer->owner))sw->linksChanged();
+                if(peer){
+                    auto sw=dynamic_cast<SwitchL2*>(&node);
+                    if(sw&&!sw->guardChanged)peer->owner->carrierChange();
+                    else if(auto next=dynamic_cast<SwitchL2*>(peer->owner))next->linksChanged();
+                    else if(!sw)peer->owner->carrierChange();
+                }
             }
         }
         auto p=node.ports.at(cli.configIfIndex).get();
@@ -91,7 +113,19 @@ inline void addCommon(Cli& c,Node& node){
         for(auto& p:node.ports){
             bool up=node.carrier(*p);
             if(auto r=dynamic_cast<Router*>(&node))up=r->online(r->ifIndexOf(*p));
-            text+=p->name+"    "+(!p->up?"shutdown":up?"up":"down")+"    "+std::to_string(p->rxFrames)+" / "+std::to_string(p->txFrames)+"\n";
+            const auto sw=dynamic_cast<SwitchL2*>(&node);
+            text+=p->name+"    "+(sw&&sw->faults.count(p.get())?"err-disabled":!p->up?"shutdown":up?"up":"down")+"    "+std::to_string(p->rxFrames)+" / "+std::to_string(p->txFrames);
+            text+="    "+std::to_string(p->negotiated()/1000000)+" Мбит/с";
+            text+="    ошибки RX "+std::to_string(p->rxErrors)+"    отброшено TX "+std::to_string(p->txDrops);
+            if(!p->radio){
+                text+=p->halfDuplex()?"    Half-duplex":"    Full-duplex";
+                if(p->halfDuplex()||p->collisions||p->deferrals)
+                    text+="    коллизии "+std::to_string(p->collisions)+"    поздние "+std::to_string(p->lateCollisions)+
+                          "    повторы "+std::to_string(p->retries)+"    лимит попыток "+std::to_string(p->excessiveCollisions)+
+                          "    ожидания "+std::to_string(p->deferrals);
+            }
+            if(p->earlyDrops||p->ceMarks)text+="    RED "+std::to_string(p->earlyDrops)+"    CE "+std::to_string(p->ceMarks);
+            text+="\n";
         }return text;
     });
 }
@@ -99,10 +133,22 @@ inline std::string switchConfig(SwitchL2& s){
     std::ostringstream o;o<<"hostname "<<s.hostname<<"\n";
     for(auto& [id,v]:s.vlans)if(id!=1||v.name!="default")o<<"vlan "<<id<<"\n name "<<v.name<<"\n exit\n";
     if(s.snooping)o<<"ip dhcp snooping\n";
+    if(s.addCircuit)o<<"ip dhcp snooping information option\n";
+    if(s.arpChecks!=SwitchL2::CheckSender){
+        o<<(s.arpChecks?"":"no ")<<"ip arp inspection validate";
+        if(s.arpChecks&SwitchL2::CheckSender)o<<" src-mac";
+        if(s.arpChecks&SwitchL2::CheckReceiver)o<<" dst-mac";
+        if(s.arpChecks&SwitchL2::CheckAddresses)o<<" ip";
+        o<<"\n";
+    }
+    if(s.recoveryTime!=300)o<<"errdisable recovery interval "<<s.recoveryTime<<"\n";
+    for(auto& cause:s.recover)o<<"errdisable recovery cause "<<cause<<"\n";
     if(!s.snoopVlans.empty())o<<"ip dhcp snooping vlan "<<vlanList(s.snoopVlans)<<"\n";
     if(!s.inspectVlans.empty())o<<"ip arp inspection vlan "<<vlanList(s.inspectVlans)<<"\n";
     for(auto& [_,b]:s.bindings)if(!b.expires)o<<"ip source binding "<<b.mac.str()<<" vlan "<<b.vlan<<" "<<b.ip.str()<<" interface "<<b.port->name<<"\n";
-    if(s.rapid)o<<"spanning-tree mode rapid-pvst\n";
+    if(s.systemPriority!=32768)o<<"lacp system-priority "<<s.systemPriority<<"\n";
+    if(s.perVlan||s.rapid)o<<"spanning-tree mode "<<(s.perVlan?(s.rapid?"rapid-pvst":"pvst"):"rstp")<<"\n";
+    for(auto [id,priority]:s.priorities)o<<"spanning-tree vlan "<<id<<" priority "<<priority<<"\n";
     o<<"spanning-tree priority "<<s.bridgePriority<<"\n";
     for(auto& pp:s.ports){
         auto p=pp.get();auto& c=s.portCfg[p];
@@ -113,10 +159,19 @@ inline std::string switchConfig(SwitchL2& s){
         o<<" switchport mode "<<(c.dynamic.empty()?(c.mode==SwitchL2::PortMode::Trunk?"trunk":"access"):"dynamic "+c.dynamic)<<"\n";
         if(c.nonegotiate)o<<" switchport nonegotiate\n";
         if(c.group)o<<" channel-group "<<c.group<<" mode "<<c.channelMode<<"\n";
+        if(c.group&&SwitchL2::ieee(c.channelMode)){
+            if(c.lacpFast)o<<" lacp rate fast\n";
+            if(c.lacpPriority!=32768)o<<" lacp port-priority "<<c.lacpPriority<<"\n";
+        }
+        if(c.dhcpPps)o<<" ip dhcp snooping limit rate "<<c.dhcpPps<<"\n";
+        if(!c.daiPps)o<<" ip arp inspection limit none\n";
+        else if(c.daiPps>0)o<<" ip arp inspection limit rate "<<c.daiPps<<"\n";
         if(c.dhcpTrusted)o<<" ip dhcp snooping trust\n";
         if(c.arpTrusted)o<<" ip arp inspection trust\n";
         if(c.sourceGuard)o<<" ip verify source\n";
         if(c.stormPps)o<<" storm-control broadcast level pps "<<c.stormPps<<"\n";
+        if(auto it=s.treeCosts.find(p);it!=s.treeCosts.end())for(auto [id,cost]:it->second)
+            o<<" spanning-tree "<<(id?"vlan "+std::to_string(id)+" ":"")<<"cost "<<cost<<"\n";
         if(c.portfast)o<<" spanning-tree portfast\n";
         if(c.guard)o<<" spanning-tree bpduguard enable\n";
         if(c.secure){
@@ -126,7 +181,15 @@ inline std::string switchConfig(SwitchL2& s){
                 for(auto& mac:c.learned)o<<" switchport port-security mac-address sticky "<<mac.str()<<"\n";
             }
         }
-        o<<(p->up?" no shutdown":" shutdown")<<"\n exit\n";
+        o<<(s.administrative(p)?" no shutdown":" shutdown")<<"\n exit\n";
+    }
+    for(uint16_t group=1;group<=64;++group){
+        unsigned low=s.minimum(group),high=s.maximum(group);
+        if(low==1&&high==8)continue;
+        o<<"interface port-channel "<<group<<"\n";
+        if(low>1)o<<" port-channel min-links "<<low<<"\n";
+        if(high<8)o<<" lacp max-bundle "<<high<<"\n";
+        o<<" exit\n";
     }
     for(auto& [_,cfg]:s.portCfg)if(!s.vlans.count(cfg.accessVlan))o<<"no vlan "<<cfg.accessVlan<<"\n";
     if(!s.vtpDomain.empty())o<<"vtp domain "<<s.vtpDomain<<"\n";
@@ -166,10 +229,7 @@ inline void setupSwitchCli(Cli& cli,SwitchL2& sw){
         int n=integer(a.back(),0,61440);if(n<0||n%4096)return invalid;
         sw.bridgePriority=n;sw.recompute();return {};
     },false,configs);
-    cli.add({"spanning-tree","mode","<pvst|rapid-pvst>"},"обычная или ускоренная сходимость общего дерева",[&sw](Args& a,Cli&)->std::string{
-        if(a.back()!="pvst"&&a.back()!="rapid-pvst")return invalid;
-        sw.rapid=a.back()=="rapid-pvst";return {};
-    },false,configs);
+#include "TreeCommands.inc"
 #include "SwitchCommands.inc"
 #include "InspectionCommands.inc"
     cli.add({"switchport","mode","<access|trunk>"},"режим порта",port,false,onlyIf);
@@ -188,17 +248,30 @@ inline void setupSwitchCli(Cli& cli,SwitchL2& sw){
 #include "AccessRules.inc"
 inline std::string routerConfig(Router& r){
     std::ostringstream o;o<<"hostname "<<r.hostname<<"\n";
-    for(auto& name:r.labels.instances)o<<"vrf definition "<<name<<"\n";
+    for(auto& name:r.labels.instances){
+        o<<"vrf definition "<<name<<"\n";
+        if(auto it=r.vpnPolicies.find(name);it!=r.vpnPolicies.end()){
+            auto& rule=it->second;o<<" rd "<<rule.rd.str()<<"\n";
+            for(auto& tag:rule.imports)o<<" route-target "<<(rule.exports.count(tag)?"both ":"import ")<<tag.str()<<"\n";
+            for(auto& tag:rule.exports)if(!rule.imports.count(tag))o<<" route-target export "<<tag.str()<<"\n";
+            o<<" exit\n";
+        }
+    }
     if(r.ldpId.v)o<<"mpls ldp router-id "<<r.ldpId.str()<<"\n";
+    if(r.ldpHelloInterval!=5)o<<"mpls ldp discovery hello interval "<<r.ldpHelloInterval<<"\n";
+    if(r.ldpHelloHold!=15)o<<"mpls ldp discovery hello holdtime "<<r.ldpHelloHold<<"\n";
+    if(r.ldpSessionHold!=30)o<<"mpls ldp holdtime "<<r.ldpSessionHold<<"\n";
     if(r.services.clock.master)o<<"ntp master "<<int(r.services.clock.master)<<"\n";
     if(r.services.clock.peer.v)o<<"ntp server "<<r.services.clock.peer.str()<<"\n";
     if(r.services.collector.v)o<<"logging host "<<r.services.collector.str()<<"\n";
     for(auto& acl:r.acls)if(!acl.name.empty())
         o<<"ip access-list "<<(acl.extended?"extended ":"standard ")<<acl.name<<"\n"<<aclText(acl)<<" exit\n";
+    if(r.relayInformation)o<<"ip dhcp relay information option\n";
     for(auto& [a,b]:r.exclusions)o<<"ip dhcp excluded-address "<<a.str()<<" "<<b.str()<<"\n";
     for(auto& [name,p]:r.pools){
         o<<"ip dhcp pool "<<name<<"\n";
         if(p.poolStart.v)o<<" network "<<Ipv4(p.poolStart.v&p.mask.v).str()<<" "<<p.mask.str()<<"\n";
+        if(!p.routes.empty())o<<" option 121 hex "<<DhcpRoute::hex(p.routes)<<"\n";
         if(p.gateway.v)o<<" default-router "<<p.gateway.str()<<"\n";
         if(p.dns.v)o<<" dns-server "<<p.dns.str()<<"\n";
         if(p.leaseTime!=86400*SEC){
@@ -208,23 +281,45 @@ inline std::string routerConfig(Router& r){
         o<<" exit\n";
     }
     for(int i=0;i<int(r.ifaces.size());++i){
-        auto& in=r.ifaces[i];o<<"interface "<<r.ports[i]->name<<"\n";
+        auto& in=r.ifaces[i];
+        if(in.gre){
+            auto it=r.tunnels.find(in.gre);
+            if(it!=r.tunnels.end()&&it->second.iface==i){
+                auto& p=it->second.cfg;
+                o<<"tunnel "<<in.gre<<" routed-gre "<<p.source.str()<<" "<<p.endpoint.str()<<" "<<p.local.str()<<" "<<p.remote.str()<<" "<<p.pair
+                 <<" keepalive "<<p.keepalive<<" "<<p.retries<<" mtu "<<p.mtu<<" flags "<<int(p.clamp)<<" "<<int(p.enabled)<<"\n";
+                if(p.dscp>=0)o<<"tunnel "<<in.gre<<" dscp "<<ds::name(p.dscp)<<"\n";
+            }
+        }
+        o<<"interface "<<r.ports[i]->name<<"\n";
         if(!in.vrf.empty())o<<" ip vrf forwarding "<<in.vrf<<"\n";
         if(in.mpls)o<<(in.ldp?" mpls ip\n":" mpls static\n");
         if(in.vlan)o<<" encapsulation dot1q "<<in.vlan<<"\n";
-        if(in.ip.v)o<<" ip address "<<in.ip.str()<<" "<<in.mask.str()<<"\n";
+        if(in.leaseDistance!=254)o<<" ip dhcp client default-router distance "<<in.leaseDistance<<"\n";
+        if(r.wan.count(i))o<<" ip address dhcp\n";
+        else if(in.ip.v&&!in.gre)o<<" ip address "<<in.ip.str()<<" "<<in.mask.str()<<"\n";
+        if(r.horizon(i)==Router::Split)o<<" ip rip split-horizon\n";
+        if(r.horizon(i)==Router::Advertise)o<<" no ip rip split-horizon\n";
+        if(in.relayTrusted)o<<" ip dhcp relay information trusted\n";
         if(in.helper.v)o<<" ip helper-address "<<in.helper.str()<<"\n";
+        if(in.standbyVersion==2)o<<" standby version 2\n";
         for(const auto& [key,g]:r.standby)if(i==key.first){
             auto line=" standby "+std::to_string(key.second)+" ";
             if(g.vip.v)o<<line<<"ip "<<g.vip.str()<<"\n";
             if(g.priority!=100)o<<line<<"priority "<<g.priority<<"\n";
-            if(g.hello!=3||g.hold!=10)o<<line<<"timers "<<g.hello<<" "<<g.hold<<"\n";
-            if(g.preempt)o<<line<<"preempt\n";
-            if(g.track>=0)o<<line<<"track "<<r.ports.at(g.track)->name<<" "<<g.decrement<<"\n";
+            if(g.explicitTimers)o<<line<<"timers "<<hsrp::timerToken(g.helloMs)<<" "<<hsrp::timerToken(g.holdMs)<<"\n";
+            if(g.preempt)o<<line<<"preempt"<<(g.preemptDelay?" delay minimum "+std::to_string(g.preemptDelay):"")<<"\n";
+            for(auto& [port,decrement]:g.tracking)o<<line<<"track "<<r.ports.at(port)->name<<" "<<decrement<<"\n";
         }
+        if(!in.unreachables)o<<" no ip unreachables\n";
+        if(in.ipMtu!=1500)o<<" ip mtu "<<in.ipMtu<<"\n";
         if(in.bandwidth)o<<" bandwidth "<<in.bandwidth<<"\n";
         if(in.delay)o<<" delay "<<in.delay<<"\n";
-        if(in.cost!=1)o<<" ip ospf cost "<<in.cost<<"\n";
+        for(auto& [key,t]:r.eigrpIntervals)if(key.first==int(i)){
+            if(t.hello!=5)o<<" ip hello-interval eigrp "<<key.second<<" "<<t.hello<<"\n";
+            if(t.hold!=15)o<<" ip hold-time eigrp "<<key.second<<" "<<t.hold<<"\n";
+        }
+        if(in.cost!=1||in.manualCost)o<<" ip ospf cost "<<in.cost<<"\n";
         if(in.priority!=1)o<<" ip ospf priority "<<in.priority<<"\n";
         if(in.ospfMode)o<<" ip ospf network "<<Router::ospfLinkMode(in.ospfMode)<<"\n";
         if(in.deadInterval>40)o<<" ip ospf dead-interval "<<in.deadInterval<<"\n";
@@ -254,6 +349,8 @@ inline std::string routerConfig(Router& r){
     for(auto& rule:r.nat.forwards)
         o<<"ip nat inside source static "<<(rule.proto==PROTO_TCP?"tcp ":"udp ")<<rule.insideLocal.str()<<" "<<rule.ilPort<<" "<<rule.insideGlobal.str()<<" "<<rule.igPort<<"\n";
     for(auto& [name,p]:r.nat.pools)o<<"ip nat pool "<<name<<" "<<p.first.str()<<" "<<p.last.str()<<" netmask "<<p.mask.str()<<"\n";
+    r.nat.policyText(o);
+    if(r.nat.hairpin)o<<"ip nat hairpin\n";
     if(!r.nat.pool.empty())o<<"ip nat inside source list "<<r.natList<<" pool "<<r.nat.pool<<(r.nat.patEnabled?" overload":"")<<"\n";
     if(r.natPort>=0)o<<"ip nat inside source list "<<r.natList<<" interface "<<r.ports[r.natPort]->name<<" overload\n";
     for(auto& rt:r.staticRoutes){
@@ -263,12 +360,21 @@ inline std::string routerConfig(Router& r){
     }
     if(r.eigrpAs){
         o<<"router eigrp "<<r.eigrpAs<<"\n no auto-summary\n";
+        if(r.eigrpStub)o<<" eigrp stub"<<(r.eigrpStub&eigrp::receiveOnly?" receive-only":r.eigrpStub==eigrp::connected?" connected":"")<<"\n";
+        if(r.eigrpVariance!=1)o<<" variance "<<r.eigrpVariance<<"\n";
+        if(r.eigrpPaths!=4)o<<" maximum-paths "<<r.eigrpPaths<<"\n";
+        if(r.eigrpMinimum)o<<" traffic-share min across-interfaces\n";
+        if(r.eigrpActiveMinutes!=3)o<<" timers active-time "<<(r.eigrpActiveMinutes?std::to_string(r.eigrpActiveMinutes):"disabled")<<"\n";
         for(auto& n:r.eigrpNetworks)o<<" network "<<n.base.str()<<" "<<n.wild.str()<<"\n";
         for(int i:r.passiveEigrp)o<<" passive-interface "<<r.ports.at(i)->name<<"\n";
         o<<" exit\n";
     }
     if(r.rip){
-        o<<"router rip\n version 2\n no auto-summary\n";
+        auto& p=r.ripPolicy;
+        o<<"router rip\n version 2\n "<<(p.summary?"":"no ")<<"auto-summary\n";
+        if(p.originate)o<<" default-information originate\n";
+        if(p.paths!=4)o<<" maximum-paths "<<p.paths<<"\n";
+        if(!p.standard())o<<" timers basic "<<p.update<<" "<<p.invalid<<" "<<p.hold<<" "<<p.flush<<"\n";
         for(auto& n:r.ripNetworks)o<<" network "<<n.base.str()<<"\n";
         for(int i:r.passiveRip)o<<" passive-interface "<<r.ports[i]->name<<"\n";
         o<<" exit\n";
@@ -277,8 +383,13 @@ inline std::string routerConfig(Router& r){
         o<<"router ospf "<<r.ospfId<<"\n";
         if(r.routerId.v)o<<" router-id "<<r.routerId.str()<<"\n";
         for(auto area:r.stubAreas)o<<" area "<<area<<" stub\n";
+        for(auto& [area,cfg]:r.nssaAreas){
+            o<<" area "<<area<<" nssa"<<(cfg.noSummary?" no-summary":cfg.defaultRoute?" default-information-originate":"")<<"\n";
+            if(cfg.always)o<<" area "<<area<<" nssa translate type7 always\n";
+        }
         for(auto& [key,visible]:r.ospfRanges)
             o<<" area "<<key.first<<" range "<<Ipv4(key.second.first).str()<<" "<<Ipv4(key.second.second).str()<<(visible?"":" not-advertise")<<"\n";
+        if(r.ospfReference!=100)o<<" auto-cost reference-bandwidth "<<r.ospfReference<<"\n";
         if(r.ospfPaths!=4)o<<" maximum-paths "<<r.ospfPaths<<"\n";
         if(r.ospfMetric!=20||r.ospfMetricType!=2)o<<" default-metric "<<r.ospfMetric<<" metric-type "<<r.ospfMetricType<<"\n";
         if(r.ospfStatic)o<<" redistribute static subnets\n";
@@ -290,21 +401,32 @@ inline std::string routerConfig(Router& r){
     }
     for(auto& [id,t]:r.tunnels){
         auto& p=t.cfg;
+        if(p.routed)continue;
         o<<"tunnel "<<id<<" "<<vpn::type(p.kind)<<" "<<p.source.str()<<" "<<p.endpoint.str()<<" "<<p.local.str()<<" "<<p.remote.str()<<" "<<p.pair
          <<" ports "<<p.listen<<" "<<p.port<<" keepalive "<<p.keepalive<<" mtu "<<p.mtu<<" padding "<<p.padding<<" flags "<<int(p.clamp)<<" "<<int(p.enabled);
         if(p.publicIp.v)o<<" public-ip "<<p.publicIp.str();
         o<<"\n";
+        if(p.dscp>=0)o<<"tunnel "<<id<<" dscp "<<ds::name(p.dscp)<<"\n";
     }
     for(auto& [name,list]:r.bgpFilters)for(auto& [seq,rule]:list)
         o<<"ip prefix-list "<<name<<" seq "<<seq<<" "<<rule.text()<<"\n";
+    for(auto& [name,list]:r.bgp6Filters)for(auto& [seq,rule]:list)
+        o<<"ipv6 prefix-list "<<name<<" seq "<<seq<<" "<<rule.text()<<"\n";
     if(r.bgpAs){
         o<<"router bgp "<<r.bgpAs<<"\n";
+        if(r.bgpRequirePolicy)o<<" bgp ebgp-requires-policy\n";
         if(r.bgpRouterId.v)o<<" bgp router-id "<<r.bgpRouterId.str()<<"\n";
         if(r.bgpClusterId.v)o<<" bgp cluster-id "<<r.bgpClusterId.str()<<"\n";
         if(r.bgpKeep!=30||r.bgpHold!=90)o<<" timers bgp "<<r.bgpKeep<<" "<<r.bgpHold<<"\n";
         for(auto& [addr,p]:r.bgpPeers){
             o<<" neighbor "<<addr.str()<<" remote-as "<<p.asn<<"\n";
+            if(p.multihop)o<<" neighbor "<<addr.str()<<" ebgp-multihop "<<p.multihop<<"\n";
+            if(p.gtsm)o<<" neighbor "<<addr.str()<<" ttl-security hops "<<p.gtsm<<"\n";
+            if(p.skipConnected)o<<" neighbor "<<addr.str()<<" disable-connected-check\n";
+            if(p.passive)o<<" neighbor "<<addr.str()<<" transport connection-mode passive\n";
             if(p.client)o<<" neighbor "<<addr.str()<<" route-reflector-client\n";
+            if(p.interval)o<<" neighbor "<<addr.str()<<" advertisement-interval "<<p.interval<<"\n";
+            if(!p.source.empty())o<<" neighbor "<<addr.str()<<" update-source "<<p.source<<"\n";
             if(p.maxPrefixes!=4096)o<<" neighbor "<<addr.str()<<" maximum-prefix "<<p.maxPrefixes<<"\n";
             if(!p.inbound.empty())o<<" neighbor "<<addr.str()<<" prefix-list "<<p.inbound<<" in\n";
             if(!p.outbound.empty())o<<" neighbor "<<addr.str()<<" prefix-list "<<p.outbound<<" out\n";
@@ -312,6 +434,24 @@ inline std::string routerConfig(Router& r){
             if(p.nextHopSelf)o<<" neighbor "<<addr.str()<<" next-hop-self\n";
             if(p.preference)o<<" neighbor "<<addr.str()<<" local-preference "<<p.preference<<"\n";
             if(p.med)o<<" neighbor "<<addr.str()<<" med "<<p.med<<"\n";
+        }
+        if(std::any_of(r.bgpPeers.begin(),r.bgpPeers.end(),[](auto& e){return e.second.vpnv4;})){
+            o<<" address-family vpnv4\n";
+            for(auto& [addr,p]:r.bgpPeers)if(p.vpnv4)o<<"  neighbor "<<addr.str()<<" activate\n";
+            o<<" exit-address-family\n";
+        }
+        if(!r.bgp6Networks.empty()||std::any_of(r.bgpPeers.begin(),r.bgpPeers.end(),[](auto& row){
+            auto& peer=row.second;return peer.ipv6||peer.self6||!peer.inbound6.empty()||!peer.outbound6.empty();
+        })){
+            o<<" address-family ipv6 unicast\n";
+            for(auto& [addr,p]:r.bgpPeers){
+                if(p.ipv6)o<<"  neighbor "<<addr.str()<<" activate\n";
+                if(p.self6)o<<"  neighbor "<<addr.str()<<" next-hop-self\n";
+                if(!p.inbound6.empty())o<<"  neighbor "<<addr.str()<<" prefix-list "<<p.inbound6<<" in\n";
+                if(!p.outbound6.empty())o<<"  neighbor "<<addr.str()<<" prefix-list "<<p.outbound6<<" out\n";
+            }
+            for(auto& prefix:r.bgp6Networks)o<<"  network "<<prefix.str()<<"\n";
+            o<<" exit-address-family\n";
         }
         for(auto& prefix:r.bgpNetworks)o<<" network "<<Ipv4(prefix.first).str()<<" mask "<<Ipv4(prefix.second).str()<<"\n";
         o<<" exit\n";
@@ -324,6 +464,24 @@ inline int maskLength(Ipv4 mask){
 }
 inline void setupRouterCli(Cli& c,Router& r){
     setupBaseRouterCli(c,r);c.running=[&r](){return routerConfig(r);};addCommon(c,r);
+    auto mtu=[&r](Args& args,Cli& cli)->std::string{
+        auto value=args.front()=="no"?1500:integer(args.back(),576,1500);
+        if(value<576)return invalid;
+        r.ifaces.at(cli.configIfIndex).ipMtu=unsigned(value);r.refreshRoutingLinks();return {};
+    };
+    c.add({"ip","unreachables"},"уведомлять отправителя об ошибках и MTU пути",[&r](Args& args,Cli& cli)->std::string{
+        r.ifaces.at(cli.configIfIndex).unreachables=args.front()!="no";return {};
+    },true,onlyIf);
+    c.add({"ip","mtu","<байты>"},"максимальный IPv4-пакет, от 576 до 1500 байт",mtu,false,onlyIf);
+    c.add({"ip","mtu"},"вернуть MTU 1500 через no",mtu,true,onlyIf);
+    c.add({"show","ip","traffic"},"фрагментация и сборка IPv4",[&r](Args&,Cli&){
+        std::ostringstream s;
+        s<<"IPv4   фрагментов отправлено "<<r.fragmentsSent<<"   DF больше MTU "<<r.mtuErrors
+         <<"\nСобрано "<<r.fragments.completed<<"   незавершённых "<<r.fragments.pending()<<"   тайм-аутов "<<r.fragments.expired
+         <<"   отклонено "<<r.fragments.rejected<<"\n";
+        for(int i=0;i<int(r.ifaces.size());++i)s<<r.ports.at(i)->name<<"   MTU "<<r.ipMtu(i)<<"   ICMP Unreachable "<<(r.ifaces[i].unreachables?"вкл.":"выкл.")<<"\n";
+        return s.str();
+    });
     c.extra=[&r](Args& a,Cli& cli)->std::optional<std::string>{
         if(!cli.config())return {};
         if(a.front()=="access-list"&&a.size()>=3){
@@ -361,6 +519,7 @@ inline void setupRouterCli(Cli& c,Router& r){
             return "";
         }
         if(cli.mode==Mode::ConfigIf&&a.size()==3&&a[0]=="no"&&a[1]=="ip"&&a[2]=="address"){
+            if(r.ifaces[cli.configIfIndex].gre)return "% Измените адрес в параметрах GRE.\n";
             r.setIp(cli.configIfIndex,Ipv4(),0);r.restartRouting();return "";
         }
         return {};
@@ -429,6 +588,7 @@ inline void setupRouterCli(Cli& c,Router& r){
         return "";
     },false,configs);
     for(auto side:{"inside","outside"})c.add({"ip","nat",side},"направление NAT",[&r](Args& a,Cli& cl)->std::string{
+        if(a.front()!="no"&&r.ifaces[cl.configIfIndex].loopback)return "% Для NAT выберите порт с линией связи.\n";
         if(a.front()!="no"&&!r.ifaces[cl.configIfIndex].vrf.empty())return "% Для NAT нужен интерфейс в общей таблице.\n";
         auto& ports=a.back()=="inside"?r.natInside:r.natOutside;
         if(a.front()=="no")ports.erase(cl.configIfIndex);
@@ -440,11 +600,11 @@ inline void setupRouterCli(Cli& c,Router& r){
     #include "EigrpCommands.inc"
     c.add({"router","rip"},"запустить RIPv2",[&r](Args& a,Cli& cl)->std::string{
         r.rip=a.front()!="no";cl.mode=r.rip?Mode::Rip:Mode::Config;
-        if(!r.rip){r.ripNetworks.clear();r.passiveRip.clear();}
-        r.updateIgp('R');return {};
+        if(!r.rip)r.disableRip();else r.updateIgp('R');
+        return {};
     },true,configs);
     c.add({"version","2"},"использовать RIPv2",[](Args&,Cli&){return std::string{};},false,onlyRip);
-    c.add({"auto-summary"},"используйте no auto-summary",[](Args& a,Cli&)->std::string{return a[0]=="no"?"":"% Автосуммаризация не поддерживается\n";},true,onlyRip|onlyEigrp);
+    #include "RipCommands.inc"
     c.add({"router","ospf","<номер>"},"процесс OSPFv2",[&r](Args& a,Cli& cl)->std::string{
         int id=integer(a.back(),1,65535);if(id<1)return invalid;
         r.ospfId=a[0]=="no"?0:id;cl.mode=r.ospfId?Mode::Ospf:Mode::Config;
@@ -456,6 +616,14 @@ inline void setupRouterCli(Cli& c,Router& r){
         r.routerId=*id;r.updateIgp('O');return {};
     },false,onlyOspf);
     auto network=[&r](Args& a,Cli& cl)->std::string{
+        if(cl.mode==Mode::Bgp6){
+            auto key=bgp::parsePrefix6(a.back());
+            if(!key)return "% Нужны сеть IPv6 и длина префикса, например 2001:db8:20::/64.\n";
+            if(a.front()=="no")r.bgp6Networks.erase(*key);
+            else if(r.bgp6Networks.size()<512||r.bgp6Networks.count(*key))r.bgp6Networks.insert(*key);
+            else return "% Не более 512 сетей IPv6 на одном маршрутизаторе.\n";
+            r.bgpChanged();return {};
+        }
         int off=a.front()=="no";auto addr=Ipv4::parse(a[off+1]);if(!addr)return invalid;
         bool ospf=cl.mode==Mode::Ospf,enhanced=cl.mode==Mode::Eigrp;
         Router::Network n;n.base=*addr;
@@ -470,12 +638,16 @@ inline void setupRouterCli(Cli& c,Router& r){
         }else{
             int first=addr->octet(0);n.wild=Ipv4(~maskBits(first<128?8:first<192?16:24));
         }
+        if(!ospf&&!enhanced){
+            if(!addr->octet(0)||addr->octet(0)==127||addr->octet(0)>=224)return invalid;
+            n.base.v&=~n.wild.v;
+        }
         auto& nets=ospf?r.ospfNetworks:enhanced?r.eigrpNetworks:r.ripNetworks;
         nets.erase(std::remove_if(nets.begin(),nets.end(),[&](auto& old){return old.base==n.base&&old.wild==n.wild;}),nets.end());
         if(!off)nets.push_back(n);
         r.updateIgp(ospf?'O':enhanced?'D':'R');return {};
     };
-    c.add({"network","<сеть>"},"классовая сеть RIP или EIGRP",network,true,onlyRip|onlyEigrp);
+    c.add({"network","<сеть>"},"сеть RIP, EIGRP или префикс BGP IPv6",network,true,onlyRip|onlyEigrp|(1<<int(Mode::Bgp6)));
     c.add({"network","<сеть>","<маска>"},"сеть DHCP или шаблон EIGRP",[network,dhcpNetwork](Args& a,Cli& cl){
         return cl.mode==Mode::Dhcp?dhcpNetwork(a,cl):network(a,cl);
     },true,onlyEigrp|onlyPool);
@@ -501,6 +673,7 @@ inline void setupRouterCli(Cli& c,Router& r){
         auto ip=Ipv4::parse(a.back());if(!ip||!ip->v||ip->octet(0)>=224)return invalid;
         r.wireServices();r.services.collector=a.front()=="no"?Ipv4():*ip;return {};
     },true,configs);
+    c.add({"show","ntp","associations"},"доступность сервера NTP и джиттер",[&r](Args&,Cli&){return r.services.clock.association(r.eng?r.eng->now():0);});
     c.add({"show","ntp","status"},"состояние часов и отклонение",[&r](Args&,Cli&){return r.services.clock.status(r.eng?r.eng->now():0);});
     c.add({"show","clock"},"виртуальные часы",[&r](Args&,Cli&){return r.services.clock.display(r.eng?r.eng->now():0)+" UTC\n";});
     c.add({"copy","running-config","tftp","<IPv4>","<имя>"},"отправить конфигурацию на сервер TFTP",[&r](Args& a,Cli& cl)->std::string{
@@ -509,8 +682,8 @@ inline void setupRouterCli(Cli& c,Router& r){
         if(!r.services.disk.write(a.back(),cl.running()))return "% Проверьте имя и объём файла.\n";
         return r.services.transfer(*ip,a.back(),true);
     },false,1<<int(Mode::PrivExec));
-    c.add({"show","ip","protocols"},"активные протоколы маршрутизации",[&r](Args&,Cli&){
-        std::string s;if(r.eigrpAs)s+="EIGRP, AS "+std::to_string(r.eigrpAs)+", дистанция 90\n";if(r.rip)s+="RIPv2, дистанция 120\n";if(r.ospfId)s+="OSPF "+std::to_string(r.ospfId)+", ID "+Ipv4(r.rid()).str()+", дистанция 110\n";if(r.bgpAs)s+="BGP, AS "+std::to_string(r.bgpAs)+", ID "+r.bgpRid().str()+", дистанция 20 (eBGP) или 200 (iBGP)\n";return s;
+    c.add({"show","ip","protocols"},"активные протоколы маршрутизации",[&r,ripOverview](Args&,Cli&){
+        std::string s;if(r.eigrpAs)s+="EIGRP, AS "+std::to_string(r.eigrpAs)+", дистанция 90\n";if(r.rip)s+=ripOverview();if(r.ospfId)s+="OSPF "+std::to_string(r.ospfId)+", ID "+Ipv4(r.rid()).str()+", дистанция 110\n";if(r.bgpAs)s+="BGP, AS "+std::to_string(r.bgpAs)+", ID "+r.bgpRid().str()+", дистанция 20 (eBGP) или 200 (iBGP)\n";return s;
     });
 }
 } // namespace net

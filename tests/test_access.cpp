@@ -42,6 +42,29 @@ static void rules(){
     for(int p=0;p<=255;++p)EXPECT(aclProtocolNumber(aclProtocol(uint8_t(p)))==p);
     for(int type=0;type<=255;++type)EXPECT(aclIcmpNumber(aclIcmp(type))==type);
 }
+static void traffic(){
+    Acl a;a.extended=true;
+    auto add=[&](std::string text){return parseRule(a,splitWords(text),0);};
+    for(int k=0;k<=63;k++)EXPECT(ds::parse(ds::name(k))==k);
+    EXPECT(add("10 permit ip any any dscp ef"));
+    EXPECT(add("20 deny ip any any precedence critical log"));
+    EXPECT(add("30 permit udp any any dscp va"));
+    EXPECT(add("40 deny icmp any any echo 0 dscp AF41 log"));
+    EXPECT(add("50 permit icmp any any dscp 34"));
+    EXPECT(add("60 permit ip any any"));
+    EXPECT(a.shadow(1)==-1&&a.shadow(2)==1&&a.shadow(4)==-1);
+    AclFlow f;f.proto=17;
+    for(int k=0;k<=63;++k){
+        f.dscp=k;
+        EXPECT(a.check(f).index==(k==46?0:k/8==5?1:5));
+        EXPECT(a.permits({}, {},17,0,0,0,-1,-1,k)==(k==46||k/8!=5));
+    }
+    f.proto=1;f.icmpType=8;f.icmpCode=0;f.dscp=34;
+    EXPECT(!a.check(f).permit);f.icmpType=3;EXPECT(a.check(f).permit);
+    for(auto raw:{"dscp 64","dscp -1","dscp af42x","dscp af10","dscp 1 precedence 5","precedence 8","dscp 2 dscp 1"})
+        EXPECT(!add(std::string("permit ip any any ")+raw));
+    EXPECT(a.entries.size()==6&&aclLine(a.entries[3],true)=="deny icmp any any echo 0 dscp af41 log");
+}
 static void coverage(){
     Acl acl;acl.extended=true;
     auto push=[&](std::string x){EXPECT(parseRule(acl,splitWords(x),0));};
@@ -102,6 +125,16 @@ static void cliAndForward(){
     EXPECT(c.execute("clear access-list counters STUDENTS").empty()&&r.acls[0].entries[1].hits==0);
     exec(c,"ip access-list resequence STUDENTS 5 5\naccess-list 1300 permit host 10.0.1.2\naccess-list 2200 permit gre any any\nend");
     EXPECT(r.acls[0].seq(2)==15&&r.acls.size()==3);
+    exec(c,"ip access-list extended STUDENTS\n12 deny udp any any dscp ef\n13 permit udp any any precedence 5\nend");
+    source.wireStacks();dest.wireStacks();
+    EXPECT(source.udp.bind(5065)&&dest.udp.bind(5066));
+    for(auto mark:{46,40,0,46}){
+        source.udp.socks[5065].dscp=uint8_t(mark);
+        const uint8_t msg[]={1,2};source.udp.sendTo(source.ip,5065,dest.ip,5066,msg,2);
+        e.runUntil(e.now()+10*MS);
+    }
+    EXPECT(dest.udp.socks[5066].inbox.size()==2);
+    EXPECT(r.acls[0].entries[2].hits==2&&r.acls[0].entries[3].hits==1);
     auto text=routerConfig(r);exec(backup,text);EXPECT(routerConfig(copy)==text);
     exec(c,"ip access-list extended STUDENTS\nno 10\nend");
     EXPECT(ping(source,dest));
@@ -113,7 +146,7 @@ static void cliAndForward(){
     EXPECT(r.findAcl("")<0);
 }
 int main(){
-    rules();coverage();cliAndForward();
+    rules();coverage();traffic();cliAndForward();
     std::cout<<checks<<" checks, "<<failures<<" failures\n";
     return failures?1:0;
 }

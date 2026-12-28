@@ -1,0 +1,176 @@
+{
+    "cables": [
+        {
+            "a": 1,
+            "b": 5,
+            "id": 7,
+            "kind": "straight",
+            "length": 5,
+            "pa": "eth0",
+            "pb": "Fa0/1"
+        },
+        {
+            "a": 2,
+            "b": 6,
+            "id": 8,
+            "kind": "straight",
+            "length": 5,
+            "pa": "eth0",
+            "pb": "Fa0/1"
+        },
+        {
+            "a": 3,
+            "b": 5,
+            "id": 9,
+            "kind": "straight",
+            "length": 5,
+            "pa": "eth0",
+            "pb": "Fa0/2"
+        },
+        {
+            "a": 4,
+            "b": 6,
+            "id": 10,
+            "kind": "straight",
+            "length": 5,
+            "pa": "eth0",
+            "pb": "Fa0/2"
+        },
+        {
+            "a": 5,
+            "b": 6,
+            "id": 11,
+            "kind": "cross",
+            "length": 10,
+            "pa": "Gi0/1",
+            "pb": "Gi0/1",
+            "physical": {
+                "berExponent": 0,
+                "checkReach": true,
+                "qos": [
+                    {
+                        "kbps": 1500
+                    },
+                    {}
+                ],
+                "queueLimit": 32,
+                "queuePolicy": 0,
+                "speedMbps": 100
+            }
+        }
+    ],
+    "devices": [
+        {
+            "dhcp": false,
+            "dns": "",
+            "gateway": "",
+            "id": 1,
+            "ip": "10.47.0.11",
+            "modules": 0,
+            "name": "Копия",
+            "power": true,
+            "prefix": 24,
+            "services": {},
+            "type": "pc",
+            "x": 0,
+            "y": -102
+        },
+        {
+            "dhcp": false,
+            "dns": "",
+            "gateway": "",
+            "id": 2,
+            "ip": "10.47.0.12",
+            "iperf": true,
+            "modules": 0,
+            "name": "Архив",
+            "power": true,
+            "prefix": 24,
+            "services": {},
+            "type": "server",
+            "x": 638,
+            "y": -102
+        },
+        {
+            "dhcp": false,
+            "dns": "",
+            "equipment": {
+                "answer": true,
+                "enabled": true
+            },
+            "gateway": "",
+            "id": 3,
+            "ip": "10.47.0.13",
+            "modules": 0,
+            "name": "Офис",
+            "power": true,
+            "prefix": 24,
+            "services": {},
+            "type": "phone",
+            "x": 0,
+            "y": 102
+        },
+        {
+            "dhcp": false,
+            "dns": "",
+            "equipment": {
+                "answer": true,
+                "enabled": true
+            },
+            "gateway": "",
+            "id": 4,
+            "ip": "10.47.0.14",
+            "modules": 0,
+            "name": "Студия",
+            "power": true,
+            "prefix": 24,
+            "services": {},
+            "type": "phone",
+            "x": 638,
+            "y": 102
+        },
+        {
+            "config": "hostname SW5\nspanning-tree mode rapid-pvst\ninterface Fa0/1\n switchport mode access\n spanning-tree portfast\n no shutdown\n exit\ninterface Fa0/2\n switchport mode access\n spanning-tree portfast\n no shutdown\n exit\nend\n",
+            "id": 5,
+            "modules": 0,
+            "name": "SW5",
+            "power": true,
+            "type": "switch",
+            "x": 170,
+            "y": 0
+        },
+        {
+            "config": "hostname SW6\nspanning-tree mode rapid-pvst\ninterface Fa0/1\n switchport mode access\n spanning-tree portfast\n no shutdown\n exit\ninterface Fa0/2\n switchport mode access\n spanning-tree portfast\n no shutdown\n exit\nend\n",
+            "id": 6,
+            "modules": 0,
+            "name": "SW6",
+            "power": true,
+            "type": "switch",
+            "x": 468,
+            "y": 0
+        }
+    ],
+    "format": "nettracer",
+    "lesson": {},
+    "notes": [
+        {
+            "h": 424,
+            "id": 12,
+            "text": "Офис   /   отправка",
+            "w": 326,
+            "x": -88,
+            "y": -204
+        },
+        {
+            "h": 424,
+            "id": 13,
+            "text": "Студия   /   приём",
+            "w": 326,
+            "x": 400,
+            "y": -204
+        }
+    ],
+    "title": "Звонок во время загрузки",
+    "version": 1,
+    "walls": []
+}

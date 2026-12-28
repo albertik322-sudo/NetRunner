@@ -11,7 +11,7 @@
         return null
     }
     function arrangeScene(name){
-        const pages={ospfLive:0,ospfDB:3,ospfPolicy:4,ospfRoutes:2,ospfPort:1,ospfDark:3,dual:2,branch:2}
+        const pages={ospfNssa:0,ospfLive:0,ospfDB:3,ospfPolicy:4,ospfRoutes:2,ospfPort:1,ospfDark:3,dual:2,branch:2,eiShares:0}
         if(pages[name]!==undefined){
             const item=sceneItem(inspector,"interiorPane")
             if(!item)return
@@ -106,6 +106,12 @@
         }
         if(name==="fullscreen"){startDemo();toggleFullscreen()}
         if(name==="maximized"){startDemo();showMaximized()}
+        if(name==="eiShares"){
+            loadPreset("41-shares")
+            protocolPage="eigrp"
+            select(3,"protocols")
+            stage.fit();return
+        }
         if(name==="branch"||name==="branchCase"){
             if(name==="branch")loadPreset("13-dual")
             else sim.example(43)
@@ -237,6 +243,21 @@
             if(name==="workshopLarge")stage.scaleAt(2.1,stage.width/2,stage.height/2)
             return
         }
+        if(name==="dnsZone"||name==="dnsRoots"){
+            sim.openPreset("39-zones");stage.fit();sim.play(false,1)
+            trySample(["","","services",name==="dnsRoots"?2:4,"dns"])
+            return
+        }
+        if(name==="mp6Path"||name==="mp6Peer"){
+            sim.openPreset("38-mp6");stage.fit();sim.play(true,5)
+            if(name==="mp6Path")trySample(sample.steps[1])
+            else{protocolPage="bgp";select(4,"protocols")}
+            return
+        }
+        if(name==="ospfNssa"){
+            sim.openPreset("37-nssa");sim.play(true,5)
+            protocolPage="ospf";select(4,"protocols");stage.fit();return
+        }
         if(["ospfLive","ospfDB","ospfPolicy","ospfRoutes","ospfPort","ospfDark"].includes(name)){
             if(name==="ospfDark")Theme.dark=true
             sim.example(11)
@@ -358,6 +379,35 @@
         }
         if(name==="cable"){sim.example(1);tool="cable";clickNode(1,0)}
         if(name==="empty")sim.example(-1)
+        if(name==="v6Acl"){
+            sim.openPreset("35-filter6");stage.fit()
+            trySample(["","","acl6",3,"rules","Gi0/1"])
+            sim.play(false,1)
+        }
+        if(["pdWan","pdProvider","pdLan"].includes(name)){
+            sim.openPreset("40-prefix");stage.fit();sim.play(false,1)
+            trySample(["","","ipv6",name==="pdProvider"?4:3,"address",name==="pdWan"?"Gi0/2":"Gi0/0"])
+            return
+        }
+        if(name==="v6Relay"||name==="v6Service"){
+            sim.openPreset("34-relay6");stage.fit()
+            trySample(["","","ipv6",name==="v6Relay"?3:5,name==="v6Relay"?"address":"status",name==="v6Relay"?"Gi0/0":"eth0"])
+            sim.play(true,5)
+        }
+        if(name==="v6Reserve"){
+            sim.openPreset("31-ospf6");stage.fit()
+            trySample(sample.steps[8]);return
+        }
+        if(name==="ospf6"){
+            sim.openPreset("31-ospf6");stage.fit()
+            trySample(["","","ospf6",4,"neighbors"])
+            sim.play(true,5)
+        }
+        if(name==="vpnv4"){
+            sim.openPreset("30-vpnv4");stage.fit()
+            trySample(["","","mpls",5,"vpnv4"])
+            sim.play(true,5)
+        }
         if(["vrf","vrfRoutes","mpls","mplsRule","mplsPush","ldp","ldpIds","ldpDark","lfib"].includes(name)){
             let dist=["ldp","ldpIds","ldpDark","lfib"].includes(name)
             if(name==="ldpDark")Theme.dark=true

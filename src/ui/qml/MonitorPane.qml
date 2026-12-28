@@ -33,7 +33,9 @@ Column {
     readonly property var catalogue:[
         ["Имя узла","1.3.6.1.2.1.1.5.0"],["Место установки","1.3.6.1.2.1.1.6.0"],["Время работы","1.3.6.1.2.1.1.3.0"],
         ["Число интерфейсов","1.3.6.1.2.1.2.1.0"],["Имена всех портов","1.3.6.1.2.1.2.2.1.2"],["Состояние портов","1.3.6.1.2.1.2.2.1.8"],
-        ["Получено байт","1.3.6.1.2.1.31.1.1.1.6"],["Передано байт","1.3.6.1.2.1.31.1.1.1.10"]
+        ["Получено байт","1.3.6.1.2.1.31.1.1.1.6"],["Передано байт","1.3.6.1.2.1.31.1.1.1.10"],
+        ["Ошибки приёма","1.3.6.1.2.1.2.2.1.14"],["Сбросы очереди","1.3.6.1.2.1.2.2.1.19"],
+        ["Широковещательные кадры","1.3.6.1.2.1.31.1.1.1.9"],["MTU интерфейсов","1.3.6.1.2.1.2.2.1.4"]
     ]
     spacing:9
     function open(){
@@ -47,7 +49,7 @@ Column {
         let o={op:"snmp",action:action}
         if(action==="settings"){
             Object.assign(o,{enabled:listen.checked,receiver:listenEvents.checked,community:community.value,allowed:allowed.value,
-                location:location.value,contact:contact.value,traps:to.value})
+                location:location.value,contact:contact.value,traps:to.value,inform:confirmEvents.checked})
             if(bridge)Object.assign(o,{vlan:vid.currentText,ip:ip.value,prefix:prefix.value,gateway:gateway.value})
             panel.apply(o);return
         }
@@ -109,9 +111,13 @@ Column {
                 visible:extra.checked;spacing:8;width:parent.width
                 ConfigField {id:allowed;label:"Принимать запросы от";value:page.cfg.allowed||"";placeholder:"Любой узел или сеть /24";hint:"Укажите IPv4, сеть с префиксом или оставьте поле пустым."}
                 EndpointField {id:to;label:"Получатель событий";value:page.cfg.traps||""}
+                Check {id:confirmEvents;objectName:"snmpInform";checked:!!page.cfg.inform;visible:!!to.value
+                    text:"Ждать подтверждение Inform"
+                    help:"Trap отправляется один раз. С Inform агент при потере ответа повторит сообщение, а получатель покажет событие один раз."}
                 ConfigField {id:contact;label:"Контакт";value:page.cfg.contact||"";placeholder:"Дежурный инженер"}
             }
         }
+        Para {visible:!!page.info.inform&&!!page.info.enabled;small:true;text:"Подтверждено   "+(page.info.confirmed||0)+"    Повторов   "+(page.info.noticeRetries||0)+"    Без ответа   "+(page.info.expired||0)}
         Btn {primary:true;objectName:"snmpSave";symbol:"check";width:parent.width;text:"Применить";onClicked:page.run("settings")}
         Para {visible:!!page.info.enabled;small:true;text:"Запросов    "+(page.info.accepted||0)+"    Отклонено    "+(page.info.filtered||0)+"\nОтправлено событий    "+(page.info.sent||0)}
     }
@@ -138,8 +144,8 @@ Column {
                     onActivated:{path.value=page.catalogue[currentIndex][1];method.currentIndex=currentIndex>3?2:0}
                 }
                 ConfigField {id:path;label:"OID";value:"1.3.6.1.2.1.1.5.0";hint:"Числовой адрес значения в таблице агента."}
-                Choice {id:method;width:parent.width;objectName:"oidMethod";model:["Get  ·  одно значение","GetNext  ·  следующее поле","GetBulk  ·  несколько полей"]}
-                ConfigField {id:recordCount;label:"Строк";visible:method.currentIndex===2;value:"10"}
+                Choice {id:method;width:parent.width;objectName:"oidMethod";model:["Get  ·  одно значение","GetNext  ·  следующее поле","GetBulk  ·  несколько полей","Walk  ·  вся ветвь OID"]}
+                ConfigField {id:recordCount;label:method.currentIndex===3?"Строк в запросе":"Строк";visible:method.currentIndex>=2;value:"10"}
             }
             Btn {primary:true;objectName:"snmpRun";width:parent.width;enabled:!page.info.pending&&!!addr.text
                 symbol:page.query?"arrow-right":"pulse";text:page.query?"Запросить":"Следить за портом";onClicked:page.run(page.query?"query":"start")}
@@ -160,8 +166,13 @@ Column {
             }
             PortLoad {width:parent.width;values:page.info.samples||[]}
             Para {small:true;text:"Ответы    "+(page.info.replies||0)+"      Пропуски    "+(page.info.lost||0)+"      Каждые "+(page.info.interval||1)+" с"}
+            Para {
+                visible:!!page.latest.ok&&!!(page.latest.errors||page.latest.discards||page.latest.failed)
+                small:true;color:Theme.amber
+                text:"Ошибки приёма   "+page.latest.errors+"    Сбросы очереди   "+page.latest.discards+"    Ошибки передачи   "+page.latest.failed
+            }
             Btn {visible:!!page.latest.ok;compact:true;symbol:page.details?"caret-down":"caret-right";text:"Счётчики и время работы";onClicked:page.details=!page.details}
-            Para {visible:page.details&&!!page.latest.ok;small:true;text:"Принято    "+page.latest.rx+" Б\nПередано    "+page.latest.tx+" Б\nСкорость порта    "+page.latest.mbps+" Мбит/с\nАгент запущен    "+page.latest.uptime+" с назад"}
+            Para {visible:page.details&&!!page.latest.ok;small:true;text:"Принято    "+page.latest.rx+" Б\nПередано    "+page.latest.tx+" Б\nСкорость порта    "+page.latest.mbps+" Мбит/с\nMTU    "+page.latest.mtu+" Б\nШироковещательных    "+page.latest.broadcast+"\nМногоадресных    "+page.latest.multicast+"\nАгент запущен    "+page.latest.uptime+" с назад"}
         }
         Column {
             width:parent.width;spacing:8;visible:page.query&&!page.running&&page.rows.length>0&&page.fresh
@@ -180,7 +191,7 @@ Column {
     }
     Column {
         visible:page.tab===3;width:parent.width;spacing:9
-        Para {text:page.info.receiver?"Сюда приходят уведомления Trap. Укажите адрес этого устройства и ту же группу на агенте.":"Чтобы получать Trap, откройте «Агент» и включите приём событий."}
+        Para {text:page.info.receiver?"Сюда приходят уведомления Trap и Inform. Укажите адрес этого устройства и ту же группу на агенте.":"Чтобы получать события, откройте «Агент» и включите приём событий."}
         Btn {visible:!page.info.receiver;outline:true;text:"Настроить приём";onClicked:page.jump(2)}
         Para {visible:!!page.info.receiver&&page.events.length===0;text:"Событий пока нет."}
         Btn {visible:page.events.length>0;compact:true;symbol:"trash";text:"Очистить журнал";onClicked:page.run("clear")}
@@ -190,7 +201,7 @@ Column {
                 required property var modelData
                 width:parent.width;spacing:4
                 Rule {}
-                Para {text:Number(modelData.time).toFixed(2)+" с    "+modelData.address;mono:true;small:true}
+                Para {text:Number(modelData.time).toFixed(2)+" с    "+modelData.address+(modelData.inform?"    Inform":"    Trap");mono:true;small:true}
                 Para {text:(modelData.port?modelData.port+"   ":"")+(modelData.kind===3?"Связь потеряна":modelData.kind===4?"Связь восстановлена":"Запуск агента");strong:true;color:modelData.kind===3?Theme.red:Theme.green}
             }
         }

@@ -90,12 +90,41 @@ static void fragmented(){
     EXPECT(reply.size()>32000&&reply[0]==0&&reply[1]==0&&reply[2]=='H'&&reply.back()=='Q');
     EXPECT(l.p.webProxy.completed==1);
     l.a.tcp.closeConn(id);
-    id=l.a.tcp.connect(l.a.ip,l.p.ip,8443);l.run(15*SEC);
+    id=l.a.tcp.connect(l.a.ip,l.p.ip,8443);l.run(59*SEC);
+    EXPECT(l.p.webProxy.relays.size()==1);l.run(2*SEC);
     EXPECT(l.p.webProxy.relays.empty()&&l.p.webProxy.rejected==1);
     l.run(180*SEC);EXPECT(l.a.tcp.conns.empty()&&l.p.tcp.conns.empty());
 }
+static void idleAndHalfClose(){
+    for(bool goodbye:{false,true}){
+        Lab l;
+        EXPECT(l.b.tcp.listen(8100));
+        auto id=l.a.tcp.connect(l.a.ip,l.p.ip,8443);l.run(30*SEC);
+        auto bytes=proxy::request({l.client.user,l.b.ip,8100});
+        EXPECT(l.a.tcp.send(id,bytes.data(),bytes.size()));l.run(SEC);
+        auto server=l.b.tcp.accept(8100);EXPECT(server.has_value());if(!server)return;
+        EXPECT(l.a.tcp.recv(id,20)==proxy::Bytes({0,0}));
+        for(int i=0;i<3;++i){
+            l.run(280*SEC);EXPECT(l.p.webProxy.relays.size()==1);
+            uint8_t ch=uint8_t(i+1);
+            auto& from=i%2?l.b.tcp:l.a.tcp;auto& to=i%2?l.a.tcp:l.b.tcp;
+            EXPECT(from.send(i%2?*server:id,&ch,1));l.run(SEC);
+            EXPECT(to.recv(i%2?id:*server,20)==proxy::Bytes({ch}));
+        }
+        if(goodbye){
+            l.a.tcp.closeConn(id);l.run(100*MS);
+            EXPECT(l.b.tcp.conns.at(*server).state==TcpState::CloseWait);
+            uint8_t ok=42;EXPECT(l.b.tcp.send(*server,&ok,1));l.b.tcp.closeConn(*server);l.run(50*MS);
+            EXPECT(l.a.tcp.recv(id,1)==proxy::Bytes({42}));EXPECT(l.p.webProxy.completed==1);
+        }else{
+            l.run(298*SEC);EXPECT(l.p.webProxy.relays.size()==1);l.run(2*SEC);
+            EXPECT(l.p.webProxy.rejected==1);
+        }
+        EXPECT(l.p.webProxy.relays.empty());
+    }
+}
 int main(){
-    encoding();exchange();fragmented();
+    encoding();exchange();fragmented();idleAndHalfClose();
     std::cout<<checks<<" checks, "<<failures<<" failures\n";
     return failures?1:0;
 }

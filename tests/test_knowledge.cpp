@@ -190,7 +190,7 @@ int main(int argc,char** argv){
         auto sample=rawSample.toMap();
         auto key=str(sample,"key");
         if(!vpn::wireAvailable&&(key=="22-ipsec"||key=="25-natt"))continue;
-        expect(bridge.openPreset(key),key+" opens");
+        if(!bridge.openPreset(key)){expect(false,key+" opens");continue;}
         expect(bridge.presetKey()==key&&!bridge.dirty()&&bridge.path().isEmpty(),key+" fresh copy");
         auto before=bridge.snapshot();
         ++labs;
@@ -212,6 +212,17 @@ int main(int argc,char** argv){
             if(type=="cut"||type=="shadow"||type=="ping"||type=="equipment"){
                 for(int j=4;j<step.size();++j)if(step[j].toInt())expect(!bridge.info(step[j].toInt()).isEmpty(),name+" peer");
             }
+            if(type=="cut"&&step.size()>6){
+                auto settings=step[6].toMap();
+                expect(step.size()==7&&(num(settings,"family")==4||num(settings,"family")==6),name+" family");
+                expect(num(settings,"interval")==100||num(settings,"interval")==500,name+" probe rate");
+                expect(QList<int>{5,15,45,90,180}.contains(num(settings,"seconds")),name+" outage duration");
+            }
+            if(type=="callLoad"){
+                expect(str(origin,"type")=="phone"&&str(bridge.info(step.value(4).toInt()),"type")=="phone",name+" endpoints");
+                expect(str(bridge.info(step.value(5).toInt()),"type")=="pc"&&flag(bridge.speedInfo(step.value(6).toInt()),"enabled"),name+" load");
+                expect(step.size()==8&&step.value(7).typeId()==QMetaType::Bool,name+" buffer");
+            }
             if(type=="config"||type=="ipv6"){
                 auto wanted=step.value(type=="config"?4:5).toString();
                 if(!wanted.isEmpty()){
@@ -222,6 +233,7 @@ int main(int argc,char** argv){
             }
             if(type!="web"&&type!="tools")continue;
             const int pos=type=="web"?4:5;
+            if(step.size()<=pos+1){expect(false,name+" missing destination fields");continue;}
             const auto target=step.value(pos+1).toString();
             auto server=nodes.value(target).toMap();
             expect(str(server,"type")=="server"&&server.contains("ip"),name+" destination");
@@ -235,6 +247,14 @@ int main(int argc,char** argv){
             changed.remove(target);
             expect(!resolved(changed).property("unavailable").toString().isEmpty()&&
                    resolved(changed).property("unavailable").isString(),name+" missing destination");
+            if(step[pos].toString().startsWith("http://[")){
+                auto view=server["ipv6"].toMap();
+                auto ports=view["ports"].toList();auto nic=ports.value(0).toMap();
+                nic["ip"]="2001:db8:34::75";ports[0]=nic;view["ports"]=ports;
+                server["ipv6"]=view;changed[target]=server;
+                expect(resolved(changed).toVariant().toList().value(pos).toString()=="http://[2001:db8:34::75]",name+" adapts IPv6 URL");
+                ++alternates;continue;
+            }
             if(step[pos].toString().startsWith("https://"))continue;
             const QString newIp="172.21.16.58";
             server["ip"]=newIp;changed[target]=server;

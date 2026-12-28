@@ -49,64 +49,97 @@ bool Peripherals::send(Ipv4 target,uint16_t sport,uint16_t dport,const Bytes& da
 void Peripherals::configure(){
     if(!host.powered||!host.eng)return;
     host.wireStacks();
-    auto bind=[&](uint16_t port,auto fn){
-        host.udp.bind(port);
+    auto bind=[&](uint16_t port,auto fn,uint8_t dscp=0){
+        host.udp.bind(port);host.udp.socks[port].dscp=dscp;
         host.udp.socks[port].onReceive=[this,fn](const Datagram& d){(this->*fn)(d);};
     };
     if(kind==Kind::Station||kind==Kind::Phone){
-        bind(49110,&Peripherals::onCoap);bind(5004,&Peripherals::onVideo);
+        bind(49110,&Peripherals::onCoap);bind(5004,&Peripherals::onVideo);bind(5005,&Peripherals::videoReport,32);
     }
     if(kind==Kind::Station||(kind==Kind::Phone&&settings.enabled)){
-        bind(5060,&Peripherals::onSip);bind(4000,&Peripherals::onAudio);
+        bind(5060,&Peripherals::onSip,40);bind(4000,&Peripherals::onAudio,46);bind(4001,&Peripherals::audioReport,46);
     }else if(kind==Kind::Phone){
-        finish(true);host.udp.close(5060);host.udp.close(4000);
+        finish(true);transactions.clear();host.udp.close(5060);host.udp.close(4000);host.udp.close(4001);
     }
     if(kind==Kind::Camera){
+        if(settings.enabled){
+            bind(5007,&Peripherals::videoReport,32);
+            host.udp.bind(5006);host.udp.socks[5006].dscp=32;
+            host.udp.socks[5006].onReceive=[](const Datagram&){};
+        }else{host.udp.close(5006);host.udp.close(5007);}
         if(settings.enabled)io.listen(554,[this](Stream& s,Stream::Event e){serveCamera(s,e);});
         else {closeVideo(false);io.stop(554);}
     }
     if(kind==Kind::Printer){
-        if(settings.enabled)io.listen(631,[this](Stream& s,Stream::Event e){servePrint(s,e);});
-        else io.stop(631);
+        if(settings.enabled){
+            io.listen(631,[this](Stream& s,Stream::Event e){servePrint(s,e);});printNext();
+        }else{
+            io.stop(631);++printEpoch;
+            for(auto& job:jobs)if(job.state==5)job.state=6;
+        }
     }
     if(kind==Kind::Sensor){
-        if(settings.enabled)bind(5683,&Peripherals::onCoap);else host.udp.close(5683);
+        if(settings.enabled){bind(5683,&Peripherals::onCoap);updateSensors();}
+        else{host.udp.close(5683);observers.clear();exchanges.clear();}
     }
 }
 void Peripherals::reset(){
-    io.reset();jobs.clear();result.clear();remoteValue.clear();
+    io.reset();jobs.clear();lastPrint={};++printEpoch;result.clear();remoteValue.clear();
     pending=0;video={};phone={};total=0;jobId=0;
+    following={};exchanges.clear();observers.clear();transactions.clear();duplicateMessages=repeatedMessages=0;
     if(host.powered)configure();
 }
-std::string Peripherals::request(const std::string& action,Ipv4 target,const std::string& data){
+std::string Peripherals::request(const std::string& action,Ipv4 target,const std::string& data,unsigned seconds,unsigned bufferMs,bool adaptive){
     if(!host.powered||!host.eng)return "Сначала включите питание.";
     if(!settings.enabled)return "Сначала включите службу устройства.";
     if(action=="accept"&&phone.ringing&&!phone.caller){accept();return {};}
     if(action=="end"&&phone.peer.v){finish(true);return {};}
+    if(action=="pause"||action=="resume"){
+        if(kind==Kind::Camera||!video.established||video.waiting||video.paused!=(action=="resume"))return "Дождитесь ответа камеры.";
+        videoCommand(action=="pause"?"PAUSE":"PLAY");return {};
+    }
     if(action=="stop"&&video.active){closeVideo(true);return {};}
-    if(action=="clear"&&kind==Kind::Printer){jobs.clear();result.clear();return {};}
+    if(action=="unobserve"){
+        if(!following.token)return "Подписка на датчик уже завершена.";
+        if(pending)return "Дождитесь ответа на предыдущий запрос.";
+        resource(following.peer,following.path,"",1);return {};
+    }
+    if(action=="clear"&&kind==Kind::Printer){
+        jobs.erase(std::remove_if(jobs.begin(),jobs.end(),[](auto& job){return !job.active();}),jobs.end());
+        result.clear();return {};
+    }
     if(kind!=Kind::Station&&kind!=Kind::Phone)return "Выберите принимающее устройство на другой стороне.";
     if(!target.v||target.octet(0)==127||target.octet(0)>=224)return "Задайте IPv4 получателя.";
     for(int i=0;i<host.adapterCount();++i)if(target==host.adapter(i).ip)return "Нужен адрес другого устройства.";
     if(!host.sourceFor(target).v)return "Проверьте адрес сетевой карты и путь к получателю.";
-    if(action=="print"){
-        if(data.empty()||data.size()>8192)return "Введите текст объёмом от 1 до 8192 байт.";
-        if(!print(target,data))return "Не удалось открыть TCP-сеанс печати.";
+    if((action=="call"||action=="watch")&&(seconds<1||seconds>60||bufferMs>250))return "Укажите от 1 до 60 секунд и буфер до 250 мс.";
+    if(action=="print"||action=="printer"||action=="job"||action=="cancelJob"){
+        if(lastPrint.busy)return "Дождитесь ответа принтера.";
+        uint16_t op=action=="print"?2:action=="job"?9:action=="printer"?11:8;
+        if(op==2&&(data.empty()||data.size()>8192))return "Введите текст объёмом от 1 до 8192 байт.";
+        if((op==9||op==8)&&(lastPrint.peer!=target||!lastPrint.id))return "Сначала отправьте документ на этот принтер.";
+        if(!print(target,data,op))return "Не удалось открыть TCP-сеанс печати.";
     }else if(action=="call"){
         if(phone.peer.v)return "Сначала завершите текущий звонок.";
-        invite(target);
+        invite(target,seconds,bufferMs*MS,adaptive);
     }else if(action=="watch"){
         if(video.active)return "Сначала остановите поток.";
-        if(!watch(target))return "Не удалось открыть сеанс камеры.";
-    }else if(action=="measure"||action=="lamp"){
+        if(!watch(target,seconds))return "Не удалось открыть сеанс камеры.";
+    }else if(action=="measure"||action=="lamp"||action=="observe"){
+        if(pending)return "Дождитесь ответа на предыдущий запрос к датчику.";
+        if(action=="observe"){
+            if(following.token)return "Сначала завершите текущую подписку.";
+            resource(target,data=="lamp"?"lamp":"temperature","",0);return {};
+        }
         if(action=="lamp"&&data!="0"&&data!="1"&&!data.empty())return "Значение лампы должно быть 0 или 1.";
-        coap(target,action=="measure"?"temperature":"lamp",action=="measure"?"":data);
+        resource(target,action=="measure"?"temperature":"lamp",action=="measure"?"":data);
     }else return "Действие сейчас недоступно.";
     return {};
 }
 
 #include "Printing.inc"
 #include "Constrained.inc"
+#include "MediaSessions.inc"
 #include "Telephony.inc"
 #include "Camera.inc"
 }

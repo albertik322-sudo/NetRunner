@@ -138,6 +138,56 @@ if(QCoreApplication::arguments().contains("--air-check")){
     click("node2");settle(150);click("openAir");settle(150);
     expect(item("powerMark4")&&graph->property("receiverId").toInt()==3,"shortcut from access point");
     click("airDouble");click("startMeter");expect(initial==b->snapshot(),"closing a preview cannot write changes");
+    expect(b->openPreset("28-hidden"),"hidden station experiment");b->advance(SEC);settle(160);
+    click("node1");settle(155);
+    expect(item("hiddenStations")&&item("radioTrials"),"hear AP but not each other");
+    click("hiddenStations");settle(100);
+    expect(item("radioRtsTotals"),"show actual AP totals");
+    click("radioTrials");settle(105);
+    click("runRadioTrials");settle(115);
+    expect(item("radioTrialResults")&&!b->dirty(),"independent comparison, working file untouched");
+    choose("radioBytes",0);
+    expect(!item("radioTrialResults"),"do not display stale comparison");
+    click("runRadioTrials");expect(item("radioTrialResults"),"repeat with short frames");
+    click("Снять выделение");settle(120);click("sampleStep2");settle(120);
+    expect(prop("section")=="radio"&&prop("selected").toInt()==2,"jump to left client");
+    click("wifiMode");click("radioRts");
+    expect(value("radioRtsBytes","text")=="512","initial threshold");
+    click("saveWireless");settle(120);
+    expect(num(current(2),"rtsThreshold")==512&&num(current(2),"aid")>0,"change MAC without a new association");
+    if(!allowedDisplay)return 8;
+    auto frame=[&](QString label){
+        if(!QCoreApplication::arguments().contains("--air-images"))return;
+        if(w->screen()!=startingScreen||!startingScreen->availableGeometry().contains(w->geometry())){++failed;return;}
+        QDir().mkpath(".work/netcat");
+        expect(w->grabWindow().save(".work/netcat/ob-"+label+QString::number(w->width())+".png"),"capture "+label);
+    };
+    expect(b->openPreset("42-cells"),"two BSS experiment");b->advance(SEC);settle(230);
+    auto both=b->snapshot();frame("plan");click("sampleStep0");settle(180);
+    expect(item("sharedSpectrum")&&prop("section")=="radio"&&prop("selected").toInt()==1,"other stations");
+    if(item("sharedSpectrum")){
+        click("sharedSpectrum");settle(140);
+        expect(item("overlapCounts")&&value("sharedChannel","currentText").toString()=="149","compare channel ready");
+        click("sharedRun");settle(120);
+        expect(item("sharedResults")&&value("sharedCountcurrent","text").toString().contains("127 / 128")&&
+            value("sharedCounttrial","text").toString().contains("128 / 128"),"compare received packets on a copy");
+        if(item("sharedUse")){center("sharedUse");settle(180);frame("lab");}
+        choose("sharedDirection",1);
+        expect(!item("sharedResults"),"do not display stale direction");
+        click("sharedRun");settle(150);
+        expect(item("sharedUse")&&b->snapshot()==both&&!b->dirty(),"compare downlink");
+        if(item("sharedUse")){
+            center("sharedUse");settle(180);frame("down");
+            click("sharedUse");settle(200);
+            expect(b->snapshot()==both&&!b->dirty()&&num(current(1),"channel")==36,"preview is read only");
+            click("saveWireless");settle(120);b->advance(SEC);settle(150);
+            expect(b->dirty()&&num(current(1),"channel")==149&&num(current(7),"channel")==36&&
+                !flag(current(1),"sharedAir"),"retune selected AP only");
+            b->undo(false);b->advance(SEC);settle(180);
+            expect(b->snapshot()==both&&!b->dirty()&&flag(current(1),"sharedAir"),"undo including mutual interference");
+        }
+    }
+    expect(fits()&&w->screen()==startingScreen,"dedicated display maintained");
     qInfo()<<"Radio lab checks"<<passed<<"failed"<<failed;
     return failed?7:0;
 }

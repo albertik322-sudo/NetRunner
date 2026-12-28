@@ -1,4 +1,5 @@
 #include "Bridge.h"
+#include "Ipv4Field.h"
 #include <cmath>
 #include <QSet>
 #include <QSaveFile>
@@ -68,7 +69,7 @@ void Bridge::bind(){
             int id=it->second;
             if(!records.empty()&&id>=records.front().serial&&id<=records.back().serial){
                 auto& r=records[size_t(id-records.front().serial)];
-                r.decision="Связь прервалась до приёма кадра.";signalsPending=true;
+                r.received=true;r.lost=true;r.decision="Связь прервалась до приёма кадра.";signalsPending=true;
             }
             it=pendingFrames.erase(it);
         }
@@ -81,6 +82,7 @@ void Bridge::bind(){
             auto it=&records[size_t(id-records.front().serial)];
             it->decision=msg.empty()?"Кадр передан сетевому интерфейсу.":qs(msg);
             it->received=true;signalsPending=true;
+            if(it->b==probeHost&&probeIdent>=0&&probeTiming.empty()&&!it->lost)finishProbe(*it);
             if(matches(*it)){
                 deliveredId=it->serial;
                 if(paced_&&++burst<=24)emit frame(wire,it->dir,it->protocol,it->serial);
@@ -106,16 +108,14 @@ List Bridge::buildDevices()const{
         view["modules"]=d.modules;
         if(d.ipv6&&!d.ipv6->ports.empty()){
             view["ipv6"]=true;
-            for(auto& [i,f]:d.ipv6->ports)if(f.online&&!view.contains("ip6")){
-                for(auto& a:f.addresses)if(!a.ip.local()&&a.ready()){
-                    view["ip6"]=qs(a.ip.str());view["nic6"]=i;break;
-                }
-            }
+            int nic=-1;
+            auto address=d.ipv6->primaryAddress(-1,&nic);
+            if(!address.empty()){view["ip6"]=qs(address.str());view["nic6"]=nic;}
         }
         QStringList jacks;
         for(auto& p:d.node->ports){
             if(p->radio&&d.type=="ap")continue;
-            if(auto r=d.router();r&&r->ifaces[r->ifIndexOf(*p)].parent>=0)continue;
+            if(auto r=d.router();r&&!r->wirePort(r->ifIndexOf(*p)))continue;
             jacks<<qs(p->name);
         }
         view["jacks"]=jacks;
@@ -123,6 +123,7 @@ List Bridge::buildDevices()const{
         if(auto h=d.host())view["ip"]=ipText(h->targetFor());
         if(d.svi&&d.svi->host.ip.v)view["managed"]=ipText(d.svi->host.ip);
         if(d.monitor&&d.monitor->options.enabled)view["agent"]=true;
+        if(d.perfEnabled)view["iperf"]=true;
         if(d.type=="ap"||d.radioClient()){
             view["wireless"]=d.radio.enabled;view["signal"]=d.radio.signal;view["radius"]=d.radio.radius;
             view["band"]=d.radio.band;view["channel"]=d.radio.channel;view["rfWidth"]=d.radio.width;view["reflections"]=d.radio.reflections;view["frequency"]=d.radio.site(id,0,0).band.frequency();view["snr"]=d.radio.snr;
@@ -135,14 +136,40 @@ List Bridge::buildDevices()const{
     return list;
 }
 List Bridge::buildLinks()const{
-    List list;for(auto& [id,c]:net_->cables)list<<c.data(true);return list;
+    List list;for(auto& [id,c]:net_->cables)list<<c.data(true,net_->engine.now());return list;
 }
 Map Bridge::info(int id)const{
     if(auto d=net_->get(id))return d->data(true);
-    if(net_->cables.count(id))return net_->cables.at(id).data(true);
+    if(net_->cables.count(id))return net_->cables.at(id).data(true,net_->engine.now());
     for(auto item:net_->notes)if(num(item.toMap(),"id")==id)return item.toMap();
     for(auto item:net_->walls)if(num(item.toMap(),"id")==id)return item.toMap();
     return {};
+}
+Map Bridge::treeInfo(int id,int vlan)const{
+    const auto* d=net_->get(id);
+    if(!d||d->type!="switch"||vlan<0||vlan>4094)return {};
+    auto s=d->sw();
+    if(vlan&&!s->vlans.count(uint16_t(vlan)))return {};
+    auto tree=s->instance(uint16_t(vlan));if(!tree)return {};
+    int key=tree->vid;
+    bool local=tree->rootId==s->bridgeId(key);
+    Mac mac;
+    for(int i=0;i<6;++i)mac.b[i]=uint8_t(tree->rootId>>((5-i)*8));
+    List ports;
+    for(auto& pp:s->ports){
+        auto p=pp.get();auto m=s->logical(p);
+        if(!p->link||!s->treeMember(p,key))continue;
+        bool active=s->carrier(*p)&&m;
+        bool fault=m&&s->inconsistent(m,key);
+        QString status=active?qs(stpStateName(s->portState(p,key))):m?"down":"pending";
+        QString role=!active?"":fault?"Проверьте VLAN":tree->rootPort==m?"К корню":s->isDesignated(*tree,m)?"Назначен":"Резерв";
+        ports<<Map{{"name",qs(p->name)},{"role",role},{"state",status},{"fault",fault},
+                   {"cost",s->portCost(m?m:p,key)}};
+    }
+    return {{"vlan",key},{"isRoot",local},{"path",tree->rootPort?qs(tree->rootPort->name):QString()},
+            {"root",QString::number(tree->rootId>>48)+" · "+qs(mac.str())},
+            {"cost",tree->rootPathCost},{"priority",s->priorityFor(vlan)},{"ports",ports},
+            {"separate",s->perVlan},{"custom",bool(s->priorities.count(vlan))}};
 }
 QString Bridge::output(int id)const{
     auto d=net_->get(id);if(!d)return {};
@@ -195,9 +222,24 @@ List Bridge::commandList(int id,QString prefix)const{
         extra("telnet","Открыть Telnet · telnet 10.0.0.1");
         extra("ftp","Передать файл · ftp 10.0.0.1 list");
         extra("ping -6","Связь по IPv6");
+        if(d->host()){
+            extra("curl -6","Открыть сайт по IPv6 · curl -6 -I https://portal.test");
+            if(!d->accessory()){
+                extra("iperf3 -s","Разрешить замеры скорости на этом узле");
+                extra("iperf3 -c","Измерить скорость до сервера · iperf3 -c 10.0.0.2");
+                extra("iperf3 --help","Параметры TCP, UDP, обратная передача и остановка");
+            }
+            extra("netstat -6","Порты, соединения и счётчики IPv6");
+            extra("nslookup -6","Запросить запись AAAA · nslookup -6 portal.test");
+            extra("nslookup -norecurse","Спросить один DNS-сервер · nslookup -norecurse portal.test 192.0.2.53");
+            if(d->host()->dnsServerOn)extra("dnsstat","Показать путь запроса и счётчики DNS");
+        }
         extra(d->router()?"traceroute ipv6":"tracert -6","Проследить путь IPv6");
         extra(d->router()?"show ipv6 interface brief":"ipconfig /6","Адреса IPv6 на интерфейсах");
         extra(d->router()?"show ipv6 neighbors":"netsh interface ipv6 show neighbors","Таблица соседей NDP");
+        extra("ping -6 -l","Задать размер данных IPv6 в байтах");
+        extra("show ipv6 mtu","MTU интерфейсов и известных путей");
+        extra("show ipv6 traffic","Счётчики фрагментации IPv6");
         extra(d->router()?"show ipv6 route":"route print -6","Таблица маршрутов IPv6");
         if(d->router()){extra("show ipv6 dhcp binding","Кому выданы адреса");extra("ipv6 address","Задать IPv6 на выбранном интерфейсе");}
     }
@@ -231,7 +273,7 @@ QString Bridge::complete(int id,QString command)const{
     if(!d->pendingLogin.isEmpty()||(d->apps&&d->apps->terminal.active))return command;
     if(d->cli)return qs(d->cli->complete(command.toStdString()));
     QStringList matches;
-    for(QString word:{"ipconfig","route","arp","ping","tracert","nslookup","help","ntp","time","syslog","tftp","dir","type"})
+    for(QString word:{"ipconfig","curl","netstat","ss","route","arp","ping","tracert","nslookup","help","ntp","time","syslog","tftp","dir","type"})
         if(word.startsWith(command,Qt::CaseInsensitive))matches<<word;
     return matches.size()==1?matches.first()+" ":command;
 }
@@ -280,11 +322,16 @@ void Bridge::execute(int id,QString command){
             if(d->history.size()>100)d->history.removeFirst();
         }
         d->append(prompt(id)+" "+raw);
-        if(d->terminal6(raw))continue;
+        if(d->terminalPerf(raw)||d->terminal6(raw))continue;
         auto cmd=raw.toStdString();
         std::vector<std::pair<Port*,bool>> connected;
         if(d->cli)for(auto& port:d->node->ports)if(port->link)connected.emplace_back(port.get(),port->up);
         QString text=qs(d->cli?d->cli->execute(cmd):hostCommand(*d->host(),cmd));
+        if(!d->cli&&(raw.trimmed()=="?"||raw.trimmed().compare("help",Qt::CaseInsensitive)==0))
+        {
+            text+="ipv6 help  IPv6, ping -6, nslookup -6, curl -6, netstat -6\n";
+            if(!d->accessory())text+="iperf3 --help  Измерение скорости по TCP и UDP между узлами схемы\n";
+        }
         d->ensureLdp();
         if(d->ipv6)d->ipv6->linksChanged();
         if(d->monitor)d->monitor->linksChanged();
@@ -359,8 +406,8 @@ bool Bridge::replace(Map doc){
             if(connected)candidate->engine.runUntil(candidate->engine.now()+35*SEC,50000);
         }
     }
-    net_=std::move(candidate);bind();status.clear();clearEvents();lastUi=0;elapsed.restart();
-    probeHost=probePeer=0;probeIdent=-1;previousEcho=0;filterProtocol.clear();filterWire=0;
+    net_=std::move(candidate);bind();status.clear();clearEvents();lastUi=0;resetPacing();elapsed.restart();
+    probeHost=probePeer=0;probeIdent=-1;previousEcho=previousRtt=probeBegan=0;probeTiming.clear();filterProtocol.clear();filterWire=0;setTraceMask({});
     recache();emit tick();return true;
 }
 bool Bridge::load(Map doc,QString file,QString preset){
@@ -483,7 +530,7 @@ void Bridge::moveItems(List items){
         }
     }
     // Measure after both endpoints of a group have moved.
-    for(auto& [_,line]:net_->cables)line.measure();
+    net_->measureLinks();
     commit(before);
 }
 void Bridge::removeItems(List ids){
@@ -586,6 +633,10 @@ List Bridge::insert(const Map& doc,double dx,double dy){
             }
             if(auto err=d.restore6(cfg);!err.isEmpty())return rollback(err);
         }
+        if(flag(data,"iperf")){
+            d.perfEnabled=true;
+            if(!d.syncPerf())return rollback("Не удалось перенести приём iPerf3 на копию устройства.");
+        }
         if(auto stack=d.servicesStack()){
             for(auto raw:data["files"].toList()){
                 auto file=raw.toMap();
@@ -611,6 +662,7 @@ List Bridge::insert(const Map& doc,double dx,double dy){
         auto m=raw.toMap();int a=num(m,"a"),b=num(m,"b");
         int key=net_->link(remap[a],str(m,"pa"),remap[b],str(m,"pb"),str(m,"kind"),0,m["length"].toDouble(),flag(m,"fixed"));
         if(key<=0)return rollback(net_->error);
+        if(m.contains("physical")&&!net_->setPhysical(key,m["physical"].toMap()))return rollback(net_->error);
         if(flag(m,"cut"))net_->lineStatus(key,false);
     }
     commit(before);
@@ -619,8 +671,12 @@ List Bridge::insert(const Map& doc,double dx,double dy){
 }
 bool Bridge::configure(int id,Map v){
     QString op=str(v,"op"),err;auto before=snapshot();auto d=net_->get(id);
-    static const QStringList actionCodes=QStringLiteral("apps config dot1q file firewall host ipv6 line module mpls name note port power protection protocol proxy radio route services snmp station switching title utility").split(' ');
+    static const QStringList actionCodes=QStringLiteral("apps config dot1q file firewall host iperf ipv6 line loopback module mpls name note port power protection protocol proxy radio route services snmp station switching title utility").split(' ');
     emit operation(actionCodes.contains(op)?"configure-"+op:QStringLiteral("configure"),id);
+    if(op=="physical"){
+        if(!net_->setPhysical(id,v))return failNet();
+        commit(before);return true;
+    }
     if(op=="line"){
         if(v.value("enabled").typeId()!=QMetaType::Bool)return fail("Укажите состояние линии.");
         if(!net_->lineStatus(id,flag(v,"enabled")))return failNet();
@@ -651,6 +707,7 @@ bool Bridge::configure(int id,Map v){
         if(d->host()&&d->host()->nic().link&&!d->host()->nic().radio&&flag(v,"enabled"))
             return fail("Отключите Ethernet-кабель ноутбука, прежде чем выбрать Wi-Fi.");
         const auto previous=d->radio.data(false);
+        const auto previousLog=d->radio.association;
         err=d->radio.set(v,d->type=="ap");
         if(!err.isEmpty())return fail(err);
         if(d->host()){
@@ -658,7 +715,13 @@ bool Bridge::configure(int id,Map v){
         }
         // A changed configuration is synchronized once by commit(). Only
         // an explicit retry of the same settings needs an extra refresh.
-        if(d->radio.data(false)==previous){net_->syncWireless();recache();emit changed();}
+        auto changedRadio=d->radio.data(false),oldRadio=previous;
+        if(changedRadio==previous){net_->syncWireless();recache();emit changed();}
+        else{
+            // A local MAC policy does not change SSID, carrier or credentials.
+            for(auto key:{"rtsThreshold","trustDscp"}){changedRadio.remove(key);oldRadio.remove(key);}
+            if(changedRadio==oldRadio){--d->radio.generation;d->radio.association=previousLog;}
+        }
     }else if(op=="file"&&d->servicesStack()){
         auto& disk=d->servicesStack()->disk;
         auto name=str(v,"name").toStdString();
@@ -683,6 +746,7 @@ bool Bridge::configure(int id,Map v){
     else if(op=="mpls")err=d->configureProvider(v);
     else if(op=="snmp")err=d->setMonitoring(v);
     else if(op=="apps")err=d->configureApps(v);
+    else if(op=="iperf")err=d->speedAction(v);
     else if(op=="ipv6")err=d->configure6(v);
     else if(op=="firewall")err=d->setScreen(v);
     else if(op=="station")err=d->stationAction(v);
@@ -697,18 +761,47 @@ bool Bridge::configure(int id,Map v){
         doc["devices"]=list;
         if(!replace(doc))return false;
         d=net_->get(id);
+    }else if(op=="loopback"&&d->router()){
+        int number=num(v,"number",-1);
+        if(d->router()->loopbackPort(number)<0)return fail("Укажите номер Loopback от 0 до 65535. На маршрутизаторе может быть до 128 интерфейсов.");
+        net_->linksChanged(id);
+    }else if(op=="wanLease"&&d->router()){
+        int i=portIndex(*d->node,str(v,"port").toStdString());
+        if(!d->router()->wan.count(i))return fail("Включите получение адреса по DHCP на выбранном порту.");
+        if(!d->router()->leaseAction(i,flag(v,"renew")))return fail("Проверьте кабель и состояние порта.");
+        refresh();return true;
     }else if(op=="port"&&d->cli){
         int index=portIndex(*d->node,str(v,"port").toStdString());if(index<0)return fail("Выберите порт.");
         auto p=d->node->ports[index].get();
         if(auto r=d->router()){
             auto ip=str(v,"ip"),helper=str(v,"helper");int prefix=num(v,"prefix",-1);
+            auto& inGre=r->ifaces[index];
+            bool client=flag(v,"dhcp");
+            int distance=num(v,"leaseDistance",inGre.leaseDistance);
+            if(client){
+                if(!r->wanPort(index))return fail("Для DHCP нужен порт Ethernet в общей таблице или подынтерфейс с тегом VLAN.");
+                if(distance<1||distance>254)return fail("Задайте дистанцию маршрута DHCP от 1 до 254.");
+                if(!helper.isEmpty()||flag(v,"trustCircuit"))return fail("Выберите либо клиента DHCP, либо пересылку запросов.");
+                ip.clear();prefix=24;
+            }
+            if(inGre.gre&&(address(ip)!=inGre.ip||(inGre.ip.v&&prefix!=inGre.prefixLen)))
+                return fail("Измените адрес в разделе «VPN · туннели площадок».");
+            if(r->ifaces[index].loopback&&(prefix!=32||!helper.isEmpty()||num(v,"nat")))
+                return fail("Для Loopback нужна маска /32 без NAT и DHCP Relay.");
             if(prefix<1||prefix>32)return fail("Префикс должен быть от 1 до 32.");
-            if(!ip.isEmpty()&&!fieldError(ip,prefix).isEmpty())return fail(fieldError(ip,prefix));
+            if(!ip.isEmpty()&&!ipv4FieldError(ip,prefix).isEmpty())return fail(ipv4FieldError(ip,prefix));
             if(!r->ifaces[index].vrf.empty()&&(!helper.isEmpty()||num(v,"nat")))return fail("Для интерфейса в VRF не включайте NAT или пересылку DHCP.");
-            if(!helper.isEmpty()&&!fieldError(helper,32).isEmpty())return fail("Проверьте адрес DHCP-сервера.");
+            if(!helper.isEmpty()&&!ipv4FieldError(helper,32).isEmpty())return fail("Проверьте адрес DHCP-сервера.");
             for(auto& in:r->ifaces)if(&in!=&r->ifaces[index]&&in.vrf==r->ifaces[index].vrf&&!in.ip.isZero()&&!ip.isEmpty()&&
                !((in.ip.v^address(ip).v)&maskBits(std::min(prefix,in.prefixLen))))return fail("Сеть пересекается с сетью другого интерфейса.");
-            r->setIp(index,address(ip),ip.isEmpty()?0:prefix);r->ifaces[index].helper=address(helper);
+            if(flag(v,"trustCircuit")&&(r->ifaces[index].loopback||!r->ifaces[index].vrf.empty()))
+                return fail("Для опции 82 выберите физический порт или подынтерфейс в общей таблице.");
+            r->ifaces[index].helper=address(helper);
+            if(client){
+                inGre.leaseDistance=distance;
+                if(!r->useDhcp(index))return fail("Не удалось включить клиента DHCP на выбранном порту.");
+            }else r->setIp(index,address(ip),ip.isEmpty()?0:prefix);
+            if(v.contains("trustCircuit"))r->ifaces[index].relayTrusted=flag(v,"trustCircuit");
             r->natInside.erase(index);r->natOutside.erase(index);
             if(num(v,"nat")==1)r->natInside.insert(index);else if(num(v,"nat")==2)r->natOutside.insert(index);
         }else if(auto sw=d->sw()){
@@ -740,6 +833,7 @@ bool Bridge::configure(int id,Map v){
                 int group=mode.isEmpty()?0:num(v,"group",-1);
                 if(!mode.isEmpty()&&(group<1||group>64))return fail("Укажите группу EtherChannel от 1 до 64.");
                 cfg.group=uint16_t(group);cfg.channelMode=mode.toStdString();
+                if(!SwitchL2::ieee(cfg.channelMode)){cfg.lacpPriority=32768;cfg.lacpFast=false;}
             }
             if(v.contains("storm")){
                 int limit=num(v,"storm",-1);
@@ -757,8 +851,10 @@ bool Bridge::configure(int id,Map v){
                 sw->vlanCreate(vlan);
             }
             sw->setPortConfig(p,cfg);
+            if(sw->faults.count(p)&&!flag(v,"up"))sw->resetGuard(p); // explicit administrative shutdown
         }
-        bool linkChange=p->up!=flag(v,"up");p->up=flag(v,"up");net_->linksChanged(id);
+        const bool enabled=flag(v,"up")&&(!d->sw()||!d->sw()->faults.count(p));
+        bool linkChange=p->up!=enabled;p->up=enabled;net_->linksChanged(id);
         if(linkChange&&p->link)net_->peerChanged(id,p->link);
     }else if(op=="route"&&d->router()){
         int prefix=num(v,"prefix",-1),distance=num(v,"distance",1);
@@ -773,8 +869,14 @@ bool Bridge::configure(int id,Map v){
     commit(before);emit tick();return true;
 }
 
+void Bridge::resetPacing(){
+    bool lag=catchingUp();
+    pumpDebt=0;lagSlices=0;
+    progressMark=net_->engine.now();stepMark=net_->engine.steps();
+    if(lag)emit workloadChanged();
+}
 void Bridge::play(bool on,double factor){
-    playing=on;rate=qBound(0.01,factor,100.0);elapsed.restart();emit playback();
+    playing=on;rate=qBound(0.01,factor,100.0);resetPacing();elapsed.restart();emit playback();
 }
 void Bridge::refresh(){
     if(signalsPending){emit traffic();signalsPending=false;}
@@ -791,15 +893,21 @@ QByteArray Bridge::dynamicState()const{
     for(auto& [id,d]:net_->devices)if(auto h=d.host()){
         for(int i=0;i<h->adapterCount();++i)current.append(reinterpret_cast<const char*>(&h->adapter(i).ip.v),4);
     }
+    for(auto& [_,d]:net_->devices)if(auto r=d.router())for(auto& [i,lease]:r->wan){
+        current.append(reinterpret_cast<const char*>(&r->ifaces[i].ip.v),4);
+        current.append(char(lease.client.state));
+    }
     for(auto& [_,d]:net_->devices)if(d.ipv6)for(auto& [i,p]:d.ipv6->ports){
-        current.append(char(i));
-        for(auto& a:p.addresses)if(!a.ip.local()&&a.ready())current.append(reinterpret_cast<const char*>(a.ip.b.data()),16);
+        current.append(char(i));current.append(char(p.online));current.append(char(!p.link().empty()));
+        for(auto& a:p.addresses)if(!a.ip.local()&&a.ready()){
+            current.append(char(a.state));current.append(reinterpret_cast<const char*>(a.ip.b.data()),16);
+        }
         current.append(char(255));
     }
     for(auto& [_,d]:net_->devices)if(d.radio.enabled)current+=d.radio.state.toUtf8()+';';
     for(auto& [_,c]:net_->cables)for(auto p:c.link->end){
         auto sw=dynamic_cast<SwitchL2*>(p->owner);
-        current.append(!p->owner->carrier(*p)?char(0):sw?char(!sw->selected(p)?6:int(sw->stpState.at(p))+(sw->portCfg.at(p).mode==SwitchL2::PortMode::Trunk?8:0)):char(5));
+        current.append(!p->owner->carrier(*p)?char(0):sw?char(!sw->selected(p)?6:int(sw->overviewState(p))+(sw->portCfg.at(p).mode==SwitchL2::PortMode::Trunk?8:0)):char(5));
     }
     return current;
 }
@@ -837,9 +945,28 @@ void Bridge::pump(){
         }
         return;
     }
-    Ns span=Ns(std::min<qint64>(elapsedNs,150000000)*rate);
-    if(!net_->engine.runUntil(net_->engine.now()+span,12000)){
-        play(false,rate);emit problem("Симуляция приостановлена из-за высокой нагрузки. Уменьшите скорость или проверьте петли.");
+    // The real clock budgets rendering work only. Never skip events or set
+    // Engine::now to a wall-clock deadline while earlier events are queued.
+    auto& e=net_->engine;
+    const Ns until=e.now()+pumpDebt+Ns(std::min<qint64>(elapsedNs,150000000)*rate);
+    QElapsedTimer slice;slice.start();
+    bool caught=false;
+    for(int batch=0;batch<48;++batch){
+        if((caught=e.runUntil(until,256)))break;
+        if(slice.nsecsElapsed()>=6'000'000)break;
+    }
+    const bool lag=catchingUp();
+    // Bound catch-up after a burst. Prolonged overload slows the clock,
+    // instead of accumulating minutes of work while the user is editing.
+    pumpDebt=caught?0:std::min(until-e.now(),Ns(150*MS*rate));
+    lagSlices=caught?0:std::min(3u,lagSlices+1);
+    if(lag!=catchingUp())emit workloadChanged();
+    if(caught||e.now()-progressMark>=10*US){
+        progressMark=e.now();stepMark=e.steps();
+    }
+    if(e.steps()-stepMark>=1'000'000||e.queued()>300'000){
+        play(false,rate);
+        emit problem("Очередь событий растёт слишком быстро. Проверьте петли между коммутаторами и повторите передачу.");
     }
     if(net_->engine.now()-lastUi>=Ns(100*MS*rate)||signalsPending){
         lastUi=net_->engine.now();refresh();
@@ -864,40 +991,124 @@ void Bridge::step(){
     refresh();
 }
 void Bridge::captureFilter(QString protocol,int wire){
+    bool changed=filterProtocol!=protocol||filterWire!=wire;
     filterProtocol=protocol;filterWire=wire;hold=0;
+    if(changed)emit traceFilterChanged();
+}
+// Endpoint selection is shared by the toolbar and a particular cable.
+// If the user selected ports, never silently send through some other NIC.
+namespace {
+struct ProbeTargets {
+    Ipv4 bound,target;
+    v6::Address target6;
+    int egress=-1;
+    bool four=false,six=false,wrongPort=false;
+    ProbeTargets(const Device* a,const Device* b,QString destination,QString source){
+        if(!a||!b||!a->host()||!b->host()||a==b||!a->node->powered)return;
+        auto src=a->host(),dst=b->host();
+        egress=source.isEmpty()?-1:src->adapterIndex(source.toStdString());
+        int port=destination.isEmpty()?-1:dst->adapterIndex(destination.toStdString());
+        if((!source.isEmpty()&&egress<0)||(!destination.isEmpty()&&port<0)){wrongPort=true;return;}
+        if(egress>=0)bound=src->adapter(egress).ip;
+        target=port>=0?dst->adapter(port).ip:src->peerAddress(*dst,bound);
+        four=(egress>=0?bound.v:src->targetFor().v)&&target.v&&src->owns(target)<0;
+        if(!a->ipv6||!b->ipv6)return;
+        auto& left=*a->ipv6;auto& right=*b->ipv6;
+        target6=left.peerAddress(right,port,egress);
+        if(!target6.empty()&&!left.primaryAddress(egress).empty()){
+            six=!left.owns(target6);
+            return;
+        }
+        // Unambiguous link-local scope: both jacks on the selected wire.
+        if(egress>=0&&port>=0&&left.enabled(egress)&&right.enabled(port)&&
+           src->nic(egress).link&&src->nic(egress).link==dst->nic(port).link&&
+           left.online(egress)&&right.online(port)&&!left.ports.at(egress).link().empty()){
+            target6=right.ports.at(port).link();
+            six=!target6.empty()&&!left.owns(target6);
+        }
+    }
+};
+}
+List Bridge::probeFamilies(int from,int to,QString portName,QString sourcePort)const{
+    ProbeTargets endpoints(net_->get(from),net_->get(to),portName,sourcePort);
+    List options;
+    if(endpoints.four)options<<4;
+    if(endpoints.six)options<<6;
+    return options;
 }
 Map Bridge::probeStatus() const{
     auto a=net_->get(probeHost),b=net_->get(probePeer);
     if(!a||!b||!a->host()||!b->host()||probeIdent<0)return {};
+    Map info{{"source",probeHost},{"target",probePeer},{"ident",probeIdent},{"previousNs",qulonglong(previousEcho)}};
+    info["previousRttNs"]=qulonglong(previousRtt);
+    if(!probeTiming.empty())info["canInspectPath"]=record(num(probeTiming,"first"))!=nullptr;
+    // Keep an IPv6 sequence distinct from all IPv4 ping jobs and from
+    // exercises whose feedback is tied to one particular IPv4 identifier.
+    if(probeIdent>=65536){
+        info["family"]=6;
+        if(!a->ipv6||a->ipv6->ping.trace||a->ipv6->ping.seq!=probeIdent-65536){
+            info.insert({{"sent",1},{"received",0},{"running",false},{"reason","Проверка прервана. Отправьте ping ещё раз."}});
+            return info;
+        }
+        const auto& job=a->ipv6->ping;
+        auto elapsed=job.success?job.elapsed:0;
+        auto nd=job.success?std::min(job.nd,elapsed):0;
+        info.insert({{"ip",qs(job.destination.str())},{"sourceIp",job.source.empty()?QString():qs(job.source.str())},
+            {"egress",job.egress},{"sent",1},{"received",int(job.success)},{"running",job.waiting},
+            {"reason",job.success||job.waiting||job.lines.empty()?QString():qs(job.lines.back())},
+            {"rtt",double(elapsed)/MS},{"rttNs",qulonglong(elapsed)},{"ndNs",qulonglong(nd)},
+            {"echoNs",qulonglong(elapsed-nd)}});
+        if(job.success&&!probeTiming.empty())info["pathTiming"]=probeTiming;
+        return info;
+    }
     auto& jobs=a->host()->pings;
     auto it=jobs.find(uint16_t(probeIdent));
     if(it==jobs.end())return {};
     auto& job=it->second;
-    return {{"ip",ipText(job.dst)},{"source",probeHost},{"target",probePeer},{"ident",probeIdent},{"sent",job.sent},
-            {"received",job.received},{"running",job.running},{"rtt",double(job.rttSum)/MS},{"rttNs",qulonglong(job.rttSum)},
-            {"arpNs",qulonglong(job.arpSum)},{"echoNs",qulonglong(job.rttSum-job.arpSum)},{"previousNs",qulonglong(previousEcho)}};
+    info.insert({{"family",4},{"ip",ipText(job.dst)},{"sourceIp",ipText(job.source)},{"sent",job.sent},
+            {"received",job.received},{"running",job.running&&job.failure.empty()},{"reason",qs(job.failure)},
+            {"rtt",double(job.rttSum)/MS},{"rttNs",qulonglong(job.rttSum)},
+            {"arpNs",qulonglong(job.arpSum)},{"echoNs",qulonglong(job.rttSum-job.arpSum)}});
+    if(job.received&&!probeTiming.empty())info["pathTiming"]=probeTiming;
+    return info;
 }
-bool Bridge::probe(int from,int to,QString portName){
+bool Bridge::probe(int from,int to,QString portName,int family,QString sourcePort){
     auto a=net_->get(from),b=net_->get(to);
     if(!a||!b||!a->host()||!b->host()||a==b)return fail("Выберите два разных конечных узла.");
     if(!a->node->powered)return fail("Включите питание отправителя.");
-    auto destination=a->host()->peerAddress(*b->host());
-    if(!portName.isEmpty()){
-        int index=b->host()->adapterIndex(portName.toStdString());
-        if(index<0)return fail("Выберите установленную сетевую карту.");
-        destination=b->host()->adapter(index).ip;
-    }
-    if(!a->host()->targetFor().v||!destination.v)return fail("Задайте IPv4 обоим узлам или дождитесь ответа DHCP.");
-    if(a->host()->owns(destination)>=0)return fail("У этих узлов одинаковый IPv4. Задайте каждому свой адрес.");
+    ProbeTargets endpoints(a,b,portName,sourcePort);
+    if(endpoints.wrongPort)return fail("Выберите установленную сетевую карту.");
+    if(!family)family=endpoints.four?4:endpoints.six?6:0;
+    if(family!=4&&family!=6)return fail("У обоих устройств должна быть настроена одна версия IP. Проверьте адреса выбранных портов.");
     const auto previous=probeStatus();
-    previousEcho=(from==probeHost&&to==probePeer&&str(previous,"ip")==ipText(destination)&&num(previous,"received"))
-        ?previous.value("echoNs").toULongLong():0;
-    auto& jobs=a->host()->pings;
-    if(jobs.size()>=64)for(auto it=jobs.begin();it!=jobs.end()&&jobs.size()>=48;){
-        if(!it->second.running)it=jobs.erase(it);else ++it;
+    auto compare=[&](QString ip,QString source){
+        bool same=from==probeHost&&to==probePeer&&num(previous,"family")==family&&str(previous,"ip")==ip&&
+            str(previous,"sourceIp")==source&&num(previous,"received");
+        previousEcho=same?previous.value("echoNs").toULongLong():0;
+        previousRtt=same?previous.value("rttNs").toULongLong():0;
+    };
+    if(family==6){
+        if(!endpoints.six)return fail("Нужны два разных готовых IPv6. Проверьте адреса, подключение и завершение DAD.");
+        if(a->ipv6->ping.waiting)return fail("Дождитесь окончания предыдущей проверки IPv6.");
+        if(!a->ipv6->run(endpoints.target6,endpoints.egress))return fail("Проверьте порт IPv6 отправителя.");
+        auto& job=a->ipv6->ping;
+        compare(qs(job.destination.str()),qs(job.source.str()));
+        probeIdent=65536+job.seq;
+    }else{
+        auto destination=endpoints.target;
+        if(a->host()->owns(destination)>=0)return fail("У этих узлов одинаковый IPv4. Задайте каждому свой адрес.");
+        if(!endpoints.four)return fail("Задайте IPv4 обоим узлам или дождитесь ответа DHCP.");
+        auto& jobs=a->host()->pings;
+        if(jobs.size()>=64)for(auto it=jobs.begin();it!=jobs.end()&&jobs.size()>=48;){
+            if(!it->second.running)it=jobs.erase(it);else ++it;
+        }
+        auto ident=a->host()->nextIdent;
+        a->host()->ping(destination,1,32,false,128,endpoints.bound);
+        if(ident==a->host()->nextIdent)return fail("Дождитесь окончания предыдущей проверки.");
+        compare(ipText(destination),ipText(endpoints.bound.v?endpoints.bound:a->host()->sourceFor(destination)));
+        probeIdent=ident;
     }
-    probeHost=from;probePeer=to;probeIdent=a->host()->nextIdent;
-    a->host()->ping(destination,1);
+    probeHost=from;probePeer=to;probeBegan=net_->engine.now();probeTiming.clear();
     emit tick();
     return true;
 }
@@ -1007,18 +1218,26 @@ bool Bridge::open(QUrl url){
 bool Bridge::exportFile(QUrl url,int device,int wire){
     auto path=local(url);
     if(device>0)return write(extended(path,".txt"),config(device).toUtf8());
+    return writePcap(path,wire,false);
+}
+bool Bridge::exportShown(QUrl url){
+    return writePcap(local(url),filterWire,true);
+}
+bool Bridge::writePcap(QString path,int wire,bool shown){
     QByteArray bytes;QDataStream out(&bytes,QIODevice::WriteOnly);out.setByteOrder(QDataStream::LittleEndian);
     out<<quint32(0xa1b23c4d)<<quint16(2)<<quint16(4)<<quint32(0)<<quint32(0)<<quint32(65535)<<quint32(1);
     int packets=0;
-    for(const auto& record:records){
+    for(auto item:captureOrder){
+        const auto& record=*item;
         if(wire>0&&record.wire!=wire)continue;
+        if(shown&&((paced_&&!record.received)||!matches(record)))continue;
         auto size=quint32(record.bytes.size());
         out<<quint32(record.time/SEC)<<quint32(record.time%SEC)<<size<<size;
         out.writeRawData(reinterpret_cast<const char*>(record.bytes.data()),size);++packets;
     }
-    if(!packets)return fail("В журнале нет пакетов для этого кабеля.");
+    if(!packets)return fail(shown?"Нет кадров, подходящих под фильтр.":"В журнале нет пакетов для этого кабеля.");
     if(!write(extended(path,".pcap"),bytes))return false;
-    emit notice(QString("Экспортировано кадров: %1").arg(packets));return true;
+    emit notice(QString("В файл записано кадров — %1").arg(packets));return true;
 }
 namespace {
 Map bundledPreset(const QString& key){

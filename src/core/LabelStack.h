@@ -46,6 +46,46 @@ struct Packet {
         return {};
     }
 };
+// ICMPv4 length is in 32-bit words. RFC 4884 requires a minimum
+// 128-byte quoted area, followed by the RFC 4950 incoming label object.
+inline Bytes errorMessage(const Packet& frame,uint8_t type,uint8_t code,uint16_t mtu=0){
+    const auto count=frame.labels.size();
+    if(!count||count>maxStack||frame.payload.size()<20)return {};
+    Bytes data(8+128+8+4*count);
+    data[0]=type;data[1]=code;data[5]=32;wr16(data.data()+6,mtu);
+    std::copy_n(frame.payload.data(),std::min<size_t>(128,frame.payload.size()),data.data()+8);
+    auto ext=data.data()+136;ext[0]=0x20;
+    wr16(ext+4,uint16_t(4+4*count));ext[6]=1;ext[7]=1;
+    for(size_t i=0;i<count;i++){
+        const auto& l=frame.labels[i];
+        wr32(ext+8+4*i,(l.value<<12)|(uint32_t(l.tc)<<9)|(i+1==count?256:0)|l.ttl);
+    }
+    wr16(ext+2,ipChecksum(ext,data.size()-136));
+    wr16(data.data()+2,ipChecksum(data.data(),data.size()));
+    return data;
+}
+inline std::string quotedLabels(const uint8_t* p,size_t n){
+    if(n<148||(p[0]!=ICMP_TIME_EXCEEDED&&p[0]!=ICMP_DEST_UNREACH)||p[5]<32)return {};
+    size_t off=8+4*p[5];
+    if(off+12>n||p[off]>>4!=2||(rd16(p+off+2)&&ipChecksum(p+off,n-off)))return {};
+    for(off+=4;off+4<=n;){
+        size_t length=rd16(p+off);
+        if(length<4||length%4||off+length>n)return {};
+        if(p[off+2]==1&&p[off+3]==1){
+            if(length<8||length>4+4*maxStack)return {};
+            std::string result;
+            for(size_t j=4;j<length;j+=4){
+                auto entry=rd32(p+off+j);
+                if(bool(entry&256)!=(j+4==length))return {};
+                if(!result.empty())result+=", ";
+                result+=std::to_string(entry>>12)+" (TTL "+std::to_string(entry&255)+")";
+            }
+            return result;
+        }
+        off+=length;
+    }
+    return {};
+}
 struct Prefix {
     Ipv4 network;
     int length=0;
@@ -97,6 +137,22 @@ struct Table {
     // The dynamic label space is deliberately separate from static entries.
     std::map<Prefix,Route> learned;
     std::map<uint32_t,Binding> dynamic;
+    // LDP implicit-null is a downstream mapping, even though no transport
+    // shim is pushed. Keep its exact FEC and advertising next hop.
+    std::map<Prefix,Ipv4> php;
+    std::map<std::pair<std::string,Prefix>,Route> vpnRoutes;
+    std::map<uint32_t,Binding> vpnBindings;
+    uint32_t serviceCursor=24000;
+    bool reserved(uint32_t label)const{return labels.count(label)||vpnBindings.count(label);}
+    uint32_t allocateService(const std::string& table){
+        if(table.empty()||!instances.count(table))return 0;
+        for(auto& [key,v]:vpnBindings)if(v.vrf==table)return key;
+        while(reserved(serviceCursor)||dynamic.count(serviceCursor))
+            if(++serviceCursor>limit)serviceCursor=24000;
+        auto id=serviceCursor;if(++serviceCursor>limit)serviceCursor=24000;
+        vpnBindings.emplace(id,Binding{id,Binding::Deliver,{},0,table});
+        return id;
+    }
     bool known(const std::string& s)const{return s.empty()||instances.count(s);}
     bool add(const std::string& name){
         if(!nameOk(name)||(instances.size()>=64&&!instances.count(name)))return false;
@@ -109,13 +165,13 @@ struct Table {
         routes[key]=v;return true;
     }
     bool bind(const Binding& v){
-        if(!regular(v.input)||!known(v.vrf)||dynamic.count(v.input)||(labels.size()>=512&&!labels.count(v.input)))return false;
+        if(!regular(v.input)||!known(v.vrf)||vpnBindings.count(v.input)||dynamic.count(v.input)||(labels.size()>=512&&!labels.count(v.input)))return false;
         if(v.action==Binding::Deliver){if(v.next.v||v.output)return false;}
         else if(!hostIp(v.next)||!v.vrf.empty()||(v.action==Binding::Swap?(!regular(v.output)&&v.output!=0):v.output!=0))return false;
         labels[v.input]=v;return true;
     }
     void reset(){
-        learned.clear();dynamic.clear();
+        learned.clear();dynamic.clear();php.clear();vpnRoutes.clear();vpnBindings.clear();
         for(auto& [key,v]:labels)v.hits=0;
         for(auto& [key,v]:routes)v.hits=0;
     }

@@ -19,7 +19,7 @@ inline bool guarded(Router* r){
 }
 inline bool freshPort(Router* r,int i){
     auto& port=r->ifaces[i];
-    if(port.ip.v||port.parent>=0||port.helper.v||guarded(r)||!r->pools.empty())return false;
+    if(port.ip.v||r->wan.count(i)||port.leaseDistance!=254||port.parent>=0||port.helper.v||guarded(r)||!r->pools.empty())return false;
     for(auto& child:r->ifaces)if(child.parent==i)return false;
     return true;
 }
@@ -60,13 +60,15 @@ class Domains {
         }else if(!p->up)return result;
         else if(auto sw=d.sw()){
             if(!sw->selected(p))return result;
-            if(sw->stpEnabled&&sw->carrier(*p)&&sw->stpState[sw->logical(p)]!=StpPortState::Forwarding)return result;
+            auto allowed=[&](uint16_t vlan){
+                return !sw->carrier(*p)||sw->portState(sw->logical(p),vlan)==StpPortState::Forwarding;
+            };
             auto& cfg=sw->portCfg[p];
             if(cfg.mode==SwitchL2::PortMode::Access){
-                if(sw->vlans.count(cfg.accessVlan))result[0]={d.id,cfg.accessVlan};
+                if(sw->vlans.count(cfg.accessVlan)&&allowed(cfg.accessVlan))result[0]={d.id,cfg.accessVlan};
             }else{
                 for(auto& [vid,_]:sw->vlans){
-                    if(!cfg.trunkAllowed.empty()&&!cfg.trunkAllowed.count(vid))continue;
+                    if(!allowed(vid)||(!cfg.trunkAllowed.empty()&&!cfg.trunkAllowed.count(vid)))continue;
                     result[vid==cfg.nativeVlan?0:vid]={d.id,vid};
                 }
             }
@@ -77,7 +79,7 @@ public:
     std::map<End,Segment> segments;
     Domains(Network& net,bool allowMissing){
         for(auto& [_,line]:net.cables){
-            if(!line.link->signal||!line.link->authorized)continue;
+            if(!line.link->signal||!line.link->reach()||!line.link->authorized)continue;
             auto left=tags(*net.get(line.a),line.link->end[0],allowMissing);
             auto right=tags(*net.get(line.b),line.link->end[1],allowMissing);
             for(auto& [tag,e]:left)if(right.count(tag)){

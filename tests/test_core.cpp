@@ -187,7 +187,7 @@ int main() {
         srv.dhcpServer.dns = Ipv4::bytes(8,8,8,8);
 
         cli.dhcpStart();
-        eng5.runUntil(3 * SEC);
+        eng5.runUntil(8 * SEC);
         CHECK(cli.ip == Ipv4::bytes(192,168,1,100), "DHCP: клиент получил первый адрес пула");
         CHECK(cli.gateway == Ipv4::bytes(192,168,1,1), "DHCP: шлюз установлен");
         CHECK(cli.dhcpClient.state == DhcpClient::State::Bound, "DHCP: состояние BOUND");

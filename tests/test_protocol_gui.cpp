@@ -25,6 +25,58 @@ static void inspect(Bridge& b,QString kind){
     EXPECT(b.probe(1,2,""));b.advance(SEC);
     EXPECT(num(b.probeStatus(),"received")==1);
 }
+static void variance(){
+    Bridge b(nullptr,true);
+    EXPECT(b.openPreset("41-shares"));if(b.presetKey()!="41-shares")return;
+    b.advance(12*SEC);
+    auto info=[&](int id){return b.routingInfo(id,"eigrp");};
+    auto peers=[&](int id){return b.routingInfo(id,"eigrp",true)["neighbors"].toList();};
+    auto shares=[&](){
+        for(auto raw:b.routingInfo(3,"eigrp",true)["alternatives"].toList())
+            if(str(raw.toMap(),"prefix")=="10.43.2.0/24")return num(raw.toMap(),"shares");
+        return 0;
+    };
+    auto opts=Map{{"op","protocol"},{"kind","eigrp"},{"action","policy"},{"paths",6},{"variance",2},
+                  {"minimum",false},{"role",0},{"activeMinutes",0}};
+    auto timers=Map{{"op","protocol"},{"kind","eigrp"},{"action","port"},{"port","Gi0/1"},{"process",120},{"eiHello",2},{"eiHold",8}};
+    auto bad=[&](Map data,QString key,QVariant val){
+        auto old=b.snapshot();data[key]=val;EXPECT(!b.configure(3,data));EXPECT(b.snapshot()==old);
+    };
+    bad(opts,"paths",17);bad(opts,"variance",0);bad(opts,"variance",129);
+    bad(opts,"activeMinutes",-1);bad(opts,"role",3);
+    bad(timers,"eiHello",0);bad(timers,"eiHold","abc");
+    EXPECT(num(info(3),"variance")==3&&num(info(6),"role")==1&&shares()==3);
+    auto p=info(6)["ports"].toList().value(1).toMap();
+    EXPECT(num(p,"eiHello")==2&&num(p,"eiHold")==8);
+    bool branch=false;
+    for(auto peer:peers(4)){
+        auto n=peer.toMap();
+        if(str(n,"ip")=="10.43.5.2")branch=str(n,"note").contains("Филиал")&&num(n,"hold")<=8&&num(n,"rto")==200;
+    }
+    EXPECT(branch);
+    EXPECT(b.configure(3,opts));b.advance(SEC);
+    EXPECT(num(info(3),"paths")==6&&num(info(3),"activeMinutes")==0&&shares()==1);
+    opts["variance"]=3;opts["minimum"]=true;
+    EXPECT(b.configure(3,opts));b.advance(SEC);
+    EXPECT(shares()==1&&flag(info(3),"minimum"));
+    auto copy=b.snapshot();EXPECT(b.load(copy));b.advance(8*SEC);
+    EXPECT(copy==b.snapshot()&&shares()==1&&num(info(3),"activeMinutes")==0);
+    opts["minimum"]=false;EXPECT(b.configure(3,opts));b.advance(SEC);EXPECT(shares()==3);
+    opts["role"]=2;EXPECT(b.configure(6,opts));b.advance(SEC);
+    EXPECT(shares()==0&&num(info(6),"role")==2);
+    opts["role"]=1;EXPECT(b.configure(6,opts));b.advance(SEC);EXPECT(shares()==3);
+    timers["eiHold"]=1;EXPECT(b.configure(3,timers));b.advance(SEC);
+    bool warned=false;for(auto raw:b.diagnose()){
+        auto issue=raw.toMap();
+        if(str(issue,"protocol")=="eigrp"&&str(issue,"port")=="Gi0/1"&&num(issue,"id")==3)warned=true;
+    }
+    EXPECT(warned);
+    timers["eiHold"]=7;EXPECT(b.configure(3,timers));b.advance(10*SEC);
+    EXPECT(peers(3).size()==2&&shares()==3);
+    for(auto raw:b.diagnose())EXPECT(str(raw.toMap(),"protocol")!="eigrp");
+    EXPECT(b.configure(3,{{"op","protocol"},{"kind","eigrp"},{"action","stop"}}));b.advance(150*MS);
+    EXPECT(!num(info(3),"process")&&peers(3).isEmpty()&&peers(4).size()==1&&peers(5).size()==1);
+}
 static void ospfDetail(){
     Bridge b(nullptr,true);EXPECT(b.example(11));
     Map base{{"op","protocol"},{"kind","ospf"},{"action","port"},{"port","Gi0/1"},{"area",0},{"process",1},
@@ -85,6 +137,99 @@ static void ospfDetail(){
     EXPECT(!issue("типы области"));
     range["prefix"]="10.9.0.0/16";range["remove"]=true;EXPECT(b.configure(3,range));
     EXPECT(b.routingInfo(3,"ospf")["ranges"].toList().empty());
+}
+static void nssa(){
+    Bridge b(nullptr,true);EXPECT(b.openPreset("37-nssa"));b.advance(53*SEC);
+    auto snapshot=b.snapshot();
+    auto state=[&](){return b.routingInfo(4,"ospf")["nssa"].toMap()["10"].toMap();};
+    EXPECT(!state().empty()&&!flag(state(),"always")&&!flag(state(),"noSummary"));
+    Map update{{"kind","ospf"},{"op","protocol"},{"action","port"},{"port","Gi0/1"},{"process",1},{"rid","10.0.0.4"},
+               {"area",10},{"nssa",true},{"nssaDefault",1},{"translateAlways",true}};
+    EXPECT(b.configure(4,update));
+    EXPECT(flag(state(),"always")&&flag(state(),"defaultRoute"));
+    auto latest=b.snapshot();
+    EXPECT(b.load(latest));b.advance(52*SEC);
+    EXPECT(b.snapshot()==latest&&flag(state(),"always")&&flag(state(),"defaultRoute"));
+    EXPECT(flag(b.routingInfo(4,"ospf",true)["translators"].toList().value(0).toMap(),"active"));
+    auto db=b.routingInfo(4,"ospf-db/7/0/10");
+    EXPECT(num(db,"matched")==2&&num(db,"pages")==1&&db["areas"].toStringList()==QStringList({"0","10"}));
+    bool hello=false,lsa=false;
+    for(auto raw:b.events("OSPF",9)){
+        auto item=b.details(num(raw.toMap(),"serial"))["layers"].toList().value(2).toMap();
+        auto fields=str(item,"fields");
+        hello|=fields.contains("NSSA")&&fields.contains("N=1");
+        lsa|=fields.contains("P=1")&&fields.contains("10.255.0.5");
+    }
+    EXPECT(hello&&lsa);
+    for(Map bad:{Map{{"nssaDefault",3}},Map{{"stub",true}},Map{{"area",0}}}){
+        auto v=update;v.insert(bad);
+        EXPECT(!b.configure(4,v)&&b.snapshot()==latest);
+    }
+    update["stub"]=true;update["nssa"]=false;EXPECT(b.configure(4,update));
+    bool issue=false;
+    for(auto raw:b.diagnose())if(str(raw.toMap(),"title").contains("типы области"))issue=true;
+    EXPECT(issue&&state().empty());
+    EXPECT(b.load(snapshot));b.advance(52*SEC);
+    QString lines="en\nconf t\n";
+    for(int k=0;k<120;++k)lines+="ip route 192.0."+QString::number(k)+".0 255.255.255.0 10.62.0.10\n";
+    b.execute(5,lines+"router ospf 1\nredistribute static subnets\nend");
+    b.advance(12*SEC);
+    for(auto filter:{"7/0/10","5/0/0"}){
+        auto page=b.routingInfo(4,"ospf-db/"+QString(filter));
+        EXPECT(num(page,"matched")==121&&num(page,"pages")==2&&page["records"].toList().size()==96);
+        auto second=b.routingInfo(4,QString("ospf-db/")+filter[0]+"/999/"+(filter[0]=='7'?"10":"0"));
+        EXPECT(num(second,"page")==1&&second["records"].toList().size()==25);
+        QSet<QString> prefixes;
+        for(auto& d:{page,second})for(auto v:d["records"].toList())prefixes.insert(str(v.toMap(),"id"));
+        EXPECT(prefixes.size()==121);
+    }
+    for(QString filter:{"4","7/-1/10","8/0","7/0/4294967296","no/0","5/0/0/5","7/1.5"})EXPECT(b.routingInfo(4,"ospf-db/"+filter).isEmpty());
+}
+static void mp6(){
+    Bridge b(nullptr,true);
+    EXPECT(b.openPreset("38-mp6"));b.advance(7*SEC);
+    auto info=[&](int id,QString path="6/0"){return b.routingInfo(id,"bgp/"+path,true);};
+    auto change=[&](int id,Map edit){edit["op"]="protocol";edit["kind"]="bgp";return b.configure(id,edit);};
+    auto old=b.snapshot();
+    for(Map bad:{Map{{"mode","network"},{"ip","2001:db8:31::1"},{"prefix",64}},
+       Map{{"mode","network"},{"ip","fe80::"},{"prefix",10}},Map{{"mode","network"},{"ip","2001:db8::"},{"prefix",129}},
+       Map{{"mode","prefix-list"},{"name","PORTAL6"},{"remove",true}},Map{{"mode","prefix-list"},{"name","PORTAL6"},{"body","permit ::/0 le 129"}},
+       Map{{"mode","neighbor"},{"address","10.31.0.1"},{"asn","65061"},{"outList6","MISSING"}}}){
+        bad["ipv6"]=true;EXPECT(!change(4,bad)&&b.snapshot()==old);
+    }
+    EXPECT(change(3,{{"mode","network"},{"ipv6",true},{"ip","2001:db8:240::"},{"prefix",56}}));b.advance(SEC);
+    EXPECT(!flag(info(3)["networks6"].toList().value(1).toMap(),"active"));
+    bool issue=false;
+    for(auto raw:b.diagnose())if(str(raw.toMap(),"title").contains("2001:db8:240::/56"))issue=true;
+    EXPECT(issue);
+    EXPECT(change(3,{{"mode","network"},{"ipv6",true},{"ip","2001:db8:240::"},{"prefix",56},{"remove",true}}));
+    EXPECT(b.snapshot()==old);
+    b.execute(3,"show bgp ipv6 unicast summary\nshow ipv6 route bgp\nshow bgp ipv6 unicast");
+    EXPECT(b.output(3).contains("BGP IPv6 unicast")&&b.output(3).contains("B  2001:db8:62::/64")&&b.output(3).contains("2001:db8:31::2"));
+    b.execute(4,"enable\nconf t\nipv6 prefix-list PORTAL6 seq 20 permit 2001:db8:8000::/36 le 64\nend\nshow ipv6 prefix-list");
+    EXPECT(b.output(4).contains("permit 2001:db8:8000::/36 le 64"));
+    QString statics="enable\nconf t\n",announcements="router bgp 65062\naddress-family ipv6 unicast\n";
+    for(int i=0;i<36;i++){
+        auto subnet="2001:db8:"+QString::number(0x8000+i,16)+"::/64";
+        statics+="ipv6 route "+subnet+" Gi0/1 2001:db8:62::10\n";
+        announcements+="network "+subnet+"\n";
+    }
+    b.execute(5,statics+announcements+"exit-address-family\nend");b.advance(6*SEC);
+    auto first=info(3),last=info(3,"6/999");
+    if(num(first,"total6")!=37)std::cerr<<"mp6 "<<num(first,"total6")<<" "<<b.output(5).right(350).toStdString()<<"\n";
+    EXPECT(num(first,"total6")==37&&num(first,"pages")==3&&first["paths6"].toList().size()==16);
+    EXPECT(num(last,"page")==2&&last["paths6"].toList().size()==5);
+    EXPECT(num(info(3,"4/0"),"pages")==1&&info(3,"4/0")["paths"].toList().size()==1);
+    QSet<QString> prefixes;
+    for(auto page:{first,info(3,"6/1"),last})for(auto v:page["paths6"].toList())prefixes.insert(str(v.toMap(),"network"));
+    EXPECT(prefixes.size()==37&&prefixes.contains("2001:db8:8023::/64"));
+    for(QString filter:{"6/","6/-1","7/1","4/1/1","4/no"})EXPECT(info(3,filter).isEmpty());
+    auto copy=b.snapshot();EXPECT(b.load(copy));b.advance(9*SEC);
+    EXPECT(copy==b.snapshot()&&num(info(3),"total6")==37&&num(info(3),"total")==1);
+    EXPECT(change(3,{{"mode","neighbor"},{"address","10.31.0.2"},{"asn","65061"},{"ipv6",false}}));b.advance(18*SEC);
+    issue=false;
+    for(auto d:b.diagnose())if(str(d.toMap(),"title").contains("IPv6 не согласован"))issue=true;
+    EXPECT(issue&&num(info(3),"total6")==0&&num(info(3),"total")==1);
 }
 static void check(QString kind){
     Bridge b(nullptr,true);
@@ -199,17 +344,26 @@ static void access(){
     b.undo(false);EXPECT(b.snapshot()==before);
     Map extra{{"protocol","udp"},{"permit",true},{"source","10.20.0.9/24"},{"destination","10.30.0.0 0.0.0.255"},
               {"dportOp",4},{"dport","53"},{"dportEnd","69"},{"order","15"},{"log",true}};
-    EXPECT(apply("save",extra));
+    extra["dscp"]="AF41";
+    EXPECT(apply("save",extra)&&str(rule(1),"dscp")=="af41");
+    auto test=echo;test.insert({{"protocol","udp"},{"dport","53"},{"sport","50000"},{"dscp","34"}});
+    EXPECT(num(b.accessInfo(3,name,test),"sequence")==15);
+    test["dscp"]="EF";EXPECT(num(b.accessInfo(3,name,test),"sequence")==20);
+    test["dscp"]="64";EXPECT(b.accessInfo(3,name,test).contains("error"));
     EXPECT(str(rule(1),"source")=="10.20.0.0/24"&&str(rule(1),"destination")=="10.30.0.0/24");
     auto saved=b.snapshot();
     EXPECT(!apply("save",extra));
-    for(auto item:{Map{{"dportEnd","23"}},Map{{"source","10.0.0.1/33"}},Map{{"order","xx"}},Map{{"destination","10.0.1.1 nope"}}}){
+    for(auto item:{Map{{"dscp","64"}},Map{{"dscp","precedence 8"}},Map{{"dscp","AF50"}},Map{{"dportEnd","23"}},Map{{"source","10.0.0.1/33"}},Map{{"order","xx"}},Map{{"destination","10.0.1.1 nope"}}}){
         auto bad=extra;bad["order"]=11;bad.insert(item);
         EXPECT(!apply("save",bad)&&b.snapshot()==saved);
     }
     EXPECT(b.load(saved));EXPECT(b.snapshot()==saved);
     EXPECT(apply("delete",{{"sequence",15},{"before",rule(1)["text"]}}));
     EXPECT(!b.grade().contains(false));
+    extra["dscp"]="precedence 4";EXPECT(apply("save",extra));
+    EXPECT(str(rule(1),"dscp")=="precedence 4");
+    test["dscp"]="AF43";EXPECT(num(b.accessInfo(3,name,test),"sequence")==15);
+    EXPECT(apply("delete",{{"sequence",15},{"before",rule(1)["text"]}}));
     name="OTHER";
     EXPECT(apply("create",{{"extended",false}}));
     EXPECT(!apply("bind",port));
@@ -250,6 +404,12 @@ static void dhcp(){
     EXPECT(b.dhcpInfo(5)["excluded"].toList().size()==2);
     b.undo(false);EXPECT(b.snapshot()==before);
     b.undo(true);EXPECT(b.snapshot()==saved);
+    b.advance(3*SEC);
+    for(int id:{1,2}){
+        auto checking=b.info(id)["ports"].toList().value(0).toMap();
+        EXPECT(num(checking,"dhcpStage")==3&&num(checking,"probes")>=1&&num(checking,"probes")<=3);
+        EXPECT(!flag(checking,"bound")&&str(checking,"ip").isEmpty());
+    }
     b.advance(5*SEC);
     auto list=live();
     EXPECT(num(list,"bound")==2&&num(list,"free")==249&&num(list,"total")==251);
@@ -273,7 +433,7 @@ static void dhcp(){
     EXPECT(num(b.dhcpInfo(5),"minutes")==60);
     EXPECT(b.commandList(1,"ipconfig /release").first().toMap()["insert"]=="ipconfig /release ");
     b.execute(1,"ipconfig /release");b.advance(SEC);EXPECT(num(live(),"bound")==1);
-    EXPECT(!b.events("DHCP",0).empty());b.execute(1,"ipconfig /renew");b.advance(SEC);EXPECT(num(live(),"bound")==2);
+    EXPECT(!b.events("DHCP",0).empty());b.execute(1,"ipconfig /renew");b.advance(8*SEC);EXPECT(num(live(),"bound")==2);
     EXPECT(b.info(1)["ports"].toList().at(0).toMap()["leaseExpiry"].toDouble()<3610);
     auto doc=b.snapshot();EXPECT(b.load(doc));EXPECT(b.snapshot()==doc);EXPECT(!b.grade().contains(false));
     vals["name"]="OTHER";EXPECT(!action("add",vals));EXPECT(b.snapshot()==doc); // overlap
@@ -305,11 +465,81 @@ static void dhcp(){
     EXPECT(num(suggestion(),"free")==250&&str(suggestion(),"first")=="10.44.0.4");
     EXPECT(automatic(suggestion()));EXPECT(b.dhcpInfo(5)["excluded"].toList().size()==2); // .2 and .3 merged
 }
+static void gre(){
+    Bridge b(nullptr,true);
+    EXPECT(b.openPreset("08-sites"));if(b.presetKey()!="08-sites")return;
+    b.advance(SEC);
+    for(int id:{3,5})
+        EXPECT(b.configure(id,{{"op","protocol"},{"kind","tunnel"},{"id",1},{"remove",true}}));
+    // Include a powered-off address plan and a less-specific route in the
+    // automatic allocation. Neither may be reused for a suggested /30.
+    auto guest=b.add("pc",122,32);
+    EXPECT(guest>0&&b.configure(guest,{{"op","host"},{"dhcp",false},{"ip","10.255.255.250"},{"prefix",28}}));
+    EXPECT(b.configure(guest,{{"op","power"},{"on",false}}));
+    b.execute(3,"enable\nconf t\nip route 10.255.255.224 255.255.255.240 192.0.2.1\nend");
+    auto before=b.snapshot();
+    auto data=b.tunnelSuggestion(3,5,true);
+    EXPECT(!data.contains("reason")&&b.snapshot()==before);
+    EXPECT(str(data,"source")=="192.0.2.11"&&str(data,"endpoint")=="198.51.100.11");
+    EXPECT(str(data,"local")=="10.255.255.221/30"&&str(data,"remote")=="10.255.255.222/30");
+    data.insert({{"op","protocol"},{"kind","tunnel"},{"protocol","gre"},{"routed",true},{"id",1},{"keepalive",1},
+                 {"mtu",1390},{"checks",4},{"outerDscp","af21"},{"mirror",true},{"peerId",5}});
+    auto bad=[&](QString k,QVariant v){
+        auto copy=data;copy[k]=v;
+        EXPECT(!b.configure(3,copy));EXPECT(b.snapshot()==before);
+    };
+    bad("checks",0);bad("checks",256);bad("remote","10.255.255.220/30");bad("remote","10.8.8.1/30");
+    bad("local","10.255.255.222/30");bad("protocol","ipsec");bad("outerDscp","af66");
+    EXPECT(b.configure(3,data));b.advance(5*SEC);
+    auto info=[&](int i){return b.info(i)["tunnels"].toMap()["profiles"].toList().value(0).toMap();};
+    auto verify=[&](){
+        for(int i:{3,5}){
+            auto t=info(i);
+            EXPECT(flag(t,"routed")&&flag(t,"ready")&&flag(t,"line")&&flag(t,"admin"));
+            EXPECT(str(t,"outerDscp")=="af21"&&num(t,"checks")==4);
+            EXPECT(num(t,"returned")>=2&&!num(t,"outages"));
+            bool found=false;
+            for(auto raw:b.info(i)["ports"].toList()){
+                auto p=raw.toMap();if(str(p,"name")!="Tunnel1")continue;
+                found=true;EXPECT(num(p,"gre")==1&&str(p,"mac").isEmpty()&&num(p,"prefix")==30);
+                EXPECT(str(p,"ip")==str(t,"local").section('/',0,0));
+            }
+            EXPECT(found);
+        }
+    };
+    auto saved=b.snapshot();
+    verify();
+    EXPECT(b.connectPorts(3,"Tunnel1",5,"Tunnel1","auto",10)<0);
+    EXPECT(!b.configure(3,{{"op","port"},{"port","Tunnel1"},{"up",true},{"ip","10.255.0.1"},{"prefix",24}}));
+    EXPECT(b.snapshot()==saved);
+    b.undo(false);EXPECT(b.snapshot()==before);
+    b.undo(true);b.advance(4*SEC);EXPECT(saved==b.snapshot());verify();
+    auto next=b.tunnelSuggestion(3,5,true);
+    EXPECT(num(next,"pair")==2&&str(next,"local")=="10.255.255.217/30");
+    EXPECT(b.load(saved));b.advance(4*SEC);EXPECT(b.snapshot()==saved);verify();
+    b.execute(3,"enable\nconf t\nip route 10.38.2.0 255.255.255.0 10.255.255.222\nend");
+    b.execute(5,"enable\nconf t\nip route 10.38.1.0 255.255.255.0 10.255.255.221\nend");
+    b.advance(2*SEC);EXPECT(b.probe(1,2));b.advance(SEC);
+    EXPECT(num(b.probeStatus(),"received")==1);
+    auto copy=info(3);copy.insert({{"op","protocol"},{"kind","tunnel"},{"checks",1},{"outerDscp","0"}});
+    EXPECT(b.configure(3,copy));b.advance(2*SEC);
+    EXPECT(str(info(3),"outerDscp")=="default"&&num(info(3),"checks")==1);
+    EXPECT(b.configure(5,{{"op","protocol"},{"kind","tunnel"},{"id",1},{"remove",true}}));
+    b.advance(3*SEC);EXPECT(!flag(info(3),"line")&&num(info(3),"outages")==1);
+    auto savedDown=b.snapshot();EXPECT(b.load(savedDown));b.advance(3*SEC);EXPECT(!flag(info(3),"line"));
+    EXPECT(b.openPreset("48-gre"));b.advance(14*SEC);
+    auto dual=b.snapshot();EXPECT(b.load(dual));b.advance(10*SEC);
+    EXPECT(b.snapshot()==dual&&num(b.ipv6Info(3)["ospf"].toMap(),"full")==2);
+    EXPECT(b.tunnelSuggestion(3,6,true).contains("reason")); // two distinct external paths
+    EXPECT(b.probe(1,2));b.advance(SEC);EXPECT(num(b.probeStatus(),"received")==1);
+}
+#include "ProviderGui.inc"
 int main(int argc,char** argv){
     QCoreApplication app(argc,argv);
-    dhcp();
+    gre();dhcp();provider();
     access();
-    ospfDetail();
+    ospfDetail();nssa();mp6();
+    variance();
     for(QString k:{"eigrp","ospf","rip"})check(k);
     std::cout<<checks<<" checks, "<<failures<<" failures\n";
     return failures?1:0;

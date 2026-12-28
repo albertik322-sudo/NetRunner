@@ -41,7 +41,7 @@ Map Bridge::arpWalk(bool remote) const {
         n.engine.runUntil(n.engine.now()+SEC);
     }
     const auto neighbor=host->arpCache.find(address(firstHop));
-    QString known=neighbor==host->arpCache.end()?QString():qs(neighbor->second.mac.str());
+    QString known=neighbor==host->arpCache.end()||(host->eng&&!neighbor->second.alive(host->eng->now()))?QString():qs(neighbor->second.mac.str());
     return {{"frames",rows},{"mac",known},{"destination",dest},{"neighbor",firstHop}};
 }
 
@@ -71,7 +71,8 @@ Map Bridge::arpPractice(bool again){
     int ident=probeIdent;
     advance(160*MS);
     List rows;
-    for(const auto& record:records){
+    for(auto item:captureOrder){
+        const auto& record=*item;
         if(record.serial<=start||!record.received)continue;
         bool forward=record.a==1&&record.b==2;
         if(!forward&&!(record.a==2&&record.b==1))continue;

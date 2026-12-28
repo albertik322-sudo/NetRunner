@@ -26,6 +26,35 @@ cli.add({"interface","range","<порты>","<конец>","<порт>"},"диа
 cli.add({"interface","port-channel","<группа>"},"общие настройки участников",range,false,configs);
 cli.add({"show","etherchannel","summary"},"состояние агрегированных портов",[&sw](Args&,Cli&){return sw.etherSummary();});
 cli.add({"show","lacp","neighbor"},"соседи LACP",[&sw](Args&,Cli&){return sw.etherSummary(true);});
+cli.add({"show","lacp","internal"},"состояние участников и таймеры",[&sw](Args&,Cli&){return sw.channelDetail(true);});
+cli.add({"show","lacp","counters"},"отправленные и принятые LACPDU",[&sw](Args&,Cli&){return sw.channelDetail(true,true);});
+cli.add({"show","pagp","neighbor"},"соседи PAgP",[&sw](Args&,Cli&){return sw.channelDetail(false);});
+cli.add({"show","pagp","counters"},"счётчики PAgP",[&sw](Args&,Cli&){return sw.channelDetail(false,true);});
+auto systemPriority=[&sw](Args& a,Cli&)->std::string{
+    int priority=a[0]=="no"?32768:integer(a.back(),1,65535);
+    if(priority<1)return invalid;
+    sw.setSystemPriority(uint16_t(priority));return {};
+};
+cli.add({"lacp","system-priority","<1-65535>"},"приоритет системы LACP",systemPriority,false,configs);
+cli.add({"lacp","system-priority"},"сброс приоритета системы через no",systemPriority,true,configs);
+auto limit=[&sw](Args& a,Cli& c)->std::string{
+    if(c.range.empty())return "% Выберите interface port-channel <номер>.\n";
+    auto group=sw.portCfg.at(sw.ports.at(c.range.front()).get()).group;
+    for(int i:c.range){
+        auto& cfg=sw.portCfg.at(sw.ports.at(i).get());
+        if(!group||cfg.group!=group||!SwitchL2::ieee(cfg.channelMode))return "% Выберите одну группу LACP.\n";
+    }
+    bool remove=a[0]=="no",low=a[remove?1:0]=="port-channel";
+    int n=remove?(low?1:8):integer(a.back(),1,8);
+    if(n<1)return invalid;
+    unsigned least=low?unsigned(n):sw.minimum(group),most=low?sw.maximum(group):unsigned(n);
+    if(least>most)return "% Минимум активных портов превышает максимум.\n";
+    sw.setLimits(group,least,most);return {};
+};
+cli.add({"port-channel","min-links","<1-8>"},"минимум линий для включения канала",limit,false,onlyIf);
+cli.add({"port-channel","min-links"},"сброс минимума через no",limit,true,onlyIf);
+cli.add({"lacp","max-bundle","<1-8>"},"число активных линий, остальные в резерве",limit,false,onlyIf);
+cli.add({"lacp","max-bundle"},"сброс максимума через no",limit,true,onlyIf);
 cli.add({"show","storm-control"},"ограничение широковещательного трафика",[&sw](Args&,Cli&){
     std::string s="Порт    Кадров/с   Отброшено\n";
     for(auto& p:sw.ports)if(auto pps=sw.portCfg[p.get()].stormPps)
@@ -78,6 +107,16 @@ auto port=[&sw](Args& a,Cli& c)->std::string{
                 int group=integer(a[1],1,64);if(group<1)return invalid;
                 cfg.group=uint16_t(group);cfg.channelMode=val;
             }
+            if(!SwitchL2::ieee(cfg.channelMode)){cfg.lacpFast=false;cfg.lacpPriority=32768;}
+        }else if(head=="lacp"){
+            if(!cfg.group||!SwitchL2::ieee(cfg.channelMode))return "% Сначала выберите группу LACP.\n";
+            if(a[no?2:1]=="rate"){
+                if(!no&&val!="fast"&&val!="normal")return invalid;
+                cfg.lacpFast=!no&&val=="fast";
+            }else{
+                int priority=no?32768:integer(val,1,65535);if(priority<1)return invalid;
+                cfg.lacpPriority=uint16_t(priority);
+            }
         }else if(head=="storm-control"){
             int pps=no?0:integer(val,1,10000000);if(pps<0)return invalid;
             cfg.stormPps=uint32_t(pps);
@@ -122,6 +161,10 @@ auto port=[&sw](Args& a,Cli& c)->std::string{
     return {};
 };
 cli.add({"channel-group","<1-64>","mode","<режим>"},"LACP active/passive, PAgP desirable/auto или on",port,false,onlyIf);
+cli.add({"lacp","rate","<fast|normal>"},"как часто сосед должен передавать LACPDU",port,false,onlyIf);
+cli.add({"lacp","rate"},"сброс таймера через no",port,true,onlyIf);
+cli.add({"lacp","port-priority","<1-65535>"},"приоритет выбора линии LACP",port,false,onlyIf);
+cli.add({"lacp","port-priority"},"сброс приоритета через no",port,true,onlyIf);
 auto removeChannel=[port](Args& a,Cli& c)->std::string{
     if(a.front()!="no")return "% Укажите mode active, passive, desirable, auto или on.\n";
     return port(a,c);

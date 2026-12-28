@@ -24,9 +24,9 @@ QtObject {
     property int pingId:-1
     property string conversation:""
     readonly property var feedback:{
-        if(!active||!open||app.award.complete||!step.options||(!starting&&!["ping","web"].includes(step.action))||app.pane!=="lab"&&app.pane!=="device"&&app.pane!=="wire")return null
+        if(!active||!open||app.award.complete||!step.options||(!starting&&!["ping","web"].includes(step.action)&&step.options.check!=="reserve")||app.pane!=="lab"&&app.pane!=="device"&&app.pane!=="wire")return null
         let tick=app.revision
-        if(step.action==="ping"||step.options.check==="web"||step.options.check==="badDns"||step.options.check==="lease"||step.options.check==="wifi")tick+=app.heartbeat
+        if(step.action==="ping"||step.options.check==="web"||step.options.check==="badDns"||step.options.check==="lease"||step.options.check==="wifi"||step.options.check==="reserve")tick+=app.heartbeat
         return Steps.status(step,sim.practiceId,sim,tried===index,pingId)
     }
     function probe(from,to){

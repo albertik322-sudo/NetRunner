@@ -1,0 +1,59 @@
+{
+    "cables": [
+        {
+            "a": 1,
+            "b": 2,
+            "id": 3,
+            "kind": "cross",
+            "length": 100,
+            "pa": "eth0",
+            "pb": "eth0",
+            "physical": {
+                "berExponent": 0,
+                "checkReach": true,
+                "duplex": 1,
+                "queueLimit": 128,
+                "speedMbps": 100
+            }
+        }
+    ],
+    "devices": [
+        {
+            "dhcp": false,
+            "dns": "",
+            "gateway": "",
+            "id": 1,
+            "ip": "192.0.2.10",
+            "modules": 0,
+            "name": "Клиент",
+            "power": true,
+            "prefix": 24,
+            "services": {},
+            "type": "pc",
+            "x": -225,
+            "y": 0
+        },
+        {
+            "dhcp": false,
+            "dns": "",
+            "gateway": "",
+            "id": 2,
+            "ip": "192.0.2.20",
+            "iperf": true,
+            "modules": 0,
+            "name": "Приёмник",
+            "power": true,
+            "prefix": 24,
+            "services": {},
+            "type": "server",
+            "x": 225,
+            "y": 0
+        }
+    ],
+    "format": "nettracer",
+    "lesson": {},
+    "notes": [],
+    "title": "Когда оба порта говорят сразу",
+    "version": 1,
+    "walls": []
+}

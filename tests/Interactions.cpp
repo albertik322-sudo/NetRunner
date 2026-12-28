@@ -108,10 +108,21 @@ int runInteractions(QQuickWindow* w,Bridge* b){
         auto item=findItem(w->contentItem(),"answer"+QString::number(i));
         return item&&item->property("marked").toBool();
     };
+    // Wait for the client to complete address conflict detection. A DHCP
+    // server binding alone does not mean the host can use the address yet.
+    auto waitLease=[&](int uid,int seconds=10){
+        for(int n=0;n<seconds*5&&!flag(b->info(uid),"bound");++n)b->advance(200*MS);
+        settle(230);
+        expect(flag(b->info(uid),"bound"),QString("lease usable on host %1").arg(uid));
+    };
     #include "InteractionCanvas.inc"
     #include "InteractionChoices.inc"
     #include "InteractionPet.inc"
     #include "InteractionCable.inc"
+    #include "InteractionDns.inc"
+    #include "InteractionSpeed.inc"
+    #include "InteractionTree.inc"
+    #include "InteractionScale.inc"
     #include "InteractionDraft.inc"
     #include "InteractionReport.inc"
     #include "InteractionUpdateReport.inc"
@@ -413,6 +424,8 @@ int runInteractions(QQuickWindow* w,Bridge* b){
         click("node1");expect(action("stationClients"),"find peripheral action");
         click("stationClients");expect(prop("section")=="equipment"&&action("printJob"),"printer default");
         click("printJob");b->advance(SEC);settle();
+        click("printStatus");b->advance(SEC);settle();
+        expect(num(b->stationInfo(1)["print"].toMap(),"state")==5,"status while printing");b->advance(2*SEC);settle();
         auto get=[&](int id){return b->stationInfo(id);};
         expect(num(get(2),"received")==1&&get(2)["jobs"].toList().size()==1,"send text");
         auto choose=[&](int n){
@@ -424,6 +437,10 @@ int runInteractions(QQuickWindow* w,Bridge* b){
         };
         choose(1);click("startVideo");b->advance(SEC);settle(215);
         expect(num(get(1)["video"].toMap(),"frames")>=4&&action("remotePreview"),"receive frames");
+        click("pauseVideo");b->advance(SEC);settle(160);
+        expect(flag(get(1)["video"].toMap(),"paused"),"pause RTSP presentation");
+        click("pauseVideo");b->advance(SEC);settle(160);
+        expect(!flag(get(1)["video"].toMap(),"paused"),"resume RTSP presentation");
         click("startVideo");b->advance(SEC);settle(160);
         expect(!flag(get(4)["video"].toMap(),"active"),"stop the stream");
         choose(2);expect(action("makeCall"),"phone action");
@@ -431,6 +448,10 @@ int runInteractions(QQuickWindow* w,Bridge* b){
         expect(!flag(get(1)["call"].toMap(),"active"),"multiple phones require a destination");
         choose(3);click("readSensor");b->advance(SEC);settle(160);
         expect(str(get(1),"response")=="22.0","GET temperature");
+        click("trackTemperature");b->advance(SEC);settle(180);
+        expect(num(get(5),"observers")==1,"Observe registered");
+        click("trackTemperature");b->advance(SEC);settle(180);
+        expect(!num(get(5),"observers"),"Observe cancelled");
         click("lightOn");b->advance(SEC);settle(180);
         expect(flag(get(5),"lamp"),"confirm remote PUT");
         show("call");b->advance(SEC);settle(180);
@@ -440,9 +461,84 @@ int runInteractions(QQuickWindow* w,Bridge* b){
         show("printer");expect(action("peripheralOn"),"service on/off button");
         click("peripheralOn");click("saveEndpoint");settle(150);
         expect(!flag(b->info(2)["equipment"].toMap(),"enabled"),"change settings");
+        if(!allowedDisplay)return 8;
+        auto frame=[&](QString label){
+            if(!QCoreApplication::arguments().contains("--station-images"))return;
+            if(w->screen()!=startingScreen||!startingScreen->availableGeometry().contains(w->geometry())){++failed;return;}
+            QDir().mkpath(".work/netcat");
+            expect(w->grabWindow().save(".work/netcat/call-"+label+QString::number(w->width())+".png"),"capture "+label);
+        };
+        expect(b->openPreset("47-call"),"QoS preset");b->advance(7*SEC);settle(300);
+        frame("guide");
+        auto phone=[&](){return get(4)["call"].toMap();};
+        auto quality=[&](){return phone()["quality"].toMap();};
+        auto back=[&]{QMetaObject::invokeMethod(w,"toSample");settle(250);};
+        auto dial=[&](int step,bool priority){
+            click("sampleStep"+QString::number(step));settle(160);
+            b->advance(SEC);settle(200);
+            expect(flag(phone(),"talk")&&action("callPlayout"),"established media and timing view");
+            expect(flag(b->speedInfo(1),"active")&&num(b->speedInfo(1),"dscp")==8,"paired load starts after incoming voice");
+            b->advance(2200*MS);settle(180);
+            expect(flag(quality(),"adaptive")==bool(step==2),"receiver mode");
+            expect(num(quality(),"played")>15&&str(quality(),"sound").size()==50,"timeline");
+            if(!priority&&step==0)expect(num(quality(),"gaps")>10&&num(quality(),"late")>10,"congested phone");
+            frame(priority?"priority":step?"auto":"fifo");
+            b->advance(4*SEC);settle(250);
+            expect(!flag(phone(),"active")&&flag(b->speedInfo(1),"complete"),"hangup and measured throughput");
+            if(priority)expect(!num(quality(),"gaps")&&num(quality(),"played")==300,"all voice delivered");
+            back();
+        };
+        dial(0,false);dial(2,false);
+        click("sampleStep3");settle(480);
+        expect(action("linePriority0"),"direct link to scheduler in active direction");
+        if(!action("linePriority0"))return 7;
+        click("linePriority0");settle(180);frame("tune");click("applyLineModel");settle(140);
+        expect(flag(b->info(11)["traffic"].toList().value(0).toMap(),"priority"),"trust DSCP");
+        back();dial(4,true);
+        click("sampleStep6");settle(140);
+        expect(prop("protocol")=="RTCP"&&!b->events("RTCP",0).empty(),"RTCP filter");
+        frame("control");
+        w->setProperty("protocol","RTP");settle(150);
+        expect(action("traceOlder")&&!action("traceNewer")&&b->count()==2000&&b->overwritten()>0,"paging and bounded history");
+        if(!action("traceOlder"))return 7;
+        click("traceOlder");settle(110);
+        expect(action("traceNewer")&&!b->running(),"pause and read older entries");
+        frame("older");click("traceNewer");click("traceOptions");settle(210);
+        expect(action("traceApply")&&action("traceLimit")&&action("traceFile"),"filter controls");
+        if(!action("traceApply"))return 7;
+        auto fill=[&](QString label,QString value){click("field"+label);key(Qt::Key_A,"",Qt::ControlModifier);type(value);};
+        fill("Адрес или сеть","10.47.0.13");fill("Порт TCP или UDP","4000");fill("DSCP","64");
+        click("traceApply");settle(140);
+        expect(action("traceError")&&b->traceMask().empty(),"invalid DSCP keeps previous view");
+        fill("DSCP","EF");
+        for(QString target:{"traceLimit","traceSide"}){
+            click(target);settle(100);key(Qt::Key_Home,"");key(Qt::Key_Down,"");key(Qt::Key_Return,"\r");settle(190);
+        }
+        click("traceApply");settle(230);
+        expect(b->traceLimit()==10000&&str(b->traceMask(),"address")=="10.47.0.13"&&num(b->traceMask(),"direction")==1,"limit and address mask");
+        auto chosen=b->tracePage(0)["rows"].toList();
+        expect(chosen.size()==300&&str(chosen.first().toMap(),"proto")=="RTP","filter over stored bytes");
+        frame("filtered");
+        auto originalFilter=b->traceMask();
+        if(!chosen.isEmpty()){
+            const auto sid=num(chosen.first().toMap(),"serial");
+            click("event"+QString::number(sid));settle(200);
+            expect(action("followExchange"),"RTP payload has UDP endpoints");
+            if(!action("followExchange"))return 7;
+            click("followExchange");settle(180);
+            expect(prop("protocol").isEmpty()&&num(b->traceMask(),"exchange")==sid&&str(b->traceMask(),"exchangeLabel").startsWith("UDP"),"inspect both directions using addresses and ports");
+            frame("exchange");
+            click("clearExchange");settle(140);
+            expect(prop("protocol")=="RTP"&&b->traceMask()==originalFilter&&b->tracePage(0)["rows"].toList()==chosen,"return to exact original filter");
+        }
+        click("traceOptions");settle(180);frame("fields");click("traceClear");click("traceApply");settle(150);
+        expect(b->traceMask().empty()&&b->traceLimit()==10000&&b->count()==2000,"reset display fields without losing capture");
         qInfo()<<"station checks"<<passed<<"failed"<<failed;
         return failed?7:0;
     }
+    #include "InteractionGre.inc"
+    #include "InteractionProvider.inc"
+    #include "InteractionNative6.inc"
     if(QCoreApplication::arguments().contains("--screen-check")){
         auto item=[&](QString label){return findItem(w->contentItem(),label);};
         auto action=[&](QString label){return item(label)&&item(label)->isVisible();};
@@ -464,6 +560,44 @@ int runInteractions(QQuickWindow* w,Bridge* b){
         click("fwDenied");expect(num(state(),"blocked")>0&&item("fwDenied")&&item("fwDenied")->property("checked").toBool(),"deny filter");
         click("fwTab0");click("fwEnabled");click("saveZones");
         expect(!flag(state(),"enabled")&&rules().size()==3,"switch off without losing rules");
+        if(!allowedDisplay)return 8;
+        auto frame=[&](QString label){
+            if(!QCoreApplication::arguments().contains("--screen-images"))return;
+            if(w->screen()!=startingScreen||!startingScreen->availableGeometry().contains(w->geometry())){++failed;return;}
+            QDir().mkpath(".work/netcat");
+            expect(w->grabWindow().save(".work/netcat/pat-"+label+QString::number(w->width())+".png"),"capture "+label);
+        };
+        auto choose=[&](QString name,int index){
+            click(name);settle(150);key(Qt::Key_Home,"");
+            for(int i=0;i<index;++i)key(Qt::Key_Down,"");
+            key(Qt::Key_Return,"\r");settle(160);
+        };
+        auto fill=[&](QString label,QString value){click(label);key(Qt::Key_A,"",Qt::ControlModifier);type(value);};
+        expect(b->openPreset("46-ports"),"TFTP lab");b->advance(SEC);settle(320);
+        click("node3");click("routerProtocols");settle(270);
+        expect(action("fwEnabled")&&flag(state(),"enabled")&&rules().size()==2,"firewall preset");
+        click("fwTab1");click("fwEdit0");settle(170);
+        expect(item("fwTftp")&&item("fwTftp")->property("checked").toBool(),"related TFTP enabled");
+        frame("tftp");click("fwRun");
+        expect(flag(rules().value(0).toMap(),"tftp")&&action("fwEdit1"),"preserve helper on save");
+        click("fwEdit1");fill("fieldПорт назначения","80-83");fill("fieldОтправитель","10.46.0.1/25");click("fwRun");settle(140);
+        expect(action("fwRun")&&num(rules().value(1).toMap(),"portEnd")==82,"non-network prefix rejected");
+        fill("fieldОтправитель","10.46.0.0/25");click("fwRun");settle(160);
+        expect(action("fwEdit1")&&num(rules().value(1).toMap(),"portEnd")==83&&flag(rules().value(0).toMap(),"tftp"),"firewall range saved");
+        click("fwTab0");click("fwLimits");fill("fieldЗапрос UDP","70");frame("timers");click("fwSaveTimers");settle(200);
+        expect(num(state()["timers"].toMap(),"udp")==70&&num(state()["timers"].toMap(),"exchange")==120,"distinct UDP timers");
+        choose("protocolSelector",0);
+        auto nat=[&](){return b->info(3)["nat"].toMap();};
+        b->execute(1,"tftp 198.51.100.70 get plan.txt local-port 50000");b->advance(SEC);settle(650);
+        expect(action("natTable")&&num(nat(),"flows")==2&&num(state(),"transfers")==1,"accepted new TID after edit");
+        click("natTable");click("natPeers0");settle(210);frame("peers");click("natTable");
+        click("natPolicy");choose("natFilter",2);click("natTimes");fill("fieldUDP","180");frame("policy");
+        click("applyNatPolicy");settle(170);
+        expect(num(nat()["timers"].toMap(),"udp-timeout")==180&&num(nat(),"filter")==2&&flag(nat(),"preserve"),"PAT filtering and timeouts");
+        click("applyNatService");settle(200);frame("service");
+        expect(nat()["services"].toList().size()==2&&num(nat(),"filter")==2,"PAT per-service timeout");
+        b->execute(5,"tftp 198.51.100.70 get plan.txt local-port 50000");b->advance(SEC);settle(650);
+        expect(num(nat(),"filtered")>0,"new TID denied by strict filter");
         qInfo()<<"screen checks"<<passed<<"failed"<<failed;
         return failed?7:0;
     }
@@ -500,7 +634,150 @@ int runInteractions(QQuickWindow* w,Bridge* b){
         for(int i:{1,2})b->configure(i,{{"op","ipv6"},{"action","interface"},{"mode",2},{"index",0},{"ip","2001:db8:14::"+QString::number(i)},{"prefix",64}});
         b->advance(5*SEC);settle(300);
         click("probeTool");click("node1");click("node2");b->advance(SEC);settle(500);
-        expect(flag(probe(),"ok")&&prop("section")=="ipv6"&&action("v6Result"),"toolbar IPv6-only");
+        expect(flag(probe(),"ok")&&prop("pane")=="guide"&&action("probeTime")&&action("probeDetail6")&&
+            num(b->probeStatus(),"family")==6&&!action("probeV4"),"toolbar IPv6-only measurement");
+        click("probeDetail6");settle(300);
+        expect(prop("section")=="ipv6"&&action("v6Result")&&flag(probe(),"ok"),"open the same IPv6 result without re-sending");
+        show("ospf6");b->advance(10*SEC);settle(660);
+        auto o6=[&](){return b->ipv6Info(4)["ospf"].toMap();};
+        expect(prop("protocolPage")=="ospf6"&&num(o6(),"full")==3&&action("o6Inspect"),"OSPFv3 neighbors");
+        click("o6Tab2");settle(210);expect(action("o6Edit1"),"OSPFv3 port list");
+        click("o6Edit1");settle(210);expect(action("o6Mode")&&action("o6Save"),"OSPFv3 port editor");
+        click("o6Advanced");expect(action("fieldHello, с")&&action("fieldInstance ID"),"OSPFv3 advanced");
+        click("fieldСтоимость");key(Qt::Key_A,"",Qt::ControlModifier);type("25");click("o6Save");b->advance(SEC);settle(540);
+        bool backup=false;
+        for(auto raw:b->ipv6Info(4)["table"].toList()){
+            auto m=raw.toMap();if(str(m,"network")=="2001:db8:20::"&&num(m,"metric")==19&&num(m,"index")==2)backup=true;
+        }
+        expect(backup&&num(o6(),"full")==3,"OSPFv3 SPF over backup");
+        click("o6Tab3");settle(210);expect(num(o6(),"total")>5,"OSPFv3 database");
+        click("o6Tab1");click("o6Exports");settle(250);
+        expect(action("o6Source")&&action("o6Announce"),"OSPFv3 redistribution panel");
+        if(!action("o6Source"))return 7;
+        click("o6Source");settle(120);key(Qt::Key_End,"");key(Qt::Key_Return,"\r");settle(200);
+        click("o6Announce");settle(150);
+        expect(action("o6Always")&&action("o6ExternalType"),"default-information originate");
+        click("o6Always");click("fieldМетка");type("124");settle(280);
+        if(QCoreApplication::arguments().contains("--ipv6-images")){
+            if(w->screen()!=startingScreen||!startingScreen->availableGeometry().contains(w->geometry())){++failed;return 7;}
+            QDir().mkpath(".work/netcat");
+            expect(w->grabWindow().save(".work/netcat/v6-external"+QString::number(w->width())+".png"),"redistribution image");
+        }
+        click("o6ApplySource");b->advance(SEC);settle(600);
+        auto def=[&](){return o6()["exports"].toMap()["default"].toMap();};
+        expect(flag(def(),"always")&&str(def(),"tag")=="124","OSPFv3 external settings");
+        auto learned=[&](){
+            for(auto raw:b->ipv6Info(3)["table"].toList()){
+                auto entry=raw.toMap();
+                if(str(entry,"origin")=="E2"&&num(entry,"prefix")==0&&str(entry,"tag")=="124")return true;
+            }
+            return false;
+        };
+        expect(learned(),"OSPFv3 default learned over wire");
+        click("o6Tab1");click("o6Exports");settle(250);expect(action("o6Always"),"restore saved external source");
+        click("o6Announce");click("o6ApplySource");b->advance(SEC);settle(470);
+        expect(def().isEmpty()&&!learned(),"OSPFv3 default retracted");
+        click("o6Tab1");click("o6AllRoutes");settle(300);
+        expect(prop("section")=="ipv6"&&action("v6OpenOspf"),"IPv6 route shortcut");
+        click("v6OpenOspf");settle(290);
+        expect(prop("protocolPage")=="ospf6"&&action("o6Inspect"),"back to OSPFv3");
+        click("o6Inspect");settle(260);
+        expect(prop("protocol")=="OSPFv3","OSPFv3 packet filter");
+        auto frame=[&](QString label){
+            if(!QCoreApplication::arguments().contains("--ipv6-images"))return;
+            if(w->screen()!=startingScreen||!startingScreen->availableGeometry().contains(w->geometry())){++failed;return;}
+            QDir().mkpath(".work/netcat");
+            expect(w->grabWindow().save(".work/netcat/v6-"+label+QString::number(w->width())+".png"),"capture "+label);
+        };
+        show("v6Reserve");
+        auto waitResult=[&](){
+            for(int i=0;i<200&&b->analyzing();++i)settle(25);
+            settle(175);
+            expect(action("lossPlot")&&action("faultEdit"),"IPv6 failover chart");
+        };
+        waitResult();frame("reserve");
+        auto left=item("labelBox1"),right=item("labelBox3");
+        expect(left&&right&&left->mapToScene(QPointF(left->width(),0)).x()+1<right->mapToScene(QPointF(0,0)).x(),"IPv6 captions separated");
+        click("faultEdit");settle(220);frame("interval");
+        auto choice=[&](QString label){auto c=item(label);return c?c->property("currentIndex").toInt():-1;};
+        expect(choice("faultFamily")==2&&choice("faultStep")==1&&choice("faultSeconds")==1,"preset retained family, duration and interval");
+        expect(choice("faultSource")==0&&choice("faultTarget")==1,"preset retained host pair");
+        click("faultStep");settle(130);key(Qt::Key_Home,"");key(Qt::Key_Return,"\r");settle(200);
+        expect(choice("faultStep")==0,"select 500 ms interval");
+        click("runFault");waitResult();
+        expect(prop("pane")=="reserve"&&prop("probeIndex").toInt()>=6&&prop("probeIndex").toInt()<36,"new chart selection");
+        show("v6Relay");b->advance(7*SEC);settle(390);frame("relay");
+        expect(action("v6Relay")&&item("v6Relay")->property("checked").toBool(),"configured DHCPv6 relay");
+        expect(action("fieldСервер или следующий агент")&&!action("fieldАренда, с"),"no competing local pool");
+        click("v6Relay");settle(120);
+        expect(!action("fieldСервер или следующий агент")&&action("fieldАренда, с"),"local pool controls");
+        click("v6Relay");click("v6Apply");settle(200);
+        expect(str(port(3),"relay")=="2001:db8:30::2","relay destination retained");
+        show("v6Service");b->advance(7*SEC);settle(390);
+        click("v6Pools");settle(200);
+        expect(action("v6PoolSelect")&&action("v6PoolRemove"),"remote prefixes");frame("pools");
+        if(!action("v6PoolSelect"))return 7;
+        click("fieldАренда, с");key(Qt::Key_A,"",Qt::ControlModifier);type("337");click("v6PoolSave");settle(240);
+        auto pools=[&](){return b->ipv6Info(5)["pools"].toList();};
+        expect(num(pools().value(0).toMap(),"lifetime")==337,"remote lease duration");
+        click("v6PoolSelect");settle(140);key(Qt::Key_End,"");key(Qt::Key_Return,"\r");settle(200);
+        auto subnet=item("fieldСеть клиентов /64");
+        expect(subnet&&subnet->property("text").toString()=="2001:db8:20::","second subnet");
+        click("v6PoolRemove");settle(200);
+        expect(pools().size()==1&&str(pools().value(0).toMap(),"network")=="2001:db8:10::","remove one pool");
+        show("pdWan");b->advance(10*SEC);settle(410);
+        expect(action("fieldИмя блока")&&action("v6PdManaged")&&action("fieldЖелаемая длина")&&
+            !action("fieldНомер подсети /64"),"delegated WAN");frame("pd-ask");
+        if(!action("fieldЖелаемая длина"))return 7;
+        click("fieldЖелаемая длина");key(Qt::Key_A,"",Qt::ControlModifier);type("57");click("v6Apply");
+        b->advance(11*SEC);settle(420);
+        expect(num(port(3,2),"pdHint")==57&&str(port(3,2),"block")=="2001:db8:500::/56"&&
+            action("v6Renew")&&flag(port(3,2),"leased"),"hint is not the assigned length");frame("pd-lease");
+        click("v6Renew");b->advance(SEC);settle(410);expect(num(port(3,2),"pdValid")>=88,"extend prefix");
+        show("pdLan");b->advance(11*SEC);settle(410);
+        expect(action("fieldНомер подсети /64")&&!action("fieldЖелаемая длина"),"delegated LAN");frame("pd-lan");
+        if(!action("fieldНомер подсети /64"))return 7;
+        click("fieldНомер подсети /64");key(Qt::Key_A,"",Qt::ControlModifier);type("12");click("v6Apply");
+        b->advance(15*SEC);settle(410);expect(str(port(3),"subnet")=="2001:db8:500:c::/64","LAN subnet changed");
+        show("pdProvider");b->advance(10*SEC);settle(410);
+        expect(action("v6PdSupply")&&action("v6PdGuard")&&action("fieldСеть для выдачи блоков"),"provider settings");
+        if(!action("v6PdSupply"))return 7;
+        center("fieldДлина блока");settle(160);frame("pd-pool");click("v6PdSupply");settle(150);
+        expect(!action("v6PdGuard")&&!action("fieldСеть для выдачи блоков"),"hide pool controls");
+        click("v6PdSupply");click("v6Apply");settle(400);
+        expect(num(port(4),"pdCount")==1&&flag(port(4),"pdGuard"),"retain prefix assignments");frame("pd-return");
+        show("v6Acl");b->advance(8*SEC);settle(400);
+        frame("rules");expect(action("acl6Line10")&&action("acl6Line20"),"IPv6 rule list");
+        if(!action("acl6Line10"))return 7;
+        click("acl6Tab2");settle(200);click("acl6Test");settle(180);
+        auto verdict=[&](){auto p=item("acl6Verdict");return p?p->property("text").toString():QString();};
+        expect(verdict().contains("Не пройдёт")&&verdict().contains("10"),"IPv6 probe denial");
+        auto visibleResult=[&](){
+            auto scroller=item("inspectorScroll"),text=item("acl6Verdict");
+            if(!text||!scroller)return false;
+            auto bounds=text->mapRectToItem(scroller,text->boundingRect());
+            return bounds.top()>=-1&&bounds.bottom()<=scroller->height()+1;
+        };
+        expect(visibleResult(),"IPv6 probe result inside visible area");
+        frame("probe");
+        click("fieldК порту");key(Qt::Key_A,"",Qt::ControlModifier);type("443");click("acl6Test");settle(150);
+        expect(verdict().contains("Пройдёт")&&verdict().contains("20")&&visibleResult(),"IPv6 alternate service");
+        click("acl6Tab1");settle(220);frame("bindings");
+        auto acl=[&](){return b->access6Info(3,"GUEST6");};
+        auto current=[&](){return str(acl()["ports"].toList().value(1).toMap(),"in");};
+        expect(item("acl6Port")&&item("acl6Port")->property("currentIndex").toInt()==1,"selected second port");
+        click("acl6Bind");settle(250);expect(current().isEmpty(),"unbind IPv6");
+        click("acl6Bind");settle(250);expect(current()=="GUEST6","rebind IPv6");
+        click("acl6Tab0");settle(130);click("acl6Add");settle(230);
+        frame("editor");
+        click("fieldПорядковый номер");type("5");
+        click("fieldПорт получателя");type("80");click("acl6RuleSave");settle(230);
+        auto list=acl()["entries"].toList();
+        expect(list.size()==3&&str(list.value(0).toMap(),"text")=="permit tcp any any eq 80","new exception before block");
+        if(action("acl6Line5")){
+            click("acl6Line5");settle(180);expect(action("fieldПравило без номера"),"edit command");click("acl6RuleSave");settle(150);
+        }
+        expect(fits()&&w->screen()==startingScreen,"IPv6 screen maintained");
         qInfo()<<"ipv6 checks"<<passed<<"failed"<<failed;
         return failed?7:0;
     }
@@ -590,11 +867,41 @@ int runInteractions(QQuickWindow* w,Bridge* b){
             click("fieldЛимит сетей");key(Qt::Key_A,"",Qt::ControlModifier);type("55");click("applyBgpPeer");settle();
         }
         expect(num(peer(),"maximum")==55&&str(peer(),"inList")=="LAN"&&num(peer(),"asked")==1,"edit keeps filter and session");
+        click("editBgp-192.0.2.2");click("bgpTransport");settle(150);
+        click("bgpTtlMode");key(Qt::Key_Home,"");key(Qt::Key_Down,"");key(Qt::Key_Return,"\\r");settle(120);
+        expect(item("bgpHops")&&item("bgpFromPort"),"external hop count and source");
+        click("bgpPassive");click("applyBgpPeer");b->advance(18*SEC);settle(500);
+        expect(num(peer(),"multihop")==2&&flag(peer(),"passive")&&str(peer(),"state")=="Established","passive eBGP reconnects with multihop TTL");
         show("reflectPath");
         expect(item("pathReason0")&&b->presetKey()=="23-reflector","guided reflection path");
         expect(str(b->info(3)["bgp"].toMap()["paths"].toList().value(0).toMap(),"originator")=="10.0.0.5","originator preserved");
         show("reflectList");expect(item("bgpFilterApply")&&b->presetKey()=="23-reflector","guided filter");
         show("areaDB");expect(b->presetKey()=="24-areas"&&prop("protocolPage")=="ospf","guided area database");
+        auto frame=[&](QString label){
+            if(!QCoreApplication::arguments().contains("--bgp-images"))return;
+            if(w->screen()!=startingScreen||!startingScreen->availableGeometry().contains(w->geometry())){++failed;return;}
+            QDir().mkpath(".work/netcat");
+            expect(w->grabWindow().save(".work/netcat/mp6-"+label+QString::number(w->width())+".png"),"capture "+label);
+        };
+        show("mp6Path");b->advance(5*SEC);settle(450);
+        expect(b->presetKey()=="38-mp6"&&item("bgpFamily1"),"MP-BGP exercise");
+        if(!item("bgpFamily1")){frame("missing");return 7;}
+        click("bgpFamily1");settle(250);
+        auto reason=item("pathReason0");
+        expect(reason&&reason->property("text").toString().contains("fe80:"),"IPv6 next hop shown");frame("path");
+        click("Фильтры");click("bgpFilterExample");click("bgpFilterApply");settle(200);
+        expect(b->info(3)["bgp"].toMap()["filters6"].toList().size()==1,"IPv6 policy editor");
+        click("Сети");settle(250);
+        expect(item("applyBgpNetwork"),"IPv6 prefix announcement");frame("networks");
+        show("mp6Peer");b->advance(5*SEC);settle(450);
+        click("editBgp-10.31.0.1");settle(250);
+        expect(item("bgpSelf6")&&item("bgpOut6"),"separate IPv6 next-hop and filter controls");
+        click("bgpSelf6");settle(240);frame("peer");
+        click("applyBgpPeer");b->advance(3*SEC);settle(280);
+        auto paths=b->info(3)["bgp"].toMap()["paths6"].toList();
+        expect(paths.size()==1&&!flag(paths.value(0).toMap(),"resolved")&&num(peer(),"received")==1,"one address family lost only");
+        click("editBgp-10.31.0.1");click("bgpSelf6");click("applyBgpPeer");b->advance(3*SEC);
+        expect(flag(b->info(3)["bgp"].toMap()["paths6"].toList().value(0).toMap(),"resolved"),"restored IPv6 family");
         qInfo()<<"bgp checks"<<passed<<"failed"<<failed;return failed?7:0;
     }
     if(QCoreApplication::arguments().contains("--ospf-check")){
@@ -622,6 +929,138 @@ int runInteractions(QQuickWindow* w,Bridge* b){
         fill("fieldDead, с","1");click("igpApply");expect(item("igpApply")&&num(state()["ports"].toList().value(1).toMap(),"dead")==8,"reject impossible timer");
         fill("fieldDead, с","10");click("igpApply");expect(item("ospfDatabase")&&num(state()["ports"].toList().value(1).toMap(),"dead")==10,"apply timer");
         show("ospfRoutes");expect(item("igpRoutes")&&num(b->routingInfo(3,"ospf",true),"count")==1,"OSPF route");
+        if(!allowedDisplay)return 8;
+        auto frame=[&](QString label){
+            if(!QCoreApplication::arguments().contains("--ospf-images"))return;
+            if(w->screen()!=startingScreen||!startingScreen->availableGeometry().contains(w->geometry())){++failed;return;}
+            QDir().mkpath(".work/netcat");
+            expect(w->grabWindow().save(".work/netcat/nssa-"+label+QString::number(w->width())+".png"),"capture "+label);
+        };
+        auto choose=[&](QString name,int index){
+            click(name);settle(150);key(Qt::Key_Home,"");
+            for(int i=0;i<index;++i)key(Qt::Key_Down,"");
+            key(Qt::Key_Return,"\r");settle(160);
+            auto obj=item(name);
+            expect(obj&&obj->property("currentIndex").toInt()==index,name+" choice "+QString::number(index));
+        };
+        show("ospfPort");
+        fill("fieldОбласть OSPF","7");settle(220);
+        frame("before");choose("ospfAreaKind",2);settle(140);
+        choose("ospfNssaDefault",1);
+        click("ospfNssaAlways");settle(120);frame("port");
+        click("igpApply");settle(210);
+        auto nssa=state()["nssa"].toMap()["7"].toMap();
+        expect(flag(nssa,"always")&&flag(nssa,"defaultRoute"),"NSSA options stored");
+        show("ospfNssa");b->advance(51*SEC);settle(420);
+        expect(b->presetKey()=="37-nssa"&&item("ospfDatabase")&&item("nssaRole0"),"election visible");
+        if(!item("ospfDatabase")){frame("missing");return 7;}
+        frame("overview");
+        click("ospfDatabase");settle(180);
+        choose("ospfFilter",6);
+        choose("ospfAreaFilter",2);
+        auto pane=item("interiorPane");
+        auto details=[&](){return pane?pane->property("details").toMap():Map{};};
+        expect(num(details(),"matched")==1&&item("ospfRecord0"),"Type-7 scope");
+        if(item("ospfRecord0"))click("ospfRecord0");
+        settle(120);frame("database");
+        choose("ospfAreaFilter",1);expect(num(details(),"matched")==0,"NSSA advertisements stay out of area 0");
+        choose("ospfFilter",5);expect(num(details(),"matched")==1,"one translation in area 0");
+        show("eiShares");b->advance(10*SEC);settle(420);
+        auto ei=[&](){return b->routingInfo(3,"eigrp");};
+        auto shares=[&](){
+            for(auto raw:b->routingInfo(3,"eigrp",true)["alternatives"].toList())
+                if(str(raw.toMap(),"prefix")=="10.43.2.0/24")return num(raw.toMap(),"shares");
+            return 0;
+        };
+        expect(item("eiRules")&&shares()==3,"variance weights before edit");
+        if(!item("eiRules"))return 7;
+        click("eiRules");settle(130);frame("shares-policy");
+        expect(item("fieldVariance")&&item("eiPolicyApply")&&item("eiMin"),"EIGRP settings");
+        if(!item("fieldVariance"))return 7;
+        fill("fieldVariance","129");click("eiPolicyApply");settle(160);
+        expect(num(ei(),"variance")==3&&item("fieldVariance"),"reject high variance");
+        fill("fieldVariance","2");click("eiPolicyApply");b->advance(SEC);settle(430);
+        expect(num(ei(),"variance")==2&&shares()==1,"exclude path at boundary");
+        click("igpOverview");click("eiRules");fill("fieldVariance","3");
+        choose("eiStub",1);click("eiPolicyApply");b->advance(5*SEC);settle(430);
+        expect(num(ei(),"role")==1&&shares()==3,"branch keeps receiving paths");frame("shares-dual");
+        click("igpEdit");choose("igpPort",1);click("igpAdvanced");settle(160);
+        expect(item("fieldHello EIGRP, с")&&item("fieldHold, с"),"EIGRP timers");
+        if(!item("fieldHold, с"))return 7;
+        fill("fieldHello EIGRP, с","3");fill("fieldHold, с","9");click("igpApply");b->advance(SEC);settle(400);
+        auto eiPort=ei()["ports"].toList().value(1).toMap();
+        expect(num(eiPort,"eiHello")==3&&num(eiPort,"eiHold")==9&&num(ei(),"variance")==3,"save EIGRP timers separately");
+        expect(b->openPreset("43-rip"),"RIPv2 lab");b->advance(8*SEC);settle(230);
+        click("sampleStep0");settle(400);
+        auto rip=[&](){return b->routingInfo(3,"rip",false);};
+        auto ways=[&](){
+            int n=0;
+            for(auto raw:b->routingInfo(3,"rip",true)["database"].toList())
+                if(str(raw.toMap(),"prefix")=="172.24.20.0/24"&&!flag(raw.toMap(),"gone"))++n;
+            return n;
+        };
+        expect(item("ripNetwork0")&&item("ripTime0")&&ways()==2,"RIP route timers");frame("rip-paths");
+        if(!item("ripTime0"))return 7;
+        click("igpOverview");settle(145);
+        expect(item("ripSpeaker0")&&item("ripSpeaker1")&&item("ripFull"),"RIP updates from both peers");
+        click("ripRules");settle(165);
+        expect(item("ripDefault")&&item("ripSummary")&&item("fieldТайм-аут"),"RIP policy");frame("rip-policy");
+        if(!item("fieldТайм-аут"))return 7;
+        fill("fieldТайм-аут","4");click("ripApply");settle(140);
+        expect(num(rip(),"invalid")==24&&item("fieldТайм-аут"),"reject short timer");
+        click("ripReset");fill("fieldРавных путей","1");click("ripApply");b->advance(SEC);settle(360);
+        expect(num(rip(),"paths")==1&&num(rip(),"invalid")==180&&ways()==1,"single RIP path");
+        click("igpEdit");choose("igpPort",1);choose("ripHorizon",1);click("igpApply");settle(155);
+        expect(num(rip()["ports"].toList().value(1).toMap(),"horizon")==1,"split horizon policy");
+        expect(b->openPreset("43-rip"),"RIP restart");b->advance(8*SEC);settle(200);
+        click("sampleStep5");settle(200);expect(item("ripReset"),"guide takes you to timers");
+        expect(b->openPreset("44-quick"),"HSRPv2 lab");b->advance(9*SEC);settle(310);
+        click("sampleStep0");settle(340);
+        auto gateway=[&](){return b->info(4)["standby"].toList().value(0).toMap();};
+        expect(item("hsrpVersion")&&item("hsrpCountdown")&&str(gateway(),"role")=="Standby","show standby expiry");
+        if(!item("hsrpCountdown"))return 7;
+        mouse(QPointF(197,329),QEvent::MouseMove,Qt::NoButton);settle(300);
+        frame("hsrp-role");
+        click("hsrpDetails");settle(110);
+        expect(item("hsrpQuick")&&item("fieldHello, мс")&&item("hsrpCost0"),"read HSRP port settings");
+        if(!item("hsrpCost0"))return 7;
+        fill("fieldHold, мс","30");click("applyStandby");settle(190);
+        expect(num(gateway(),"holdMs")==900,"bad HSRP timer cannot alter live role");
+        click("hsrpQuick");settle(150);
+        click("addHsrpLine");settle(210);
+        fill("hsrpCost1","22");frame("hsrp-tracking");click("applyStandby");settle(380);
+        expect(num(gateway(),"effective")==78&&gateway()["tracks"].toList().size()==2,"sum decrements of offline lines");
+        expect(b->example(34),"create independent HSRPv2 group");settle(220);
+        click("node4");click("routerProtocols");settle(200);
+        choose("hsrpVersion",1);fill("fieldГруппа","4095");fill("fieldВиртуальный IP","10.16.0.17");
+        click("hsrpDetails");click("hsrpQuick");click("applyStandby");settle(250);
+        expect(num(gateway(),"version")==2&&num(gateway(),"group")==4095&&num(gateway(),"holdMs")==900,"create fast group from scratch");
+        expect(b->openPreset("45-circuit"),"access switch lab");b->advance(10*SEC);settle(300);
+        if(b->presetKey()!="45-circuit")return 7;
+        click("node3");click("protectionTab");settle(260);
+        auto ruleState=[&](){return b->info(3)["protection"].toMap();};
+        auto clientPort=[&](){return b->info(3)["ports"].toList().value(0).toMap();};
+        expect(item("protectionLine")&&num(ruleState(),"total")==2,"both DHCP clients attached");
+        choose("protectionPort",0);
+        if(!item("fieldЛимит DHCP, пакетов/с"))return 7;
+        fill("fieldЛимит DHCP, пакетов/с","1");click("protectGlobal");settle(190);
+        expect(item("protectCircuit")&&item("protectDst")&&item("protectSrc")&&item("retryCause1"),"additional validation options");
+        if(!item("retryCause1"))return 7;
+        click("protectDst");click("retryCause1");settle(180);
+        frame("circuit-rules");
+        click("applyProtection");settle(300);
+        expect(num(ruleState(),"validation")==1&&flag(ruleState(),"circuit")&&num(clientPort(),"dhcpLimit")==1,"limit and validation applied");
+        expect(ruleState()["recovery"].toStringList()==QStringList{"dhcp-rate-limit"},"recovery edited in form");
+        b->execute(1,"ipconfig /release");b->advance(100*MS);b->execute(1,"ipconfig /renew");b->advance(100*MS);settle(650);
+        expect(item("recoverPort")&&str(clientPort(),"fault")=="dhcp-rate-limit","fault and recovery action");
+        if(!item("recoverPort"))return 7;
+        fill("fieldЛимит DHCP, пакетов/с","8");click("applyProtection");settle(250);
+        expect(num(clientPort(),"dhcpLimit")==8&&!flag(clientPort(),"up"),"an edit does not silently re-enable a port");
+        auto target=center("recoverPort");mouse(target,QEvent::MouseMove,Qt::NoButton);settle(160);
+        frame("circuit-tripped");
+        click("recoverPort");b->advance(9*SEC);settle(600);
+        expect(flag(clientPort(),"up")&&num(ruleState(),"total")==2,"reconnected client obtains address");
+        expect(!item("recoverPort"),"recovery action gone");
         qInfo()<<"ospf checks"<<passed<<"failed"<<failed;
         return failed?7:0;
     }
@@ -651,6 +1090,22 @@ int runInteractions(QQuickWindow* w,Bridge* b){
         click("mplsTab2");expect(action("mplsAdd")&&!action("mplsEdit0"),"dynamic read-only");
         expect(b->probe(1,2),"ping through core");b->advance(SEC);
         expect(num(b->probeStatus(),"received")==1&&!b->events("MPLS",0).empty(),"transport");
+        show("vpnv4");b->advance(28*SEC);settle(660);
+        expect(num(data(5),"vpnActive")==1&&num(data(5),"vpnTotal")==4&&action("vpnSetup-Luna"),"VPNv4 table");
+        click("vpnSetup-Luna");settle(190);
+        expect(action("vpnImport")&&action("vpnExport")&&action("vpnRd"),"VPNv4 form");
+        fill("fieldRT импорта","65000:999");click("vpnSave");b->advance(SEC);settle(520);
+        expect(b->probe(1,2),"VPNv4 isolated ping");b->advance(2*SEC);
+        expect(num(b->probeStatus(),"received")==0&&num(data(5),"vpnTotal")==4,"blocked VRF import");
+        click("vpnSetup-Luna");click("vpnMirror");click("vpnSave");b->advance(SEC);settle(520);
+        expect(b->probe(1,2),"VPNv4 restored ping");b->advance(SEC);
+        expect(num(b->probeStatus(),"received")==1,"restored VRF import");
+        w->setProperty("section","config");settle(300);
+        expect(action("addLoopback"),"loopback configuration");
+        click("addLoopback");settle(340);
+        auto lo=b->info(5)["ports"].toList().last().toMap();
+        expect(prop("desiredPort")=="Loopback1"&&str(lo,"name")=="Loopback1"&&flag(lo,"loopback"),"loopback auto-select");
+        expect(action("fieldIPv4"),"loopback address input");
         qInfo()<<"provider checks"<<passed<<"failed"<<failed;
         return failed?7:0;
     }
@@ -884,6 +1339,10 @@ int runInteractions(QQuickWindow* w,Bridge* b){
         };
         auto ready=[&]{
             b->advance(SEC);settle(250);
+            if((id==6||id==29)&&study()["waiting"].toBool()){
+                expect(textOf("savedStudyStatus").contains("ARP")&&!action("requestLease"),"explain pending ARP checks without restarting DHCP");
+                waitLease(prop("selected").toInt());
+            }
             auto mark=study();bool ok=mark["ok"].toBool();
             if(!ok)qWarning()<<"lesson"<<id<<"step"<<textOf("stepStatus")<<"outcome"<<mark;
             expect(ok,QString("explain step result %1").arg(id));
@@ -891,7 +1350,13 @@ int runInteractions(QQuickWindow* w,Bridge* b){
         auto apply=[&](QString save="Применить",bool open=true){
             if(open)act();
             expect(action("moreStudyFields"),QString("focused %1").arg(id));
-            click("fillExample");click(save);ready();
+            click("fillExample");
+            // A client set to automatic can already have an ACK from the
+            // pool we just activated. It must finish probing the address.
+            if(id==29&&save=="requestLease"&&action("addressCheck"))
+                expect(!action("requestLease")&&study()["waiting"].toBool(),"existing automatic request");
+            else click(save);
+            ready();
         };
         auto ping=[&]{act();ready();expect(b->probeStatus()["received"].toInt()>0,QString("reply in %1").arg(id));};
         auto typeField=[&](QString name,QString value){
@@ -937,10 +1402,11 @@ int runInteractions(QQuickWindow* w,Bridge* b){
         expect(!study()["waiting"].toBool()&&textOf("savedStudyStatus").contains("Сервер3")&&action("dhcpFix"),
                "client explains why there is no offer");
         expect(b->configure(3,{{"op","host"},{"ip","194.0.2.5"},{"prefix",24}}),"address outside the training subnet");
-        click("requestLease");b->advance(3*SEC);settle(230);
-        expect(flag(b->info(1),"bound")&&str(b->info(1),"ip").startsWith("10.8.0.")&&
+        click("requestLease");b->advance(8*SEC);settle(230);
+        expect(!flag(b->info(1),"bound")&&str(b->info(1),"ip").isEmpty()&&
+               str(b->info(1)["ports"].toList().value(0).toMap(),"dhcpServer").isEmpty()&&
                !study()["ok"].toBool()&&action("dhcpFix")&&textOf("savedStudyStatus").contains("194.0.2.5")&&
-               textOf("savedStudyStatus").contains("10.8.0."),"a lease alone does not prove connectivity to the server");
+               textOf("savedStudyStatus").contains("10.8.0."),"direct server stays silent when the pool belongs to another subnet");
         auto repairButton=item("dhcpFix");
         expect(repairButton&&w->contentItem()->contains(repairButton->mapToScene(repairButton->boundingRect().center())),
                "server shortcut fits the window");
@@ -956,6 +1422,11 @@ int runInteractions(QQuickWindow* w,Bridge* b){
         expect(prop("selected")=="1"&&action("requestLease"),"return to the original client step");
         click("requestLease");ready();
         expect(!action("dhcpFix")&&flag(b->info(1),"bound"),"offer received after fixing server");
+        expect(b->configure(3,{{"op","host"},{"ip","194.0.2.5"},{"prefix",24}}),"move the server while a valid lease exists");
+        settle(210);
+        expect(flag(b->info(1),"bound")&&!study()["ok"].toBool()&&action("dhcpFix"),"old lease alone does not prove connectivity");
+        expect(b->configure(3,{{"op","host"},{"ip","10.8.0.5"},{"prefix",24}}),"restore the original subnet");
+        settle(210);expect(study()["ok"].toBool(),"lease usable after restoring the server subnet");
         next();apply("requestLease");next();ping();end();
         start(7);send("nslookup lab.local");next();act();
         expect(action("dnsZone")&&!action("dhcpService"),"DNS opened");
@@ -1124,8 +1595,19 @@ int runInteractions(QQuickWindow* w,Bridge* b){
         auto igp=[&](bool passive,int area=0){
             act();expect(prop("protocolPage")=="ospf","OSPF");
             if(passive)click("igpPassive");
-            if(area)fill("fieldОбласть OSPF",QString::number(area));
-            click("igpApply");next();
+            // Entering a nonzero area reveals area type and moves the submit button.
+            if(area){fill("fieldОбласть OSPF",QString::number(area));settle(90);expect(item("ospfAreaKind"),"area options after editing");}
+            auto uid=prop("selected").toInt();
+            auto iface=prop("desiredPort");
+            click("igpApply");
+            bool saved=false;
+            for(auto raw:b->routingInfo(uid,"ospf")["ports"].toList()){
+                auto entry=raw.toMap();
+                if(str(entry,"name")==iface)saved=flag(entry,"enabled")&&flag(entry,"passive")==passive&&num(entry,"area")==area;
+            }
+            if(!saved)qWarning()<<"IGP"<<uid<<iface<<passive<<area<<b->routingInfo(uid,"ospf")["selectors"]<<prop("toast");
+            expect(saved,QString("lesson %1 OSPF R%2 %3 area %4").arg(id).arg(uid).arg(iface).arg(area));
+            next();
         };
         auto access=[&](bool guest){
             act();click("exampleAcl");
@@ -1146,7 +1628,7 @@ int runInteractions(QQuickWindow* w,Bridge* b){
         }
         time();ping();end();
         start(22);act();fill("fieldDHCP Relay","10.0.1.10");click("Применить");next();
-        act();click("fillExample");click("requestLease");time(2);next();send("nslookup pool.local");end();
+        act();click("fillExample");click("requestLease");waitLease(1);next();send("nslookup pool.local");end();
         start(17);for(int i=0;i<2;++i){
             act();if(i)choice("groupMode",1);click("memberGi0/1");click("memberGi0/2");click("applyGroup");next();
         }
@@ -1162,6 +1644,14 @@ int runInteractions(QQuickWindow* w,Bridge* b){
         }
         time(45);send("show standby brief");end();
         start(23);igp(true);igp(false);igp(false);igp(false,1);igp(false,1);igp(true,1);time(45);
+        for(int n:{3,4,5}){
+            auto live=b->routingInfo(n,"ospf",true);
+            auto peers=live["neighbors"].toList();
+            bool up=peers.size()==(n==4?2:1);
+            for(auto peer:peers)up&=str(peer.toMap(),"state")=="Full";
+            if(!up||!num(live,"count"))qWarning()<<"Campus"<<n<<peers<<live["learned"];
+            expect(up&&num(live,"count")>0,QString("campus OSPF on R%1").arg(n));
+        }
         act();expect(item("routedNat")&&item("routedNat")->property("checked").toBool(),"campus has routed LAN");
         fill("fieldСеть отправителей","10.0.0.0");click("newNatRule");next();access(true);ping(false);next();ping();end();
         qInfo()<<"advanced checks"<<passed<<"failed"<<failed;
@@ -1219,7 +1709,7 @@ int runInteractions(QQuickWindow* w,Bridge* b){
         };
 
         start(37);act();fill("fieldМоя AS","65001");click("startBgp");next();
-        act();fill("fieldIPv4 соседа","192.0.2.2");fill("fieldAS соседа","64550");click("applyBgpPeer");time(9);next();
+        act();fill("fieldIP соседа","192.0.2.2");fill("fieldAS соседа","64550");click("applyBgpPeer");time(9);next();
         act();fill("fieldАдрес сети","10.37.1.0");click("applyBgpNetwork");time(11);next();
         act();expect(prop("protocolPage")=="bgp","BGP paths");next();browse("10.37.2.10");end();
         start(38);act();choice("tunnelDestination",2);click("suggestSite");
@@ -1228,8 +1718,8 @@ int runInteractions(QQuickWindow* w,Bridge* b){
         start(39);ping();next();act();click("openWebsite");time(7);
         expect(str(b->webStatus(1),"state")!="ok","large response blocked");next();
         act();click("clampTunnel");click("saveTunnel");next();browse("10.38.2.10");end();
-        start(40);time();act();expect(getText("fieldIPv4").startsWith("10.99."),"unexpected lease at start");next();
-        act();click("protectDhcp");click("trustDhcp");click("applyProtection");next();act();click("requestLease");time(2);
+        start(40);waitLease(1);act();expect(getText("fieldIPv4").startsWith("10.99."),"unexpected lease at start");next();
+        act();click("protectDhcp");click("trustDhcp");click("applyProtection");next();act();click("requestLease");waitLease(1);
         expect(getText("fieldIPv4").startsWith("10.40."),"right lease");next();act();next();
         browse("10.40.0.2");end();
         start(41);time(3);act();next();act();click("trustArp");click("applyProtection");next();
@@ -1413,6 +1903,21 @@ int runInteractions(QQuickWindow* w,Bridge* b){
         expect(num(configured(),"band")==60&&num(configured(),"width")==160&&str(configured(),"auth")=="wpa3","switch to 6E");
         b->undo(false);settle();
         expect(num(configured(),"band")==24,"undo 6E");
+        b->advance(SEC);settle();
+        expect(!flag(configured(),"reflections")&&str(b->info(3)["radio"].toMap(),"state")=="Сеть вне зоны покрытия",
+               "no link through brick without reflected path");
+        b->undo(false);b->advance(SEC);settle(200);
+        expect(flag(configured(),"reflections")&&str(b->info(3)["radio"].toMap(),"state")=="Подключено",
+               "restoring echoes recovers the link");
+        click("node3");settle();
+        expect(prop("selected")=="3","laptop selected for handshake");
+        if(prop("section")!="radio")click("radioStationTab");
+        settle(230);
+        expect(prop("section")=="radio"&&item("saveWireless"),"open station settings");
+        auto info=b->info(3)["radio"].toMap();
+        expect(info["management"].toList().size()>=5,"management frames reached station");
+        click("joinDetails");settle();
+        expect(item("joinAccessPoint")&&item("joinEntry0")&&item("joinEntry4"),"management handshake in radio pane");
         qInfo()<<"Radio checks"<<passed<<"failed"<<failed;
         return failed?7:0;
     }
@@ -1590,6 +2095,14 @@ int runInteractions(QQuickWindow* w,Bridge* b){
                 settle(65);
                 expect(fits(),"workspace extent");
                 checkRow("titleControls");checkRow("editControls");checkRow("packetControls");
+                b->play(false,1);b->probe(2,7);b->advance(SEC);
+                auto frames=b->events("ICMP",0);
+                auto sid=frames.isEmpty()?0:num(frames.first().toMap(),"serial");
+                expect(sid&&b->setTraceMask({{"exchange",sid}}).isEmpty(),"apply exchange to layout");
+                w->setProperty("protocol","Rapid PVST+");
+                w->setProperty("filterWire",12345);settle(65);
+                expect(findItem(w->contentItem(),"clearExchange"),"both selection chips present");
+                checkRow("packetControls");
                 auto board=findItem(w->contentItem(),"board");
                 expect(board&&board->width()>=490&&board->height()>250,"usable board with large inspector");
             }
@@ -1720,7 +2233,7 @@ int runInteractions(QQuickWindow* w,Bridge* b){
     expect(findItem(w->contentItem(),"lossPlot")!=nullptr,"real failover chart");
     b->example(0);settle();
     click("Отправить ping");expect(!b->running()&&b->count()==1,"paused first hop");
-    click("Шаг");expect(b->count()>=2,"step");
+    click("timelineStep");expect(b->count()>=2,"step");
     auto rows=b->events("",0);
     if(!rows.empty()){
         click("event"+rows.front().toMap()["serial"].toString());expect(prop("modal")=="packet","inspect from list");
@@ -1732,7 +2245,7 @@ int runInteractions(QQuickWindow* w,Bridge* b){
     click("probeTool");click("node2");expect(prop("sourceId")=="2","select ICMP source");
     click("node7");settle(125);
     expect(b->probeStatus()["received"]==1&&b->probeStatus()["target"]==7,"live ICMP between campuses");
-    click("Разобрать ping по шагам");expect(!b->running()&&b->paced(),"animated to single step");
+    click("probeSteps");expect(!b->running()&&b->paced(),"animated to single step");
     b->example(5);settle();click(w->property("compact").toBool()?"Диагностика":"Почему не работает?");expect(prop("pane")=="issues","diagnostics");
     click("Перейти");expect(prop("selected")=="3","jump to router");
     b->example(-1);settle();click("palettepc");clickAt(center("board"));click("Новая схема");
@@ -1790,13 +2303,13 @@ int runInteractions(QQuickWindow* w,Bridge* b){
     click("autoPool");settle();
     expect(b->dhcpInfo(5)["excluded"].toList().size()==2,"automatic DHCP protects printer and DNS");
     expect(!b->grade().contains(false),"check pool and two web clients");
-    b->advance(5*SEC);click("dhcpTab1");settle();
+    waitLease(1,12);waitLease(2,12);click("dhcpTab1");settle();
     Map live{{"mode","live"},{"name","LAN1"}};expect(num(b->dhcpInfo(5,live),"bound")==2,"show both leases in pool");
     click("dhcpTab0");click("editPool");click("fieldАренда, мин");key(Qt::Key_A,"",Qt::ControlModifier);type("60");click("savePool");settle();
     expect(num(b->dhcpInfo(5),"minutes")==60,"change lease time");
     click("node1");settle();click("leaseTimes");click("releaseLease");b->advance(SEC);settle();
     expect(num(b->dhcpInfo(5,live),"bound")==1&&str(b->info(1),"ip").isEmpty(),"release current address");
-    click("requestLease");b->advance(SEC);settle();
+    click("requestLease");waitLease(1);
     expect(num(b->dhcpInfo(5,live),"bound")==2&&!str(b->info(1),"ip").isEmpty(),"obtain new address");
     b->example(20);settle();
     // The full hit area contains the device label. Its center lies precisely
@@ -1850,7 +2363,7 @@ int runInteractions(QQuickWindow* w,Bridge* b){
     b->example(37);settle();click("node3");click("routerProtocols");settle();
     click("fieldМоя AS");type("65001");click("startBgp");settle();
     expect(b->info(3)["bgp"].toMap()["asn"]=="65001","start BGP");
-    click("fieldIPv4 соседа");type("192.0.2.2");click("fieldAS соседа");type("64550");click("applyBgpPeer");settle();
+    click("fieldIP соседа");type("192.0.2.2");click("fieldAS соседа");type("64550");click("applyBgpPeer");settle();
     expect(b->info(3)["bgp"].toMap()["peers"].toList().size()==1,"create neighbor");
     click("Сети");click("fieldАдрес сети");type("10.37.1.0");click("applyBgpNetwork");settle();
     expect(b->info(3)["bgp"].toMap()["networks"].toList().size()==1,"announce BGP prefix");
@@ -1898,6 +2411,8 @@ int runInteractions(QQuickWindow* w,Bridge* b){
     expect(b->webPage(1).contains("Библиотека"),"retry proxy after import");
     expect(b->openPreset("12-home"),"home template");settle();
     click("sampleStep1");b->advance(SEC);settle();
+    expect(str(b->webStatus(2),"state")=="wait"&&!flag(b->info(2),"bound"),"Wi-Fi browser waits for address checks");
+    waitLease(2);b->advance(SEC);settle();
     expect(b->webPage(2).contains("Домашний кинотеатр"),"first Wi-Fi request while DHCP is starting");
     click("Снять выделение");settle();click("sampleStep2");settle();
     expect(prop("section")=="protocols"&&prop("protocolPage")=="nat","inspect home NAT");

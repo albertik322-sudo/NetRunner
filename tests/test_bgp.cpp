@@ -1,4 +1,5 @@
 #include "Cli.h"
+#include "SwitchL2.h"
 #include <iostream>
 using namespace net;
 static int checks=0,failures=0;
@@ -260,24 +261,225 @@ static void reflect(bool ibgp){
     l.bgpNetworks.insert(*bgp::parsePrefix("10.0.1.0/24"));run(3);
     EXPECT(aIn.limitReached&&aIn.session.state==bgp::Idle);
     EXPECT(!m.bgpTable.count(keyA)&&!r.bgpTable.count(keyA)&&m.bgpTable.count(keyB));
+    const auto loss=m.bgpTcp.retransmitted;
     run(6);EXPECT(aIn.limitReached);
+    EXPECT(m.bgpTcp.retransmitted==loss);
+    EXPECT(!m.bgpTcp.conns.count(connection)||m.bgpTcp.conns.at(connection).state==TcpState::TimeWait||
+           m.bgpTcp.conns.at(connection).state==TcpState::Closed);
     config(c,"router bgp 65002\nneighbor 10.0.1.1 maximum-prefix 5\nend");
     c.execute("clear ip bgp 10.0.1.1");run(20);
     EXPECT(!aIn.limitReached&&aIn.session.state==bgp::Established);
     EXPECT(lab.reaches(a,b.ip));
+}
+static void updates(){
+    Lab l;Router a,b;Host x;
+    l.pc(x,"10.0.1.3");l.router(a,"10.0.0.1","10.0.1.1");l.router(b,"10.0.0.2","10.0.2.1");
+    l.wire(a,0,b,0);l.wire(x,0,a,1);
+    a.bgpAs=64496;b.bgpAs=64497;
+    a.bgpSetPeer(b.ifaces[0].ip,b.bgpAs);b.bgpSetPeer(a.ifaces[0].ip,a.bgpAs);
+    auto& p=a.bgpPeers.begin()->second;
+    p.interval=8;
+    auto& session=p.session;
+    auto& remote=b.bgpPeers.begin()->second.session;
+    auto run=[&](int seconds){EXPECT(l.e.runUntil(l.e.now()+seconds*SEC,100000));};
+    for(unsigned i=0;i<500;i++){
+        auto ip=Ipv4(0xc6120000u+(i<<8));a.addStaticRoute(ip,24,x.ip);a.bgpNetworks.emplace(ip.v,maskBits(24));
+    }
+    run(2);
+    EXPECT(session.state==bgp::Established&&remote.received.size()==500);
+    EXPECT(session.updateCount==1&&session.sent.size()==500&&session.deferred==0);
+    auto k=*a.bgpNetworks.begin();auto extra=*bgp::parsePrefix("10.0.1.0/24");
+    a.bgpNetworks.insert(extra);a.bgpNetworks.erase(k);p.med=42;run(1);
+    EXPECT(remote.received.count(k)&&remote.received.at(extra).med==42);
+    EXPECT(session.deferred==500&&session.updateCount==2);
+    p.med=72;run(1);p.med=31;run(1);
+    EXPECT(session.deferred==501&&session.updateCount==2);
+    run(5);EXPECT(remote.received.size()==500&&!remote.received.count(k)&&remote.received.at(extra).med==42);
+    EXPECT(session.deferred==1&&session.updateCount==4);
+    run(3);EXPECT(session.deferred==0&&session.updateCount==5);
+    for(const auto& [key,info]:remote.received)EXPECT(info.med==31&&session.sent.at(key).med==31);
+    // Refresh bypasses the advertisement timer. Reverting an unannounced
+    // change before expiry must never withdraw a currently working route.
+    EXPECT(b.bgpRefresh(a.ifaces[0].ip,true));run(1);EXPECT(session.updateCount==6);
+    a.bgpNetworks.erase(extra);run(1);EXPECT(session.deferred==1);
+    a.bgpNetworks.insert(extra);run(9);EXPECT(!session.deferred&&session.updateCount==6);
+    a.bgpNetworks.clear();run(2);
+    EXPECT(remote.received.empty()&&session.updateCount==7&&session.sent.empty());
+}
+static void sharedNext(){
+    Lab l;Router a,b,c;Host x;SwitchL2 sw;sw.eng=&l.e;sw.stpEnabled=false;
+    l.pc(x,"10.0.1.3");l.router(a,"10.0.0.1","10.0.1.1");l.router(b,"10.0.0.2","10.0.2.1");l.router(c,"10.0.0.3","10.0.3.1");
+    for(int i=0;i<3;i++)sw.addSwitchPort("Fa"+std::to_string(i));
+    l.assign(sw);l.wire(a,0,sw,0);l.wire(b,0,sw,1);l.wire(c,0,sw,2);l.wire(x,0,a,1);
+    a.bgpAs=64496;b.bgpAs=64497;c.bgpAs=64498;
+    for(auto r:{&a,&c}){
+        r->bgpSetPeer(b.ifaces[0].ip,b.bgpAs);b.bgpSetPeer(r->ifaces[0].ip,r->bgpAs);
+    }
+    auto k=*bgp::parsePrefix("10.0.1.0/24");a.bgpNetworks.insert(k);
+    EXPECT(l.e.runUntil(4*SEC,100000));Route out;
+    EXPECT(c.lookup(x.ip,out)&&out.nextHop==a.ifaces[0].ip);
+    b.bgpPeers.at(c.ifaces[0].ip).nextHopSelf=true;
+    EXPECT(l.e.runUntil(7*SEC,100000));EXPECT(c.lookup(x.ip,out)&&out.nextHop==b.ifaces[0].ip);
+    auto& peer=c.bgpPeers.at(b.ifaces[0].ip);
+    bgp::Path path;path.as={b.bgpAs};path.next=ip("10.0.3.17");
+    auto data=bgp::announce(k,path,false);
+    c.bgpMessage(b.ifaces[0].ip,peer,bgp::Update,data.data()+19,data.size()-19);
+    EXPECT(!peer.session.received.count(k)&&peer.session.rejected==1);
+}
+static void routedSources(){
+    Lab l;Router a,b,m;Host x,y;
+    l.pc(x,"10.0.1.9");l.pc(y,"10.0.2.9");
+    l.router(a,"192.0.2.1","10.0.1.1");l.router(m,"192.0.2.2","198.51.100.2");l.router(b,"198.51.100.1","10.0.2.1");
+    l.wire(a,0,m,0);l.wire(m,1,b,0);l.wire(a,1,x,0);l.wire(b,1,y,0);
+    m.addStaticRoute(ip("10.0.1.0"),24,a.ifaces[0].ip);m.addStaticRoute(ip("10.0.2.0"),24,b.ifaces[0].ip);
+    a.addStaticRoute(b.ifaces[1].ip,32,m.ifaces[0].ip);b.addStaticRoute(a.ifaces[1].ip,32,m.ifaces[1].ip);
+    a.bgpAs=b.bgpAs=65000;
+    a.bgpSetPeer(b.ifaces[1].ip,b.bgpAs);b.bgpSetPeer(a.ifaces[1].ip,a.bgpAs);
+    a.bgpNetworks.insert(*bgp::parsePrefix("10.0.1.0/24"));b.bgpNetworks.insert(*bgp::parsePrefix("10.0.2.0/24"));
+    for(auto r:{&a,&b})r->bgpPeers.begin()->second.source="Gi0/1";
+    EXPECT(l.e.runUntil(5*SEC,100000));
+    for(auto r:{&a,&b}){
+        auto& s=r->bgpPeers.begin()->second.session;
+        EXPECT(s.state==bgp::Established&&s.local==r->ifaces[1].ip&&s.received.size()==1);
+    }
+    l.cables[2]->signal=false;a.refreshRoutingLinks();EXPECT(l.e.runUntil(7*SEC,100000));
+    EXPECT(a.bgpPeers.begin()->second.session.state==bgp::Idle&&a.bgpTable.empty());
+    l.cables[2]->signal=true;a.refreshRoutingLinks();EXPECT(l.e.runUntil(120*SEC,100000));
+    EXPECT(a.bgpPeers.begin()->second.session.state==bgp::Established&&a.bgpTable.size()==2);
+}
+static void optionalAttributes(){
+    bgp::Path a;a.next=ip("10.8.8.8");a.as={65000};
+    a.extensions[234]={0xab,0xcd};a.extensions[238].resize(350,0xaf);
+    auto data=bgp::announce({0,0},a,false);
+    EXPECT(!data.empty());bgp::Delta d;
+    EXPECT(bgp::parseUpdate(data.data()+19,data.size()-19,d)&&!d.treatAsWithdraw&&d.path==a);
+    auto pos=std::find(data.begin()+23,data.end(),234);
+    EXPECT(pos!=data.end()&&pos[-1]==0xe0);
+    if(pos!=data.end()){
+        pos[-1]=0x80;EXPECT(bgp::parseUpdate(data.data()+19,data.size()-19,d)&&!d.path.extensions.count(234));
+    }
+}
+static void collisions(){
+    for(int mode=0;mode<5;mode++){
+        Lab lab;Router a,b;
+        lab.router(a,"192.0.2.1","10.0.1.1");lab.router(b,"192.0.2.2","10.0.2.1");
+        lab.wire(a,0,b,0);
+        // Higher ID intentionally differs from the higher TCP address.
+        a.bgpRouterId=ip("10.11.0.3");b.bgpRouterId=mode==1||mode==4?a.bgpRouterId:ip("10.11.0.2");
+        a.bgpAs=64496;b.bgpAs=mode==4?64496:4200000001u;
+        auto& p=a.bgpPeers[b.ifaces[0].ip];auto& q=b.bgpPeers[a.ifaces[0].ip];
+        p.asn=b.bgpAs;q.asn=a.bgpAs;
+        if(mode==2||mode==3)p.passive=true;
+        if(mode==3)q.passive=true;
+        int syn=0,cease=0,bad=0;
+        lab.cables[0]->observe=[&](const FrameSight& s){
+            auto& f=*s.frame;
+            if(f.size()<54||rd16(f.data()+12)!=ETH_IPV4||f.data()[23]!=6)return;
+            auto tcp=f.data()+34;
+            auto skip=(tcp[12]>>4)*4;
+            int len=int(rd16(f.data()+16))-20-skip;
+            if((tcp[13]&TCP_SYN)&&!(tcp[13]&TCP_ACK))++syn;
+            if(len<21||size_t(34+skip+len)>f.size()||tcp[skip+18]!=bgp::Notification)return;
+            if(tcp[skip+19]==6&&tcp[skip+20]==7)++cease;
+            if(tcp[skip+19]==2&&tcp[skip+20]==3)++bad;
+        };
+        a.refreshRoutingLinks();b.refreshRoutingLinks();
+        EXPECT(lab.e.runUntil(2*SEC,20'000));
+        if(mode==4){
+            EXPECT(bad&&p.session.state!=bgp::Established&&q.session.state!=bgp::Established);continue;
+        }
+        if(mode==3){
+            EXPECT(!syn&&p.session.state==bgp::Active&&q.session.state==bgp::Active);continue;
+        }
+        EXPECT(p.session.state==bgp::Established&&q.session.state==bgp::Established);
+        EXPECT(p.session.initiated==(mode==0)&&p.session.initiated!=q.session.initiated);
+        EXPECT(!p.alternate.connection&&!q.alternate.connection);
+        EXPECT(mode==2?!cease&&syn==1:cease>0&&syn==2&&p.collisions+q.collisions>0);
+        auto count=[&](Router& r){
+            unsigned total=0;
+            for(auto& row:r.bgpTcp.conns)if(row.second.state==TcpState::Established)++total;
+            return total;
+        };
+        EXPECT(count(a)==1&&count(b)==1);
+        // A new connection cannot replace an established session.
+        auto saved=q.session.connection;
+        auto id=a.bgpTcp.connect(a.ifaces[0].ip,b.ifaces[0].ip,bgp::port);
+        EXPECT(lab.e.runUntil(3*SEC,20000));auto op=bgp::open(a.bgpAs,a.bgpRid(),30);
+        EXPECT(a.bgpTcp.send(id,op.data(),op.size()));
+        EXPECT(lab.e.runUntil(4*SEC,20000));
+        EXPECT(q.session.connection==saved&&q.session.state==bgp::Established&&!q.alternate.connection);
+        EXPECT(q.collisions>0&&cease>=1);
+        a.bgpTcp.closeConn(id);
+        EXPECT(lab.e.runUntil(135*SEC,20000));
+        EXPECT(q.session.connection==saved&&count(a)==1&&count(b)==1);
+    }
+}
+static void remoteBgp(){
+    Lab lab;Host x,y;Router a,b,m;
+    lab.pc(x,"10.0.1.9","10.0.1.1");lab.pc(y,"10.0.2.9","10.0.2.1");
+    lab.router(a,"192.0.2.1","10.0.1.1");lab.router(m,"192.0.2.2","198.51.100.2");lab.router(b,"198.51.100.1","10.0.2.1");
+    lab.wire(a,0,m,0);lab.wire(m,1,b,0);lab.wire(a,1,x,0);lab.wire(b,1,y,0);
+    m.addStaticRoute(ip("10.0.1.0"),24,a.ifaces[0].ip);m.addStaticRoute(ip("10.0.2.0"),24,b.ifaces[0].ip);
+    const auto left=a.ifaces[1].ip,right=b.ifaces[1].ip;
+    auto run=[&](int seconds=5){EXPECT(lab.e.runUntil(lab.e.now()+seconds*SEC,90'000));};
+    Cli ca,cb;setupRouterCli(ca,a);setupRouterCli(cb,b);
+    config(ca,"router bgp 64496\nneighbor 10.0.2.1 remote-as 64497\nneighbor 10.0.2.1 update-source Gi0/1\nnetwork 10.0.1.0 mask 255.255.255.0\nend");
+    config(cb,"router bgp 64497\nneighbor 10.0.1.1 remote-as 64496\nneighbor 10.0.1.1 update-source Gi0/1\nnetwork 10.0.2.0 mask 255.255.255.0\nend");
+    auto& p=a.bgpPeers.at(right);auto& q=b.bgpPeers.at(left);
+    auto active=[&]{return p.session.state==bgp::Established&&q.session.state==bgp::Established;};
+    b.addStaticRoute(left,32,m.ifaces[1].ip);
+    a.addStaticRoute({},0,m.ifaces[0].ip);
+    run();EXPECT(!active()&&p.session.state==bgp::Idle&&q.session.state==bgp::Idle);
+    config(ca,"router bgp 64496\nneighbor 10.0.2.1 ebgp-multihop 2\nend");
+    run(2);EXPECT(p.session.state==bgp::Idle); // default route is insufficient
+    a.staticRoutes.clear();a.addStaticRoute(right,32,m.ifaces[0].ip);
+    config(cb,"router bgp 64497\nneighbor 10.0.1.1 ebgp-multihop 1\nneighbor 10.0.1.1 disable-connected-check\nend");
+    std::set<int> observed;
+    lab.cables[1]->observe=[&](const FrameSight& s){
+        auto& f=*s.frame;
+        if(f.size()>=54&&rd16(f.data()+12)==ETH_IPV4&&f.data()[23]==6&&s.dir==0)
+            observed.insert(f.data()[22]);
+    };
+    run();EXPECT(!active()&&observed.count(1)); // return TTL of 1 expires at m
+    config(cb,"router bgp 64497\nno neighbor 10.0.1.1 disable-connected-check\nneighbor 10.0.1.1 ebgp-multihop 2\nend");
+    run(20);EXPECT(active());
+    Route rt;EXPECT(a.lookup(y.ip,rt)&&rt.origin=='B'&&rt.nextHop==m.ifaces[0].ip);
+    EXPECT(lab.reaches(x,y.ip)&&lab.reaches(y,x.ip));
+    auto established=p.session.connection;
+    config(ca,"router bgp 64496\nbgp ebgp-requires-policy\nend");run(1);
+    EXPECT(active()&&p.session.connection==established&&p.session.sent.empty()&&q.session.received.empty());
+    EXPECT(!a.lookup(y.ip,rt)&&!b.lookup(x.ip,rt)&&!p.session.received.empty());
+    config(ca,"ip prefix-list LAB permit 10.0.0.0/8 le 24\nrouter bgp 64496\nneighbor 10.0.2.1 prefix-list LAB in\nend");run(1);
+    EXPECT(a.lookup(y.ip,rt)&&!b.lookup(x.ip,rt));
+    config(ca,"router bgp 64496\nneighbor 10.0.2.1 prefix-list LAB out\nend");run(1);
+    EXPECT(p.session.connection==established&&lab.reaches(x,y.ip));
+    config(ca,"router bgp 64496\nno neighbor 10.0.2.1 ebgp-multihop\nneighbor 10.0.2.1 ttl-security hops 2\nend");
+    run();EXPECT(!active()&&p.ttlDrops>0);
+    config(cb,"router bgp 64497\nno neighbor 10.0.1.1 ebgp-multihop\nneighbor 10.0.1.1 ttl-security hops 2\nend");
+    run(21);EXPECT(active()&&observed.count(254)&&lab.reaches(x,y.ip));
+    EXPECT(p.minTtl()==254&&p.ttl(false)==255);
+    a.bgpTransport(p,0,1,true,false,"Gi0/1");
+    run(8);EXPECT(!active()&&p.ttlDrops>0&&p.minTtl()==255);
+    a.bgpTransport(p,0,2,false,false,"Gi0/1");run(22);EXPECT(active());
+    a.staticRoutes.clear();run(2);
+    EXPECT(!active()&&p.session.state==bgp::Idle&&!a.lookup(y.ip,rt));
 }
 static void commands(){
     Lab lab;Router first,restored;
     lab.router(first,"10.0.0.1","10.0.1.1");lab.router(restored,"0.0.0.0","0.0.0.0");
     Cli a,b;setupRouterCli(a,first);setupRouterCli(b,restored);
     config(a,"router bgp 4200000013\nbgp router-id 10.77.0.1\ntimers bgp 4 12\nneighbor 10.0.1.2 remote-as 65100\nneighbor 10.0.1.2 next-hop-self\nneighbor 10.0.1.2 local-preference 110\nneighbor 10.0.1.2 med 11\nnetwork 10.0.0.0 mask 255.255.255.0\nend");
-    config(a,"ip prefix-list LAN seq 7 permit 10.0.0.0/8 ge 12 le 24\nip prefix-list LAN seq 9 deny 0.0.0.0/0 le 32\nrouter bgp 4200000013\nbgp cluster-id 10.20.0.1\nneighbor 10.0.1.2 prefix-list LAN out\nneighbor 10.0.1.2 set-community no-export\nneighbor 10.0.1.2 maximum-prefix 19\nneighbor 10.0.0.2 remote-as 4200000013\nneighbor 10.0.0.2 route-reflector-client\nend");
+    config(a,"ip prefix-list LAN seq 7 permit 10.0.0.0/8 ge 12 le 24\nip prefix-list LAN seq 9 deny 0.0.0.0/0 le 32\nrouter bgp 4200000013\nbgp cluster-id 10.20.0.1\nneighbor 10.0.1.2 prefix-list LAN out\nneighbor 10.0.1.2 set-community no-export\nneighbor 10.0.1.2 maximum-prefix 19\nneighbor 10.0.0.2 remote-as 4200000013\nneighbor 10.0.0.2 route-reflector-client\nneighbor 10.0.0.2 update-source Gi0/0\nneighbor 10.0.1.2 advertisement-interval 30\nend");
+    config(a,"router bgp 4200000013\nbgp ebgp-requires-policy\nneighbor 10.0.1.2 ebgp-multihop\nneighbor 10.0.1.2 transport connection-mode passive\nneighbor 10.0.1.2 update-source Gi0/0\nneighbor 10.0.1.9 remote-as 64512\nneighbor 10.0.1.9 ttl-security hops 4\nend");
     auto text=routerConfig(first);config(b,text);
+    EXPECT(restored.bgpRequirePolicy&&restored.bgpPeers.at(ip("10.0.1.2")).multihop==255);
+    EXPECT(restored.bgpPeers.at(ip("10.0.1.9")).gtsm==4&&restored.bgpPeers.at(ip("10.0.1.2")).passive);
     EXPECT(restored.bgpFilters.at("LAN").size()==2&&restored.bgpCluster()==ip("10.20.0.1"));
     EXPECT(restored.bgpPeers.at(ip("10.0.0.2")).client&&restored.bgpPeers.at(ip("10.0.1.2")).maxPrefixes==19);
     EXPECT(restored.bgpPeers.at(ip("10.0.1.2")).tag==bgp::noExport);
     EXPECT(restored.bgpPeers.at(ip("10.0.1.2")).outbound=="LAN");
     EXPECT(routerConfig(restored)==text);
+    EXPECT(restored.bgpPeers.at(ip("10.0.0.2")).source=="Gi0/0"&&restored.bgpPeers.at(ip("10.0.1.2")).interval==30);
     EXPECT(b.execute("sh ip bgp su").find("4200000013")!=std::string::npos);
     EXPECT(b.execute("show ip bgp neighbors").find("65100")!=std::string::npos);
     config(b,"router bgp 4200000013");
@@ -285,12 +487,14 @@ static void commands(){
     EXPECT(b.execute("neighbor 10.0.1.1 remote-as 1234")[0]=='%');
     EXPECT(b.execute("neighbor 10.0.1.2 remote-as 4294967296")[0]=='%');
     EXPECT(b.execute("timers bgp 20 9")[0]=='%');
+    for(auto line:{"neighbor 10.0.1.2 ttl-security hops 2","neighbor 10.0.1.2 ebgp-multihop 256","neighbor 10.0.0.2 ebgp-multihop 2","neighbor 10.0.1.9 ttl-security hops 0"})
+        EXPECT(b.execute(line).find('%')==0);
     config(b,"no neighbor 10.0.1.2\nno network 10.0.0.0 mask 255.255.255.0\nexit\nno router bgp 4200000013");
     EXPECT(!restored.bgpAs&&restored.bgpPeers.empty()&&restored.bgpNetworks.empty());
 }
 int main(){
-    codec();codecPolicy();commands();reflect(true);reflect(false);
-    session(false);session(true);
+    codec();codecPolicy();commands();collisions();remoteBgp();reflect(true);reflect(false);
+    session(false);session(true);updates();sharedNext();routedSources();optionalAttributes();
     std::cout<<"BGP checks "<<checks<<" failed "<<failures<<"\n";
     return failures?1:0;
 }

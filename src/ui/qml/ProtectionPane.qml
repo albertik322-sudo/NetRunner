@@ -6,7 +6,19 @@ Column {
     required property var inspector
     property int page:0
     property var fields:inspector.dataMap.protection||({})
-    property var live:{let update=inspector.app.heartbeat;return sim.info(inspector.uid).protection||({})}
+    property var view:{let update=inspector.app.heartbeat;return sim.info(inspector.uid)}
+    property var live:view?.protection||({})
+    property var status:view?.ports?.[pick.currentIndex]||({})
+    property bool globalOpen:false
+    property var causes:["dhcp-rate-limit","arp-inspection","bpduguard","psecure-violation"]
+    property var causeLabels:["Лимит DHCP","Лимит ARP","BPDU Guard","Port Security"]
+    property var recover:[]
+    function causeName(code){return causeLabels[causes.indexOf(code)]||code||""}
+    function markRecovery(code,enable){
+        let next=recover.filter(x=>x!==code)
+        if(enable)next.push(code)
+        recover=next
+    }
     property var ports:inspector.dataMap.ports||[]
     property var port:ports[pick.currentIndex]||({})
     property int vlan:Number((fields.vlans||[])[vlans.currentIndex]||port.vlan||1)
@@ -31,7 +43,17 @@ Column {
         source.checked=!!p.source
         guard.checked=!!p.guard
         rate.value=String(p.storm||0)
-        details=guard.checked||!!p.storm||sim.lesson.code===42
+        dhcpLimit.value=String(p.dhcpLimit||0)
+        arpAuto.checked=(p.daiLimit??-1)<0
+        arpLimit.value=String(arpAuto.checked?(p.arpLimit||0):p.daiLimit)
+        circuit.checked=!!fields.circuit
+        srcCheck.checked=!!((fields.validation??1)&1)
+        dstCheck.checked=!!(fields.validation&2)
+        addrCheck.checked=!!(fields.validation&4)
+        recover=Array.from(fields.recovery||[])
+        interval.value=String(fields.interval||300)
+        details=guard.checked||!!p.storm||sim.lesson.code===42||!!p.dhcpLimit||!arpAuto.checked
+        globalOpen=false
         trials=[];ran=false;expanded=-1;stale=false;binding=false
     }
     function activate(){
@@ -42,13 +64,15 @@ Column {
     function change(values){
         values.op="protection"
         if(sim.configure(inspector.uid,values)){
-            inspector.app.message("Настройки защиты применены")
+            inspector.app.message(values.mode==="recover"?"Порт включён повторно":"Настройки защиты применены")
             stale=ran;return true
         }
         return false
     }
     function applyPolicy(){
         change({mode:"policy",port:port.name,vlan:vlan,snooping:snooping.checked,dai:inspect.checked,
+            circuit:circuit.checked,validation:(srcCheck.checked?1:0)+(dstCheck.checked?2:0)+(addrCheck.checked?4:0),
+            recovery:recover,interval:interval.value,dhcpLimit:dhcpLimit.value,daiLimit:arpAuto.checked?-1:arpLimit.value,
             dhcpTrusted:dhcpTrust.checked,arpTrusted:arpTrust.checked,source:source.checked,bpdu:guard.checked,rate:rate.value})
     }
     function test(){
@@ -74,6 +98,16 @@ Column {
     }
     Column {
         visible:pane.page===0;width:parent.width;spacing:9
+        Column {
+            width:parent.width;spacing:6;visible:!!pane.status.fault
+            Para {text:"Порт отключён защитой. "+pane.causeName(pane.status.fault)+" · VLAN "+(pane.status.faultVlan||pane.vlan);color:Theme.amber;strong:true}
+            Para {small:true;text:(pane.status.retry?"До повторного включения "+pane.status.retry+" с. ":"")+"Сверьте журнал и правила. Если причина останется, порт снова отключится."}
+            RowLayout {
+                width:parent.width
+                Btn {objectName:"recoverPort";text:"Включить порт";symbol:"power";Layout.fillWidth:true;onClicked:pane.change({mode:"recover",port:pane.port.name})}
+                Btn {text:"Журнал";onClicked:pane.page=3}
+            }
+        }
         RowLayout {
             width:parent.width
             Txt {text:"Вся VLAN";strong:true;Layout.fillWidth:true}
@@ -88,11 +122,40 @@ Column {
         Check {id:dhcpTrust;text:"Доверять ответам DHCP";objectName:"trustDhcp";width:parent.width;help:"Для порта настоящего DHCP-сервера или линии к нему. Не включайте на клиентской розетке."}
         Check {id:arpTrust;text:"Доверять сообщениям ARP";objectName:"trustArp";width:parent.width;help:"Исключить этот порт из проверки DAI. Для одного статического устройства лучше указать привязку."}
         Check {id:source;text:"IP Source Guard";objectName:"sourceGuard";width:parent.width;help:"Проверять исходный IP, MAC, VLAN и порт по таблице привязок. Включайте только на клиентских портах."}
-        Btn {symbol:pane.details?"caret-down":"caret-right";text:"Защита линии";compact:true;onClicked:pane.details=!pane.details}
+        Btn {objectName:"protectionLine";symbol:pane.details?"caret-down":"caret-right";text:"Защита линии";compact:true;onClicked:pane.details=!pane.details}
         Column {
             width:parent.width;spacing:7;visible:pane.details
             Check {id:guard;text:"BPDU Guard";objectName:"bpduProtection";width:parent.width;help:"Отключить порт при появлении BPDU. Выбирайте клиентские порты, где между коммутаторами нет связи."}
             ConfigField {id:rate;label:"Лимит Broadcast, кадров/с";hint:"Сколько широковещательных кадров принять за секунду. Ноль отключает ограничение."}
+            ConfigField {id:dhcpLimit;objectName:"protectDhcpLimit";label:"Лимит DHCP, пакетов/с";hint:"Считаем входящие пакеты в VLAN с DHCP Snooping. Допустимо от 1 до 2048. Ноль снимает лимит."}
+            Check {id:arpAuto;objectName:"protectDaiAuto";text:"Авто для ARP"+(checked?(arpTrust.checked?" · без лимита":" · 15 пакетов/с"):"");width:parent.width;help:"При DAI доверенные порты по умолчанию не ограничены. На остальных портах допускается 15 пакетов ARP за секунду."}
+            ConfigField {id:arpLimit;visible:!arpAuto.checked;label:"Лимит ARP, пакетов/с";hint:"От 1 до 2048. Укажите 0, чтобы снять лимит на этом порту."}
+            Para {visible:inspect.checked||snooping.checked;small:true;text:"Лимиты DHCP и ARP отключают порт при превышении. Лимит Broadcast отбрасывает лишние кадры и оставляет порт включённым."}
+        }
+        Btn {objectName:"protectGlobal";symbol:pane.globalOpen?"caret-down":"caret-right";text:"Весь коммутатор";compact:true;onClicked:pane.globalOpen=!pane.globalOpen;help:"Опция 82, дополнительные проверки ARP и восстановление портов."}
+        Column {
+            width:parent.width;spacing:7;visible:pane.globalOpen
+            Check {id:circuit;objectName:"protectCircuit";text:"DHCP · добавлять опцию 82";width:parent.width;help:"В запросах с клиентских портов указывать VLAN, разъём и коммутатор. Действует в VLAN с DHCP Snooping."}
+            Para {visible:circuit.checked;small:true;text:"На пути к серверу нужен доверенный порт DHCP. На ближайшем ретрансляторе или сервере разрешите опцию 82 от коммутатора."}
+            Para {visible:!!pane.live.circuit;small:true;text:"Добавлено меток "+(pane.live.stamps||0)+"   ·   Возвращено "+(pane.live.returns||0)+(pane.live.skips?"   ·   Пропуски по MTU "+pane.live.skips:"")}
+            Txt {text:"Дополнительные проверки DAI";strong:true;small:true}
+            Check {id:srcCheck;objectName:"protectSrc";text:"MAC отправителя";width:parent.width;help:"Сверить адреса отправителя в Ethernet и ARP."}
+            Check {id:dstCheck;objectName:"protectDst";text:"MAC получателя ответа";width:parent.width;help:"Сверить MAC получателя в Ethernet и ответе ARP. На запросы проверка не действует."}
+            Check {id:addrCheck;objectName:"protectIp";text:"Проверять адреса IPv4";width:parent.width;help:"Отклонять нулевой, групповой и ограниченный широковещательный адрес отправителя. В ответах проверять и адрес получателя."}
+            Para {visible:addrCheck.checked;color:Theme.amber;small:true;text:"Строгая проверка отклонит и пробные запросы с 0.0.0.0, которыми клиент проверяет, свободен ли адрес."}
+            Txt {text:"Автоматически включать порт";strong:true;small:true}
+            Para {small:true;text:"Отметьте причины, при которых коммутатор сам повторит попытку. Остальные блокировки снимаются вручную."}
+            Repeater {
+                model:pane.causes
+                delegate:Check {
+                    required property int index
+                    required property string modelData
+                    text:pane.causeLabels[index];objectName:"retryCause"+index;width:parent.width
+                    checked:pane.recover.includes(modelData)
+                    onToggled:pane.markRecovery(modelData,checked)
+                }
+            }
+            ConfigField {id:interval;visible:pane.recover.length>0;label:"Пауза перед включением, с";hint:"От 30 до 86 400 секунд. Таймер следует времени симуляции."}
         }
         Btn {width:parent.width;text:"Применить";primary:true;objectName:"applyProtection";symbol:"check";onClicked:pane.applyPolicy()}
     }

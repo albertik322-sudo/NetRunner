@@ -237,7 +237,7 @@ Popup {
             id:conn;spacing:12
             property var a:sim.info(app.pendingCable.a||0)
             property var b:sim.info(app.pendingCable.b||0)
-            function free(device){return (device.ports||[]).filter(p=>!p.sub&&!p.used&&!p.radio).map(p=>p.name)}
+            function free(device){return (device.ports||[]).filter(p=>!p.sub&&!p.loopback&&!p.gre&&!p.used&&!p.radio).map(p=>p.name)}
             Txt {text:(conn.a.name||"")+" → "+(conn.b.name||"");strong:true;elide:Text.ElideRight;width:parent.width}
             RowLayout{
                 width:parent.width

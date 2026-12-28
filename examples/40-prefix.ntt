@@ -1,0 +1,261 @@
+{
+    "cables": [
+        {
+            "a": 1,
+            "b": 3,
+            "id": 6,
+            "kind": "cross",
+            "length": 15,
+            "pa": "eth0",
+            "pb": "Gi0/0"
+        },
+        {
+            "a": 2,
+            "b": 3,
+            "id": 7,
+            "kind": "cross",
+            "length": 15,
+            "pa": "eth0",
+            "pb": "Gi0/1"
+        },
+        {
+            "a": 3,
+            "b": 4,
+            "id": 8,
+            "kind": "cross",
+            "length": 15,
+            "pa": "Gi0/2",
+            "pb": "Gi0/0"
+        },
+        {
+            "a": 4,
+            "b": 5,
+            "id": 9,
+            "kind": "cross",
+            "length": 15,
+            "pa": "Gi0/1",
+            "pb": "eth0"
+        }
+    ],
+    "devices": [
+        {
+            "dhcp": false,
+            "dns": "",
+            "gateway": "",
+            "id": 1,
+            "ip": "",
+            "ipv6": {
+                "forward": false,
+                "ports": [
+                    {
+                        "advertise": 0,
+                        "dns": "",
+                        "first": 256,
+                        "gateway": "",
+                        "index": 0,
+                        "ip": "",
+                        "last": 511,
+                        "lifetime": 3600,
+                        "mode": 1,
+                        "prefix": 64
+                    }
+                ],
+                "routes": []
+            },
+            "modules": 0,
+            "name": "Кабинет",
+            "power": true,
+            "prefix": 24,
+            "services": {},
+            "type": "pc",
+            "x": -333,
+            "y": -105
+        },
+        {
+            "dhcp": false,
+            "dns": "",
+            "gateway": "",
+            "id": 2,
+            "ip": "",
+            "ipv6": {
+                "forward": false,
+                "ports": [
+                    {
+                        "advertise": 0,
+                        "dns": "",
+                        "first": 256,
+                        "gateway": "",
+                        "index": 0,
+                        "ip": "",
+                        "last": 511,
+                        "lifetime": 3600,
+                        "mode": 1,
+                        "prefix": 64
+                    }
+                ],
+                "routes": []
+            },
+            "modules": 0,
+            "name": "Гости",
+            "power": true,
+            "prefix": 24,
+            "services": {},
+            "type": "pc",
+            "x": -333,
+            "y": 105
+        },
+        {
+            "config": "hostname R3\ninterface Gi0/0\n no shutdown\n exit\ninterface Gi0/1\n no shutdown\n exit\ninterface Gi0/2\n no shutdown\n exit\ninterface Gi0/3\n shutdown\n exit\nend\n",
+            "id": 3,
+            "ipv6": {
+                "forward": true,
+                "ports": [
+                    {
+                        "advertise": 1,
+                        "dns": "",
+                        "first": 256,
+                        "gateway": "",
+                        "index": 0,
+                        "ip": "",
+                        "last": 511,
+                        "lifetime": 3600,
+                        "mode": 4,
+                        "pdFrom": "HOME",
+                        "pdIndex": 1,
+                        "prefix": 64
+                    },
+                    {
+                        "advertise": 1,
+                        "dns": "",
+                        "first": 256,
+                        "gateway": "",
+                        "index": 1,
+                        "ip": "",
+                        "last": 511,
+                        "lifetime": 3600,
+                        "mode": 4,
+                        "pdFrom": "HOME",
+                        "pdIndex": 2,
+                        "prefix": 64
+                    },
+                    {
+                        "advertise": 0,
+                        "dns": "",
+                        "first": 256,
+                        "gateway": "",
+                        "index": 2,
+                        "ip": "",
+                        "last": 511,
+                        "lifetime": 3600,
+                        "mode": 3,
+                        "pdHint": 60,
+                        "pdName": "HOME",
+                        "prefix": 64
+                    }
+                ],
+                "routes": []
+            },
+            "modules": 0,
+            "name": "R3",
+            "power": true,
+            "type": "router",
+            "x": -105,
+            "y": 0
+        },
+        {
+            "config": "hostname R4\ninterface Gi0/0\n no shutdown\n exit\ninterface Gi0/1\n no shutdown\n exit\ninterface Gi0/2\n shutdown\n exit\ninterface Gi0/3\n shutdown\n exit\nend\n",
+            "id": 4,
+            "ipv6": {
+                "forward": true,
+                "ports": [
+                    {
+                        "advertise": 2,
+                        "dns": "",
+                        "first": 256,
+                        "gateway": "",
+                        "index": 0,
+                        "ip": "2001:db8:10::1",
+                        "last": 511,
+                        "lifetime": 90,
+                        "mode": 2,
+                        "pdGuard": true,
+                        "pdLength": 56,
+                        "pdPool": "2001:db8:500::/48",
+                        "prefix": 64
+                    },
+                    {
+                        "advertise": 0,
+                        "dns": "",
+                        "first": 256,
+                        "gateway": "",
+                        "index": 1,
+                        "ip": "2001:db8:20::1",
+                        "last": 511,
+                        "lifetime": 3600,
+                        "mode": 2,
+                        "prefix": 64
+                    }
+                ],
+                "routes": []
+            },
+            "modules": 0,
+            "name": "R4",
+            "power": true,
+            "type": "router",
+            "x": 119,
+            "y": 0
+        },
+        {
+            "dhcp": false,
+            "dns": "",
+            "gateway": "",
+            "id": 5,
+            "ip": "",
+            "ipv6": {
+                "forward": false,
+                "ports": [
+                    {
+                        "advertise": 0,
+                        "dns": "",
+                        "first": 256,
+                        "gateway": "2001:db8:20::1",
+                        "index": 0,
+                        "ip": "2001:db8:20::7",
+                        "last": 511,
+                        "lifetime": 3600,
+                        "mode": 2,
+                        "prefix": 64
+                    }
+                ],
+                "routes": []
+            },
+            "modules": 0,
+            "name": "Страница",
+            "power": true,
+            "prefix": 24,
+            "services": {
+                "http": true,
+                "op": "services",
+                "page": "<h2>Страница провайдера</h2><p>Ответ возвращается по маршруту к блоку, который получил ваш роутер.</p>"
+            },
+            "type": "server",
+            "x": 343,
+            "y": 0
+        }
+    ],
+    "format": "nettracer",
+    "lesson": {},
+    "notes": [
+        {
+            "h": 0,
+            "id": 10,
+            "text": "Две сети   /   DHCPv6-PD",
+            "w": 0,
+            "x": -75,
+            "y": -128
+        }
+    ],
+    "title": "Один блок на две сети",
+    "version": 1,
+    "walls": []
+}

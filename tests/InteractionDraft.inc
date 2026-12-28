@@ -34,7 +34,12 @@ if(QCoreApplication::arguments().contains("--draft-check")){
         const auto p=anchor->mapToScene(anchor->boundingRect().center());
         mouse(p,QEvent::MouseMove,Qt::NoButton);
         mouse(p,QEvent::MouseButtonPress,Qt::LeftButton);
+        auto wasPressed=anchor->property("pressed").toBool();
         b->changed();settle(85);
+        auto current=item("hintLink0-1");
+        if(!wasPressed||current!=anchor||!current->property("pressed").toBool())
+            qWarning()<<"hint lost"<<p<<rect<<pane->property("contentY")<<wasPressed<<(current==anchor)
+                      <<(current?current->mapToScene(current->boundingRect().center()):QPointF());
         mouse(p,QEvent::MouseButtonRelease,Qt::NoButton);settle(175);
         expect(item("consoleInput")&&prop("selected")=="1","hint press survives a status refresh");
     }else expect(false,"DNS hint available");

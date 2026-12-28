@@ -27,6 +27,11 @@ int main(int argc,char** argv){
             b.browse(1,"lab.local");
         }
         b.advance(SEC);
+        if(id==6){
+            auto checking=b.lessonExchange(false);
+            EXPECT(str(checking,"error").contains("ARP")&&!checking.contains("frames"));
+            b.advance(7*SEC);
+        }
         QStringList types=id==6?QStringList{"discover","offer","request","grant"}:
             id==8?QStringList{"get","ok"}:QStringList{"ask","answer","syn","synAck","ack","get","ok"};
         auto start=b.events("",0).size();
@@ -46,6 +51,8 @@ int main(int argc,char** argv){
             for(int i=0;i<types.size();++i){
                 auto row=frames.at(i).toMap();
                 EXPECT(str(row,"kind")==types[i]);
+                if(types[i]=="syn")EXPECT(str(row,"summary").contains("ECE, CWR"));
+                if(types[i]=="synAck")EXPECT(str(row,"summary").contains("ECE")&&!str(row,"summary").contains("CWR"));
                 auto serial=num(row,"serial");
                 EXPECT(serial>last);
                 last=serial;

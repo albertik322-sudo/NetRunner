@@ -48,8 +48,15 @@ Column {
     }
     function save(){
         let options=Object.assign({},params,{op:"services"})
-        if(kind==="dhcp")Object.assign(options,{dhcp:dhcp.checked,dhcpPort:dhcpPort.currentText,lease:leaseMinutes.value,from:fromIp.value,to:toIp.value,prefix:subnet.value,gateway:gw.value,dns:ns.value})
-        if(kind==="dns")Object.assign(options,{dnsOn:dns.checked,zone:zone.text})
+        if(kind==="dhcp")Object.assign(options,{dhcp:dhcp.checked,dhcpPort:dhcpPort.currentText,trustCircuit:accept82.checked,lease:leaseMinutes.value,from:fromIp.value,to:toIp.value,prefix:subnet.value,gateway:gw.value,dns:ns.value,dhcpRoutes:leasePaths.value})
+        if(kind==="dns"){
+            Object.assign(options,{dnsOn:dns.checked,zone:zone.text})
+            if(role.currentIndex||params.dnsMode){
+                options.dnsMode=["flat","zone","recursive"][role.currentIndex]
+                options.dnsOrigin=origin.value.trim();options.dnsRoots=roots.value.trim()
+                options.dnsMinimise=minimise.checked
+            }
+        }
         if(kind==="http")Object.assign(options,{http:http.checked,page:html.text})
         if(kind==="ntp")options.ntp=ntp.checked
         if(kind==="syslog")options.syslog=collectLogs.checked
@@ -92,7 +99,11 @@ Column {
                     ConfigField {id:subnet;label:"Префикс";value:String(svc.params.prefix||24);Layout.preferredWidth:80}
                 }
                 ConfigField {id:ns;visible:!svc.guided;label:"DNS для клиентов";value:svc.params.dns||""}
+                Check {id:accept82;objectName:"serverTrust82";visible:!svc.guided;width:parent.width
+                    checked:!!svc.params.trustCircuit;text:"Доверять опции 82 в этой сети"
+                    help:"Если коммутатор помечает запросы на общей линии с сервером, разрешите эти метки. Запросы через DHCP Relay с адресом giaddr обрабатываются отдельно."}
                 ConfigField {id:leaseMinutes;visible:!svc.guided;label:"Аренда, мин";value:String(svc.params.lease||1440);hint:"Срок выдачи адреса. 60 минут составляют час, 1440 минут составляют сутки."}
+                DhcpRoutes {id:leasePaths;visible:!svc.guided;gateway:gw.value;initial:svc.params.dhcpRoutes||""}
                 Btn {id:leaseToggle;visible:!svc.guided&&!!svc.params.dhcp;text:checked?"Скрыть аренды":"Посмотреть аренды";symbol:checked?"caret-down":"caret-right";compact:true;checkable:true}
                 DhcpLeases {app:panel.app;uid:panel.uid;details:true;visible:leaseToggle.visible&&leaseToggle.checked}
         }
@@ -102,15 +113,52 @@ Column {
         Check {id:dns;objectName:"dnsService";text:"Отвечать на запросы DNS";checked:!!svc.params.dnsOn}
         Column {
             visible:dns.checked;spacing:8;width:parent.width
-            Para {text:svc.guided?"Имя сайта и его адрес":"Записи A, CNAME и PTR";small:true;strong:true}
-            Memo {id:zone;objectName:"dnsZone";width:parent.width;height:svc.guided?80:108;mono:true;placeholderText:svc.guided?"Добавьте запись":"A lab.local 192.168.20.10";text:svc.params.zone||""}
+            Choice {
+                id:role;objectName:"dnsRole";width:parent.width;visible:!svc.guided
+                model:["Список записей","Авторитетная зона","Рекурсивный поиск"]
+                currentIndex:svc.params.dnsMode==="recursive"?2:svc.params.dnsMode==="zone"?1:0
+                help:"Для одной сети хватит списка. Несколько зон можно связать через записи NS. Рекурсивный сервер сам обходит зоны и хранит ответы."
+            }
+            Column {
+                width:parent.width;spacing:6;visible:role.currentIndex===1
+                ConfigField {id:origin;label:"Домен зоны";placeholder:"office.test";value:svc.params.dnsOrigin||"";hint:"В корневой зоне укажите одну точку. Используйте полные имена записей."}
+                Para {
+                    small:true
+                    text:origin.value.trim()==="."?"Для передачи зоны test другому серверу укажите NS test ns.test и в следующей строке A ns.test с его адресом.":
+                        "Сервер отвечает за этот домен. Чтобы передать часть имён другому серверу, добавьте NS и адрес этого сервера."
+                }
+            }
+            Column {
+                width:parent.width;spacing:7;visible:role.currentIndex===2
+                ConfigField {
+                    id:roots;label:"Корневые серверы";value:svc.params.dnsRoots||""
+                    placeholder:"192.0.2.13   2001:db8::13"
+                    hint:"До четырёх адресов через пробел. На каждом корневом сервере задайте зону из одной точки."
+                }
+                Check {
+                    id:minimise;objectName:"dnsShortNames";width:parent.width
+                    text:"Сокращать имя в запросах";checked:svc.params.dnsMinimise!==false
+                    help:"Для поиска www.office.test корневой сервер увидит только test. Полное имя понадобится серверу зоны office.test."
+                }
+                Para {small:true;text:"Сервер начнёт с корня, затем спросит следующую зону. Укажите на ПК адрес этого сервера и выполните nslookup."}
+            }
+            Para {visible:role.currentIndex!==2;text:svc.guided?"Имя сайта и его адрес":"Записи DNS";small:true;strong:true}
+            Memo {visible:role.currentIndex!==2;id:zone;objectName:"dnsZone";width:parent.width;height:svc.guided?80:108;mono:true;placeholderText:svc.guided?"Добавьте запись":"A lab.local 192.168.20.10";text:svc.params.zone||""}
             Btn {
-                id:insert;visible:!svc.guided;compact:true;checkable:true;objectName:"dnsAssist"
+                id:dnsHelp;visible:role.currentIndex!==2&&!svc.guided;compact:true;checkable:true;outline:true
+                symbol:checked?"caret-down":"caret-right";text:"Примеры записей и TTL"
+            }
+            Para {
+                visible:dnsHelp.visible&&dnsHelp.checked;small:true
+                text:"По одной записи на строку. TTL в конце необязателен. Например, 300 секунд — пять минут в кэше.\n\nA portal.test 192.0.2.10 300\nAAAA portal.test 2001:db8::10\nCNAME www.test portal.test\nPTR 10.2.0.192.in-addr.arpa portal.test\nNS portal.test ns.portal.test\nMX portal.test 10 mail.portal.test\nTXT portal.test \"Учебный сайт\"\n\nПроверка с ПК — nslookup -type=MX portal.test. Запись AAAA задаёт IPv6 сайта."
+            }
+            Btn {
+                id:insert;visible:role.currentIndex!==2&&!svc.guided;compact:true;checkable:true;objectName:"dnsAssist"
                 symbol:checked?"caret-down":"plus";text:"Добавить запись A"
                 help:"Создайте строку из имени и IPv4. Существующие записи сохранятся."
             }
             Column {
-                visible:insert.checked&&!svc.guided;spacing:7;width:parent.width
+                visible:insert.visible&&insert.checked;spacing:7;width:parent.width
                 ConfigField {id:nameInput;label:"Имя сайта";placeholder:"lab.local";hint:"Укажите только доменное имя без адреса страницы."}
                 EndpointField {id:record;label:"Адрес сайта";value:svc.ip}
                 Para {visible:!!nameInput.value&&!!record.value;mono:true;small:true;text:"A "+nameInput.value+" "+record.value}
@@ -121,8 +169,11 @@ Column {
                         let name=nameInput.value.trim().toLowerCase(),addr=record.value.trim()
                         if(!/^[a-z0-9][a-z0-9.-]*$/.test(name)||!sim.calculate(addr,32).mask){svc.app.message("Проверьте имя и IPv4 узла.",true);return}
                         let lines=zone.text.trim()?zone.text.trim().split(/\n/):[]
-                        if(lines.some(l=>l.trim().toLowerCase().replace(/^a\s+/,"").split(/\s+/)[0]===name)){
-                            svc.app.message("Это имя уже есть. Исправьте существующую строку в списке.",true);return
+                        if(lines.some(l=>{
+                            let p=l.trim().toLowerCase().replace(/^a\s+/,"").split(/\s+/)
+                            return (p[0]===name&&p[1]===addr)||(p[0]==="cname"&&p[1]===name)
+                        })){
+                            svc.app.message("Такая запись уже есть или имя занято псевдонимом CNAME.",true);return
                         }
                         lines.push("A "+name+" "+addr)
                         zone.text=lines.join("\n");insert.checked=false;nameInput.value=""
@@ -143,8 +194,47 @@ Column {
     Check {visible:svc.kind==="tftp";id:tftp;text:"Файловый сервер TFTP";objectName:"tftpService";checked:!!svc.params.tftp}
     Check {visible:svc.kind==="tftp"&&tftp.checked;id:writable;text:"Разрешить запись на сервер";checked:!!svc.params.write}
     Btn {visible:svc.choice<6;primary:true;objectName:"saveService";symbol:"check";width:parent.width;text:"Применить  ·  "+(svc.kind==="syslog"?"Syslog":svc.kind.toUpperCase());onClicked:svc.save()}
+    Column {
+        visible:svc.kind==="dns"&&!svc.guided&&!!svc.params.dnsOn&&role.currentIndex===2&&svc.params.dnsMode==="recursive"
+        spacing:7;width:parent.width
+        readonly property var counters:{
+            if(!visible)return {}
+            let tick=svc.app.heartbeat
+            return sim.info(panel.uid).dnsStats||({})
+        }
+        // Only recreate rows when a different name has actually been resolved.
+        readonly property string textPath:(counters.trace||[]).join("\n")
+        readonly property var path:textPath?textPath.split("\n"):[]
+        id:dnsPath
+        Rule {width:parent.width}
+        Para {strong:true;small:true;text:"Всего с запуска службы"}
+        Para {small:true;text:"Шагов "+(dnsPath.counters.steps||0)+"   ·   Из кэша "+(dnsPath.counters.hits||0)+"   ·   Ошибок "+(dnsPath.counters.failures||0)}
+        Para {strong:true;small:true;text:"Последний поиск"}
+        Para {
+            visible:!dnsPath.path.length;small:true
+            text:"Путь появится, когда клиент запросит имя. Записи в кэше ПК можно очистить командой ipconfig /flushdns."
+        }
+        Repeater {
+            model:dnsPath.visible?dnsPath.path:[]
+            Para {
+                required property string modelData
+                required property int index
+                objectName:"dnsStep"+index
+                mono:true;small:true;define:false
+                text:modelData
+                color:modelData==="SERVFAIL"||modelData==="NXDOMAIN"?Theme.red:
+                      modelData.startsWith("NS  ")||modelData.startsWith("Кэш")?Theme.accent:Theme.ink
+            }
+        }
+        Btn {
+            objectName:"dnsClear";width:parent.width;outline:true;compact:true
+            text:"Очистить кэш сервера";enabled:dnsPath.path.length>0
+            help:"Удалить ответы и адреса следующих зон. Кэш компьютеров останется без изменений."
+            onClicked:sim.execute(panel.uid,"dnsstat -flush")
+        }
+    }
     Para {
-        visible:!svc.guided&&!!svc.enabledFlags[svc.choice];small:true
+        visible:!svc.guided&&!!svc.enabledFlags[svc.choice]&&!(svc.kind==="dns"&&role.currentIndex===2);small:true
         text:!svc.ip?"Назначьте серверу постоянный IPv4.":({
             dhcp:"На клиенте выберите «Автоматически (DHCP)» и запросите адрес.",
             dns:"Укажите на ПК адрес DNS "+svc.ip+". Проверьте имя через nslookup.",

@@ -68,9 +68,9 @@ QJsonObject Bridge::diagnosticTopology(int selected,int focusWire,int frameId) c
         auto p=c.link->end[0],q=c.link->end[1];
         added.insert(id);
         links.append(QJsonObject{{"id",id},{"a",c.a},{"b",c.b},{"portA",portIndex(p)},{"portB",portIndex(q)},
-              {"type",token(c.kind)},{"metres",finiteValue(c.link->lengthM)},{"signal",c.link->signal},
+              {"type",token(c.kind)},{"metres",finiteValue(c.link->lengthM)},{"signal",c.link->signal&&c.link->reach()},
               {"left",token(portState(p))},{"right",token(portState(q))},
-              {"mbps",int(std::min(p->speed,q->speed)/1000000)}});
+              {"mbps",int(p->negotiated()/1000000)}});
     };
     // A large topology is sampled around the actual selection and the inspected packet.
     insertNode(selected);insertWire(selected);insertWire(focusWire);
@@ -93,7 +93,7 @@ QJsonObject Bridge::diagnosticTopology(int selected,int focusWire,int frameId) c
             {"time",finiteValue(double(r.time)/SEC)}});
     };
     if(anchor)frameInfo(*anchor);
-    for(auto it=records.crbegin();it!=records.crend()&&frames.size()<16;++it)if(&*it!=anchor)frameInfo(*it);
+    for(auto it=captureOrder.crbegin();it!=captureOrder.crend()&&frames.size()<16;++it)if(*it!=anchor)frameInfo(**it);
     return {{"nodes",nodes},{"links",links},{"walls",walls},{"frames",frames},
             {"partial",nodes.size()!=int(net_->devices.size())||links.size()!=int(cables.size())||walls.size()!=net_->walls.size()}};
 }

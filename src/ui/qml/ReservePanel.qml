@@ -16,12 +16,18 @@ Column {
     readonly property var names:["До обрыва","При обрыве","После возврата"]
     property bool tuning:false
     spacing:11
-    function label(d){return d.name+(d.ip?"    ·    "+d.ip:"")}
+    function label(d){return d.name+(d.ip||d.ip6?"    ·    "+(d.ip||d.ip6):"")}
+    readonly property var setup:app.reserveSettings||({})
+    readonly property var families:[0,4,6]
     function namesFor(ids,start){
         let s=[app.board.nodes[start]?.name||""],n=start
+        if(!ids?.length)return "Переходов не видно."
+        let first=app.returnRoute?sample.reverseStart:sample.forwardStart
+        if(first&&first!==n){n=first;s.push("…",app.board.nodes[first]?.name||"")}
         for(let id of ids||[]){
             let wire=app.board.byWire[id]
             if(!wire)continue
+            if(n!==wire.a&&n!==wire.b)return s.join("  →  ")+"  →  …"
             n=n===wire.a?wire.b:wire.a
             s.push(app.board.nodes[n]?.name||"")
         }
@@ -30,7 +36,7 @@ Column {
     function run(){
         if(source.currentIndex<0||target.currentIndex<0)return
         app.reserve=({});tuning=false;app.returnRoute=false
-        sim.experiment(app.selected,hosts[source.currentIndex].id,hosts[target.currentIndex].id,times[time.currentIndex])
+        sim.experiment(app.selected,hosts[source.currentIndex].id,hosts[target.currentIndex].id,times[time.currentIndex],families[family.currentIndex],interval.currentIndex?100:500)
     }
     RowLayout{
         width:parent.width
@@ -38,23 +44,43 @@ Column {
             text:(app.board.nodes[test.line.a]?.name||"")+"  ↔  "+(app.board.nodes[test.line.b]?.name||"")
             strong:true;Layout.fillWidth:true;elide:Text.ElideRight;font.pixelSize:15
         }
-        Btn {symbol:"sliders-horizontal";compact:true;visible:test.complete;active:test.tuning;help:"Выбрать узлы и время отключения";onClicked:test.tuning=!test.tuning}
+        Btn {objectName:"faultEdit";symbol:"sliders-horizontal";compact:true;visible:test.complete;active:test.tuning;help:"Выбрать узлы и время отключения";onClicked:test.tuning=!test.tuning}
     }
-    Para {visible:!test.complete;text:"На копии сети отключим линию и вернём её. Пакеты ping каждые 0,5 с покажут, когда связь пропадёт и восстановится."}
+    Para {visible:!test.complete;text:"Отключим кабель на копии сети и вернём его. Сравните путь и время ответа на ping до обрыва, во время и после."}
     Column{
         width:parent.width;spacing:7;visible:!test.complete||test.tuning;enabled:!sim.analyzing
         Txt {text:"Отправитель";small:true;strong:true;muted:true}
-        Choice {id:source;objectName:"faultSource";width:parent.width;model:test.hosts.map(test.label);currentIndex:Math.max(0,test.hosts.findIndex(d=>d.id===app.sourceProbe))}
+        Choice {id:source;objectName:"faultSource";width:parent.width;model:test.hosts.map(test.label);currentIndex:Math.max(0,test.hosts.findIndex(d=>d.id===(test.setup.from||app.sourceProbe)))}
         Txt {text:"Получатель";small:true;strong:true;muted:true}
         Choice {id:target;objectName:"faultTarget";width:parent.width;model:test.hosts.map(test.label)
             currentIndex:{
-                let i=test.hosts.findIndex(d=>d.id===app.targetProbe)
+                let i=test.hosts.findIndex(d=>d.id===(test.setup.to||app.targetProbe))
                 if(i<0)i=test.hosts.findIndex(d=>d.type==="server"&&d.id!==test.hosts[source.currentIndex]?.id)
                 return i<0?test.hosts.length-1:i
             }
         }
-        Txt {text:"Длительность обрыва";small:true;strong:true;muted:true}
-        Choice {id:time;width:parent.width;model:test.times.map(t=>t+" с");currentIndex:2}
+        RowLayout{
+            width:parent.width;spacing:7
+            ColumnLayout{
+                Layout.fillWidth:true;Layout.preferredWidth:1;spacing:5
+                Txt {text:"Протокол";small:true;strong:true;muted:true}
+                Choice {id:family;objectName:"faultFamily";Layout.fillWidth:true;Layout.minimumWidth:0
+                    model:["Авто","IPv4","IPv6"];currentIndex:test.families.indexOf(test.setup.family||0)
+                    help:"Авто выбирает IPv4, если оба узла получили адреса. Иначе проверит IPv6. Выберите версию вручную, чтобы сравнить два пути."}
+            }
+            ColumnLayout{
+                Layout.fillWidth:true;Layout.preferredWidth:1;spacing:5
+                Txt {text:"Обрыв";small:true;strong:true;muted:true}
+                Choice {id:time;objectName:"faultSeconds";Layout.fillWidth:true;Layout.minimumWidth:0;model:test.times.map(t=>t+" с");currentIndex:test.times.indexOf(test.setup.seconds||45)}
+            }
+            ColumnLayout{
+                Layout.fillWidth:true;Layout.preferredWidth:1;spacing:5
+                Txt {text:"Шаг";small:true;strong:true;muted:true}
+                Choice {id:interval;objectName:"faultStep";Layout.fillWidth:true;Layout.minimumWidth:0
+                    model:["500 мс","100 мс"];currentIndex:test.setup.interval===100?1:0
+                    help:"Как часто отправлять запросы. Для быстрого резерва выберите 100 мс. Каждый ответ ждём до 3 с, даже если следующий запрос уже отправлен."}
+            }
+        }
         Btn {
             width:parent.width;text:sim.analyzing?"Идёт проверка…":"Проверить резерв";primary:true;symbol:"pulse";objectName:"runFault"
             enabled:!sim.analyzing&&test.hosts.length>1&&source.currentIndex!==target.currentIndex
@@ -67,6 +93,7 @@ Column {
     Column{
         width:parent.width;visible:test.complete&&!test.tuning;spacing:11
         Para {text:(app.board.nodes[test.report.from]?.name||"")+"  →  "+(app.board.nodes[test.report.to]?.name||"")+"   ·   обрыв "+(test.report.seconds||0)+" с"}
+        Para {text:"IPv"+(test.report.family||"")+"  ·  "+(test.report.target||"")+"\nШаг "+(test.report.sampleMs||0)+" мс   ·   ждём ответ 3 с";small:true}
         Para {text:test.report.summary||"";color:test.report.initial<0||!test.report.used?Theme.amber:test.report.alternate<0?Theme.red:Theme.green;strong:true}
         Rule {}
         RowLayout{
@@ -94,23 +121,30 @@ Column {
                 onPaint:{
                     let ctx=getContext("2d");ctx.reset()
                     let high=Math.max(.001,...values.map(s=>s.rtt||0))
-                    for(let i=0;i<values.length;i++){
-                        let row=values[i],x=6+i*chart.stride,h=row.ok?15+22*row.rtt/high:41
-                        ctx.fillStyle=row.ok?Theme.green:Theme.red
-                        ctx.fillRect(x,height-7-h,Math.max(1,chart.stride-.7),h)
-                        if(i&&values[i-1].phase!==row.phase){
-                            ctx.fillStyle=Theme.ink;ctx.fillRect(x-1,2,1.5,height-4)
-                        }
+                    // When a single pixel covers several probes, keep losses visible.
+                    for(let pass=0;pass<2;pass++)for(let i=0;i<values.length;i++){
+                        let row=values[i]
+                        if(row.ok!==(pass===0))continue
+                        let x=6+i*chart.stride,h=row.ok?15+22*row.rtt/high:41
+                        ctx.fillStyle=row.ok?(row.reason?Theme.amber:Theme.green):Theme.red
+                        ctx.fillRect(row.ok?x:Math.floor(x)-1,height-7-h,Math.max(row.ok?1:3,chart.stride-.7),h)
+                    }
+                    for(let i=1;i<values.length;i++)if(values[i-1].phase!==values[i].phase){
+                        ctx.fillStyle=Theme.ink;ctx.fillRect(6+i*chart.stride,0,1.5,6)
                     }
                 }
             }
-            Rectangle {x:Math.min(chart.width-5,6+(app.probeIndex+.5)*chart.stride-1);width:2;height:parent.height;color:Theme.ink}
+            Rectangle {
+                x:Math.floor(Math.min(chart.width-5,6+(app.probeIndex+.5)*chart.stride));width:1
+                height:parent.height-4;color:Theme.ink;opacity:.76
+                Rectangle {x:-3;y:parent.height-1;width:7;height:5;radius:2;color:Theme.ink}
+            }
             MouseArea {
                 anchors.fill:parent;hoverEnabled:true;cursorShape:Qt.CrossCursor
                 onPressed:e=>{chart.forceActiveFocus();chart.jump(Math.floor((e.x-6)/chart.stride))}
                 onPositionChanged:e=>{if(pressed)chart.jump(Math.floor((e.x-6)/chart.stride))}
                 ToolTip.visible:containsMouse&&!pressed;ToolTip.delay:550
-                ToolTip.text:"Выберите пробу или ведите по графику с нажатой кнопкой мыши. Красным отмечены потери."
+                ToolTip.text:"Выберите пробу или ведите по графику с нажатой кнопкой мыши. Красным отмечены потери, жёлтым ответы, пришедшие на следующем этапе."
             }
         }
         RowLayout{
@@ -148,11 +182,11 @@ Column {
         Para {visible:!!test.sample.reason;text:test.sample.reason||""}
         Row{
             spacing:4
-            Btn {text:"Запрос";active:!app.returnRoute;compact:true;onClicked:app.returnRoute=false}
-            Btn {text:"Ответ";enabled:!!test.report.paths?.[test.sample.returnPath]?.length;active:app.returnRoute;compact:true;onClicked:app.returnRoute=true}
+            Btn {text:"Запрос";objectName:"faultRequest";active:!app.returnRoute;compact:true;onClicked:app.returnRoute=false}
+            Btn {text:"Ответ";objectName:"faultReply";enabled:!!test.report.paths?.[test.sample.returnPath]?.length;active:app.returnRoute;compact:true;onClicked:app.returnRoute=true}
         }
-        Para {text:test.namesFor(app.reservePath,app.returnRoute?test.report.to:test.report.from);muted:false;strong:true}
-        Para {text:"Выберите момент на графике. Время и путь относятся к копии сети.";small:true}
+        Para {objectName:"faultPath";text:test.namesFor(app.reservePath,app.returnRoute?test.report.to:test.report.from);muted:false;strong:true}
+        Para {text:"Время отсчитывается от обрыва по моменту отправки. Листайте пробы стрелками. Знак «…» отмечает скрытый участок.";small:true}
     }
     Btn {width:parent.width;text:"Вернуться к линии";symbol:"arrow-left";onClicked:app.select(app.selected)}
 }

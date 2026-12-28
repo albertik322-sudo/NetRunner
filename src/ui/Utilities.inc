@@ -20,12 +20,21 @@ QString Device::utility(const Map& options){
     if(task=="log-off"&&r){s->collector={};return flagOnly("Syslog · отправка событий отключена.");}
     if(h&&(task=="arp"||task=="routes"||task=="ipconfig"||task=="dns")){
         std::string cmd=task=="arp"?"arp -a":task=="routes"?"route print":task=="ipconfig"?"ipconfig":"nslookup "+value.toStdString();
-        if(task=="dns"&&(!dnsName(value)||value.size()>253))return "Укажите доменное имя, например lab.local.";
+        if(task=="dns"){
+            auto name=value.toStdString();
+            if(!dnsValid(name))return "Укажите имя, например lab.local, или IPv4 для обратного поиска.";
+            auto type=net::dnsType(str(options,"record").toStdString());
+            if(!str(options,"record").isEmpty()&&(!type||type==RT_OPT))return "Выберите тип записи DNS.";
+            cmd="nslookup ";
+            if(type)cmd+="-type="+net::dnsType(type)+" ";
+            if(flag(options,"tcp"))cmd+="-vc ";
+            cmd+=name;
+        }
         d.append(qs(cmd));
         return flagOnly(qs(hostCommand(*h,cmd)));
     }
     auto ip=Ipv4::parse(target.toStdString());
-    if(!ip||!fieldError(target,32).isEmpty())return "Укажите IPv4 получателя, например 192.168.10.5.";
+    if(!ip||!ipv4FieldError(target,32).isEmpty())return "Укажите IPv4 получателя, например 192.168.10.5.";
     if(h&&!h->targetFor(*ip).v&&task!="route")return "Проверьте адрес сетевой карты и маршрут к получателю.";
     if(task=="ntp"){
         if(flag(d.service,"ntp"))return "Сервер уже раздаёт время. Сначала выключите NTP в его службах.";
@@ -42,9 +51,12 @@ QString Device::utility(const Map& options){
         if(!VirtualFiles::valid(file))return "Укажите имя файла без разделителей пути и пробелов.";
         if((task=="backup"||task=="get")&&s->disk.files.count(file)&&!flag(options,"overwrite"))
             return "Файл уже есть на виртуальном диске. Разрешите замену или укажите другое имя.";
+        auto block=num(options,"block",0),window=num(options,"window",0),timeout=num(options,"wait",0);
+        if((options.contains("block")&&(block<8||block>65464))||(options.contains("window")&&(window<1||window>65535))||
+           (options.contains("wait")&&(timeout<1||timeout>255)))return "Блок 8–65464 байт, окно 1–65535 блоков, ожидание 1–255 с.";
         if(task=="backup"&&!s->disk.write(file,d.running().toStdString()))return "Недостаточно места для копии.";
         if(task=="put"&&!s->disk.files.count(file))return "Нет такого файла. Проверьте раздел «Файлы».";
-        return flagOnly(qs(s->transfer(*ip,file,task!="get")));
+        return flagOnly(qs(s->transfer(*ip,file,task!="get",unsigned(block),unsigned(window),unsigned(timeout),flag(options,"tsize"))));
     }
     if(task=="ping"){
         d.append("ping "+target);

@@ -159,7 +159,7 @@ Column {
                 color:"#eff6f8";font.family:Theme.mono;font.pixelSize:shell.answering?Math.min(14,shell.px):shell.px
                 selectionColor:"#f8c15d";selectedTextColor:"#10212a"
                 wrapMode:shell.wrap||shell.answering?TextEdit.Wrap:TextEdit.NoWrap;textFormat:TextEdit.PlainText
-                text:shell.answering?"Ключ SSH • "+shell.remote.address+"\n\n"+shell.remote.proof:shell.intro+(shell.space>=358&&!shell.activeSession&&!shell.requesting?"\nTab дополняет, ↑ и ↓ листают историю.":"")+(shell.content?"\n\n"+shell.content:"")
+                text:shell.answering?(shell.remote.previous?"Ключ SSH изменился · "+shell.remote.address+"\n\nПрежний отпечаток\n"+shell.remote.previous+"\n\nНовый отпечаток\n":"Ключ SSH · "+shell.remote.address+"\n\n")+shell.remote.proof:shell.intro+(shell.space>=358&&!shell.activeSession&&!shell.requesting?"\nTab дополняет, ↑ и ↓ листают историю.":"")+(shell.content?"\n\n"+shell.content:"")
                 onTextChanged:if(shell.follow&&!shell.finding)shell.last()
             }
         }

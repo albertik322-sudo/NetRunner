@@ -23,6 +23,9 @@ Column {
         let group=members.filter(p=>p.group===Number(groupId.value)&&p.group)
         selected=group.map(p=>p.name)
         grouping.currentIndex=group.length?Math.max(0,modes.indexOf(group[0].channelMode)):0
+        minLines.value=String(group[0]?.minLinks||1)
+        maxLines.value=String(group[0]?.maxBundle||8)
+        fast.checked=!!group[0]?.lacpFast
     }
     function choosePort(name){
         if(selected.includes(name))selected=selected.filter(n=>n!==name)
@@ -70,24 +73,82 @@ Column {
         }
     }
     Column {
-        visible:pane.page===1;width:parent.width;spacing:9
-        Txt {text:pane.state.isRoot?"Корень на этом коммутаторе":"К корню через "+(pane.state.path||"…");strong:true;color:Theme.green}
-        Txt {text:pane.state.root||"";mono:true}
-        Para {text:"Корнем становится коммутатор с меньшим приоритетом. Если значения равны, сравниваются MAC-адреса."}
-        Para {text:"Приоритет моста";strong:true;small:true}
-        Choice {id:priority;objectName:"stpPriority";model:Array.from({length:16},(_,i)=>String(i*4096));width:parent.width;currentIndex:Math.floor((pane.cfg.priority||0)/4096)}
-        Check {id:rapid;objectName:"rapidTree";text:"Быстрый режим RSTP";checked:!!pane.cfg.rapid}
-        Btn {width:parent.width;symbol:"check";text:"Применить";primary:true;objectName:"applyTree";onClicked:pane.apply("stp",{priority:priority.currentText,rapid:rapid.checked})}
+        id:stpPanel
+        visible:pane.page===1;width:parent.width;spacing:8
+        readonly property int selectedVlan:separate.checked&&treeVlan.currentIndex>0?
+            (pane.cfg.vlans?.[treeVlan.currentIndex-1]?.vlan||0):0
+        readonly property var info:{
+            let tick=panel.app.heartbeat
+            return pane.page===1?sim.treeInfo(panel.uid,selectedVlan):({})
+        }
+        readonly property bool waiting:separate.checked!==!!pane.state.perVlan
+        function loadPriority(){
+            const current=sim.treeInfo(panel.uid,selectedVlan)
+            priority.currentIndex=selectedVlan&&!current.custom?0:Math.floor((current.priority||0)/4096)+(selectedVlan?1:0)
+        }
+        Check {
+            id:separate;objectName:"perVlanTree";width:parent.width
+            text:"Дерево для каждой VLAN";checked:!!pane.cfg.perVlan
+            help:"PVST+ позволяет разным VLAN выбирать собственный корень и резерв. Включите этот режим на коммутаторах кольца."
+            onClicked:{treeVlan.currentIndex=0;Qt.callLater(stpPanel.loadPriority)}
+        }
+        Choice {
+            id:treeVlan;visible:separate.checked;objectName:"treeVlan";width:parent.width
+            model:["Общий приоритет"].concat((pane.cfg.vlans||[]).map(v=>"VLAN "+v.vlan+" · "+v.name))
+            help:"Общий приоритет используют все VLAN без отдельной настройки. Выберите VLAN, чтобы увидеть её путь."
+            onActivated:Qt.callLater(stpPanel.loadPriority)
+        }
+        Check {
+            id:rapid;objectName:"rapidTree";width:parent.width
+            text:separate.checked?"Быстрый режим Rapid PVST+":"Быстрый режим RSTP"
+            checked:!!pane.cfg.rapid
+            help:"Соседи согласуют безопасное включение резерва. При обычном STP действуют таймеры ожидания и обучения."
+        }
+        Para {text:"Приоритет моста · меньшее число побеждает";small:true}
+        Choice {
+            id:priority;objectName:"stpPriority";width:parent.width
+            property var levels:Array.from({length:16},(_,i)=>String(i*4096))
+            model:stpPanel.selectedVlan?["Общий · "+pane.cfg.priority].concat(levels):levels
+            currentIndex:Math.floor((pane.cfg.priority||0)/4096)
+            help:"При равных значениях сравниваются MAC-адреса. В PVST+ к числу добавляется номер VLAN."
+        }
+        Btn {
+            width:parent.width;symbol:"check";text:"Применить";primary:true;objectName:"applyTree"
+            onClicked:{
+                const inherit=!!stpPanel.selectedVlan&&priority.currentIndex===0
+                pane.apply("stp",{priority:inherit?pane.cfg.priority:priority.currentText,
+                    rapid:rapid.checked,perVlan:separate.checked,vlan:stpPanel.selectedVlan,inherit:inherit})
+            }
+        }
         Rule {}
-        Txt {text:"Состояние портов";strong:true}
-        Repeater {
-            model:pane.page===1?pane.ports.filter(p=>p.used):[]
-            delegate:RowLayout{
-                required property var modelData
-                width:parent.width
-                Txt {text:modelData.name;mono:true;Layout.preferredWidth:60}
-                Txt {text:pane.state.path===modelData.name?"К корню":modelData.state==="blocking"?"Резерв":modelData.peer||"";small:true;muted:true;elide:Text.ElideRight;Layout.fillWidth:true}
-                Txt {text:Theme.port(modelData.state);color:Theme.status(modelData.state);small:true}
+        Para {
+            visible:stpPanel.waiting
+            text:"Примените режим и дайте коммутаторам обменяться BPDU."
+        }
+        Column {
+            width:parent.width;spacing:7;visible:!stpPanel.waiting
+            Txt {
+                objectName:"treeRole";width:parent.width;elide:Text.ElideRight
+                text:(stpPanel.info.vlan?"VLAN "+stpPanel.info.vlan+" · ":"")+
+                    (stpPanel.info.isRoot?"Корень здесь":"К корню через "+(stpPanel.info.path||"…"))
+                strong:true;color:Theme.green
+            }
+            Txt {text:stpPanel.info.root||"";mono:true;small:true}
+            Para {text:"Стоимость пути до корня    "+(stpPanel.info.cost||0);small:true;visible:!stpPanel.info.isRoot}
+            Repeater {
+                model:stpPanel.info.ports||[]
+                delegate:RowLayout{
+                    required property var modelData
+                    width:parent.width
+                    Txt {text:modelData.name;mono:true;Layout.preferredWidth:60}
+                    Txt {text:modelData.role;small:true;muted:true;elide:Text.ElideRight;Layout.fillWidth:true}
+                    Txt {text:modelData.cost;mono:true;small:true;muted:true;visible:!modelData.fault}
+                    Txt {text:Theme.port(modelData.state);color:Theme.status(modelData.state);small:true}
+                }
+            }
+            Para {
+                visible:(stpPanel.info.ports||[]).some(p=>p.fault);small:true
+                text:"У соседей не совпадают режимы или native VLAN. Сравните настройки обоих концов кабеля."
             }
         }
     }
@@ -104,6 +165,32 @@ Column {
             }
         }
         Para {text:grouping.currentIndex<2?"В LACP хотя бы одна сторона начинает обмен в режиме active.":grouping.currentIndex===4?"Вручную выберите on на обеих сторонах. Проверьте кабели, чтобы не создать петлю.":"У PAgP хотя бы одна сторона должна работать в режиме desirable."}
+        Column {
+            width:parent.width;spacing:5;visible:grouping.currentIndex<2
+            readonly property var liveGroup:pane.ports.filter(p=>p.group&&p.group===Number(groupId.value))
+            readonly property int capacity:liveGroup.find(p=>p.active)?.bundleMbps||0
+            Para {
+                visible:parent.liveGroup.length>0;small:true;strong:true
+                color:parent.capacity?Theme.green:Theme.amber
+                text:parent.capacity?"Po"+groupId.value+"   ·   "+parent.capacity+" Мбит/с суммарно":
+                    parent.liveGroup.some(p=>p.groupState==="MinLinks")?"Каналу не хватает активных линий.":"Канал ждёт согласования."
+            }
+            Btn {
+                compact:true;outline:true;width:parent.width
+                text:extra.open?"Скрыть параметры LACP":"Таймер и резервные линии"
+                onClicked:extra.open=!extra.open
+            }
+            Column {
+                id:extra;property bool open:false;visible:open;width:parent.width;spacing:5
+                Check {id:fast;text:"Быстрый таймер";help:"Попросить соседа передавать LACPDU каждую секунду. Потеря связи по таймеру через 3 с. В обычном режиме интервалы 30 и 90 с."}
+                RowLayout {
+                    width:parent.width
+                    ConfigField {id:minLines;Layout.fillWidth:true;label:"Минимум";value:"1";hint:"Сколько линий должно работать. При меньшем числе весь канал выключается."}
+                    ConfigField {id:maxLines;Layout.fillWidth:true;label:"Максимум";value:"8";hint:"Остальные линии останутся в резерве. Выбор зависит от приоритета системы и портов."}
+                }
+                Para {small:true;text:"Для двух кабелей задайте 1 и 1, чтобы второй ждал обрыва первого. Один поток всегда проходит по одному кабелю."}
+            }
+        }
         Check {id:allPorts;text:"Показать свободные порты";help:"Можно подготовить группу до подключения кабелей."}
         Repeater {
             model:pane.page===2?pane.members.filter(p=>allPorts.checked||p.used||p.group):[]
@@ -118,10 +205,10 @@ Column {
                     onClicked:pane.choosePort(modelData.name)
                 }
                 Txt {text:modelData.peer||"Свободен";small:true;muted:true;elide:Text.ElideRight;Layout.fillWidth:true}
-                Txt {text:current.group?(current.active?"В группе ":"Ждёт ")+current.group:modelData.speed+" Мбит/с";small:true;color:current.group?current.active?Theme.green:Theme.amber:Theme.sub}
+                Txt {text:current.group?(current.active?"В группе ":current.standby?"Резерв ":"Ждёт ")+current.group:modelData.speed+" Мбит/с";small:true;color:current.group?current.active?Theme.green:Theme.amber:Theme.sub}
             }
         }
-        Btn {width:parent.width;objectName:"applyGroup";primary:true;text:"Сохранить группу";symbol:"check";onClicked:if(pane.apply("lacp",{ports:pane.selected,group:groupId.value,mode:pane.modes[grouping.currentIndex]}))pane.loadGroup()}
+        Btn {width:parent.width;objectName:"applyGroup";primary:true;text:"Сохранить группу";symbol:"check";onClicked:if(pane.apply("lacp",{ports:pane.selected,group:groupId.value,mode:pane.modes[grouping.currentIndex],minLinks:minLines.value,maxBundle:maxLines.value,fast:fast.checked}))pane.loadGroup()}
         Btn {width:parent.width;compact:true;danger:true;text:"Разъединить группу";visible:pane.members.some(p=>p.group&&p.group===Number(groupId.value));onClicked:if(pane.apply("lacp",{group:groupId.value,mode:"active",remove:true}))pane.loadGroup()}
     }
     Column {

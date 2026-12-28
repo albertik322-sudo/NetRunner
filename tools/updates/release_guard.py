@@ -7,7 +7,8 @@ import xml.etree.ElementTree as ET
 # Inspect both narrow literals and Qt's UTF-16 strings. The separate QRC
 # inventory check below also catches compressed QML that a byte scan misses.
 QA_MARKERS = (
-    '--cable-check', '--cable-images',
+    '--provider-check', '--lease-check', '--lease-images', '--native6-check', '--native6-images', '--gre-check', '--gre-images', '--station-check', '--station-images', '--screen-check', '--screen-images', '--dns-check', '--dns-images', '--air-images',
+    '--cable-check', '--cable-images', '--speed-check', '--speed-images', '--tree-check', '--tree-images', '--ospf-check', '--ospf-images', '--bgp-check', '--bgp-images', '--ipv6-check', '--ipv6-images',
     '--canvas-check', '--canvas-images', '--choices-check', '--choices-images', '--pet-check', '--pet-images', '--draft-check',
     '--capture', '--test-ui', '--pan-test', '--dev-ui', '--ui-percent',
     '--samsung', '--virtual-display', '--screens', '--air-check',

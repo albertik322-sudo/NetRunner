@@ -88,6 +88,7 @@ public:
     }
 
     bool pending() const { return !queue_.empty(); }
+    size_t queued() const { return queue_.size(); }
     Ns nextTime() const { return queue_.empty() ? 0 : queue_.front().time; }
 
 private:

@@ -17,13 +17,21 @@ Map Device::protectionState()const{
     for(auto i=s->guardLog.rbegin();i!=s->guardLog.rend();++i)
         events<<Map{{"at",QString::number(double(i->when)/SEC,'f',2)},{"port",qs(i->port)},{"vlan",i->vlan},
                     {"feature",qs(i->feature)},{"detail",qs(i->detail)},{"count",qulonglong(i->count)}};
-    return {{"vlans",vlans},{"dhcp",snooped},{"dai",inspected},{"entries",bindings},{"total",int(s->bindings.size())},{"events",events}};
+    QStringList recovery;
+    for(const auto& type:s->recover)recovery<<qs(type);
+    return {{"circuit",s->addCircuit},{"stamps",qulonglong(s->circuitAdds)},{"returns",qulonglong(s->circuitReturns)},
+        {"skips",qulonglong(s->circuitSkipped)},{"validation",s->arpChecks},{"recovery",recovery},{"interval",s->recoveryTime},
+        {"vlans",vlans},{"dhcp",snooped},{"dai",inspected},{"entries",bindings},{"total",int(s->bindings.size())},{"events",events}};
 }
 QString Device::protect(const Map& v){
     auto s=sw();if(!s||type!="switch")return "Выберите коммутатор.";
     int index=portIndex(*s,str(v,"port").toStdString());if(index<0)return "Выберите порт коммутатора.";
     auto p=s->ports[index].get();
     auto mode=str(v,"mode");int id=num(v,"vlan",-1);
+    if(mode=="recover"){
+        if(!s->recoverPort(p))return "У этого порта нет активной блокировки. Обновите список.";
+        return {};
+    }
     if(id<1||id>4094||!s->vlans.count(id))return "Добавьте эту VLAN или выберите существующую.";
     if(mode=="binding"){
         auto mac=Mac::parse(str(v,"mac").toStdString());
@@ -45,6 +53,34 @@ QString Device::protect(const Map& v){
         int n=num(v,"rate",-1);if(n<0||n>10000000)return "Лимит от 1 до 10 000 000 кадров в секунду. Ноль отключает ограничение.";
         cfg.stormPps=uint32_t(n);
     }
+    if(v.contains("dhcpLimit")){
+        int n=num(v,"dhcpLimit",-1);
+        if(n<0||n>2048)return "Укажите от 1 до 2048 пакетов DHCP в секунду или 0 без лимита.";
+        cfg.dhcpPps=unsigned(n);
+    }
+    if(v.contains("daiLimit")){
+        int n=num(v,"daiLimit",-2);
+        if(n< -1||n>2048)return "Для ARP выберите автоматический лимит, от 1 до 2048 пакетов в секунду или 0 без лимита.";
+        cfg.daiPps=n;
+    }
+    int checks=v.contains("validation")?num(v,"validation",-1):s->arpChecks;
+    if(checks<0||checks>7)return "Проверьте флаги проверки ARP.";
+    int interval=v.contains("interval")?num(v,"interval",-1):s->recoveryTime;
+    if(interval<30||interval>86400)return "Интервал повторного включения от 30 до 86 400 секунд.";
+    auto recover=s->recover;
+    if(v.contains("recovery")){
+        recover.clear();
+        for(const auto& name:v.value("recovery").toStringList()){
+            if(!s->recoveryCauses().count(name.toStdString()))return "Выберите причину блокировки из списка.";
+            recover.insert(name.toStdString());
+        }
+    }
+    if(v.contains("circuit"))s->addCircuit=flag(v,"circuit");
+    s->arpChecks=checks;
+    s->recoveryPolicy(recover,interval);
+    auto& old=s->portCfg[p];
+    if(cfg.dhcpPps!=old.dhcpPps)s->dhcpMeter.erase(p);
+    if(cfg.daiPps!=old.daiPps||cfg.arpTrusted!=old.arpTrusted)s->arpMeter.erase(p);
     if(v.contains("snooping")){
         if(flag(v,"snooping")){s->snoopVlans.insert(uint16_t(id));s->snooping=true;}
         else {s->snoopVlans.erase(uint16_t(id));if(s->snoopVlans.empty())s->snooping=false;}
@@ -64,7 +100,7 @@ List Bridge::guardTest(int id,QString port)const{
         {AccessTest::ExtraServer,"Посторонний DHCP","К порту подключили ещё один сервер выдачи адресов.","Включите DHCP Snooping для VLAN. Доверяйте только порту настоящего сервера."},
         {AccessTest::UnboundArp,"Неверная запись ARP","Устройство объявило адрес без привязки к своему MAC и порту.","Включите DAI после настройки привязок DHCP или добавьте статические записи."},
         {AccessTest::UnboundIp,"Чужой адрес отправителя","Станция передаёт IPv4 с адреса, который ей не назначали.","Примените IP Source Guard на порту клиента. Легальному узлу нужна привязка."},
-        {AccessTest::Burst,"Всплеск Broadcast","За 0,64 с поступили 64 широковещательных кадра ARP.","Для опыта поставьте лимит 16 кадров/с. Проверьте, что обычный трафик проходит."},
+        {AccessTest::Burst,"Всплеск Broadcast","За 0,64 с станция пытается передать 64 широковещательных кадра ARP.","Для опыта поставьте лимит 16 кадров/с. Проверьте, что обычный трафик проходит."},
         {AccessTest::ExtraSwitch,"Лишний коммутатор","На пользовательском порту появился управляющий кадр STP.","На клиентском порту можно включить BPDU Guard. На соединениях между коммутаторами BPDU нужны."}
     };
     List result;

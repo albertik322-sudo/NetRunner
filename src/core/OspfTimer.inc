@@ -6,6 +6,12 @@ void Router::ospfTick(bool restart){
         ospfReset();ospfProcess=ospfId;ospfIdentity=rid();restart=true;
     }
     bool changed=restart||((ospfDefault==1||ospfStatic||ospfConnected)&&ospfAdvertised!=ospfExternalRoutes());
+    for(auto& [area,t]:translators)if(t.holdUntil&&t.holdUntil<=now)changed=true;
+    for(auto& [area,config]:nssaAreas)if(config.defaultRoute){
+        const bool abr=std::any_of(ospfPorts.begin(),ospfPorts.end(),[](auto& p){return p.second.area==0;});
+        const bool active=std::any_of(ospfPorts.begin(),ospfPorts.end(),[area](auto& p){return p.second.area==area;});
+        if(active&&nssaDefaultReady(area,abr)!=bool(ospfOwned.count({area,7,rid(),0})))changed=true;
+    }
     std::set<int> elect;
     for(auto it=ospfPorts.begin();it!=ospfPorts.end();){
         int i=it->first;
@@ -14,8 +20,9 @@ void Router::ospfTick(bool restart){
         if(area){
             auto& in=ifaces[i];
             if(link.area==*area&&link.point==pointToPoint(i)&&link.address==in.ip&&link.mask==in.mask&&
-               link.hello==in.helloInterval&&link.dead==in.deadInterval&&
-               link.stub==bool(stubAreas.count(*area))&&link.passive==bool(passiveOspf.count(i))){
+               link.hello==in.helloInterval&&link.dead==in.deadInterval&&link.mtu==ipMtu(i)&&
+               link.options==ospfOptions(*area)&&link.passive==bool(ospfSilent(i))){
+                if(link.cost!=ospfCost(i)){link.cost=ospfCost(i);changed=true;}
                 if(link.priority!=in.priority){
                     link.priority=in.priority;if(!in.priority)link.waiting=false;
                     elect.insert(i);
@@ -33,13 +40,14 @@ void Router::ospfTick(bool restart){
         auto& in=ifaces[i];auto& link=ospfPorts[i];
         link.area=*area;link.point=pointToPoint(i);link.address=in.ip;link.mask=in.mask;
         link.hello=in.helloInterval;link.dead=in.deadInterval;link.priority=in.priority;
-        link.stub=stubAreas.count(*area);link.passive=passiveOspf.count(i);
+        link.mtu=ipMtu(i);link.cost=ospfCost(i);
+        link.options=ospfOptions(*area);link.passive=ospfSilent(i);
         link.waiting=!link.point&&link.priority&&!link.passive;
         link.waitUntil=now+in.deadInterval*SEC;changed=true;
     }
     for(auto it=neighbors.begin();it!=neighbors.end();){
         int i=it->first.first;auto& nb=it->second;
-        if(!ospfPorts.count(i)||passiveOspf.count(i)||now-nb.seen>=ifaces[i].deadInterval*SEC){
+        if(!ospfPorts.count(i)||ospfSilent(i)||now-nb.seen>=ifaces[i].deadInterval*SEC){
             decision="OSPF · истекло ожидание Hello от "+nb.address.str()+".";
             it=neighbors.erase(it);changed=true;
             if(ospfPorts.count(i))elect.insert(i);
@@ -61,7 +69,7 @@ void Router::ospfTick(bool restart){
         ++it;
     }
     for(auto& [i,line]:ospfPorts){
-        if(passiveOspf.count(i))continue;
+        if(ospfSilent(i))continue;
         if(line.waiting&&now>=line.waitUntil){line.waiting=false;elect.insert(i);}
         if(elect.count(i)){ospfElect(i);ospfAdjacencies(i);}
         if(restart||line.nextHello<=now)hello(i);
@@ -76,7 +84,7 @@ void Router::ospfTick(bool restart){
     if(changed)ospfRebuild();
 }
 void Router::receiveOspf(int i,Ipv4 src,Ipv4 dst,const uint8_t* p,size_t len){
-    if(!eng||!ospfId||ospfIdentity!=rid()||!ospfPorts.count(i)||passiveOspf.count(i)||!online(i)||len<24||len>24+bodyLimit||
+    if(!eng||!ospfId||ospfIdentity!=rid()||!ospfPorts.count(i)||ospfSilent(i)||!online(i)||len<24||len>24+bodyLimit||
        p[0]!=2||rd16(p+2)!=len||rd16(p+14)||ipChecksum(p,len)||direct(src)!=i||isOwnAddress(src))return;
     auto& line=ospfPorts.at(i);auto& f=ifaces[i];
     if(dst.v==allDr&&f.ip!=line.dr&&f.ip!=line.bdr)return;
@@ -89,7 +97,7 @@ void Router::receiveOspf(int i,Ipv4 src,Ipv4 dst,const uint8_t* p,size_t len){
     if(type==1){
         if(len<20||len%4)return;
         if((!line.point&&rd32(p)!=f.mask.v)||rd16(p+4)!=f.helloInterval||rd32(p+8)!=uint32_t(f.deadInterval)||
-           bool(p[6]&2)==bool(stubAreas.count(area))){
+           (p[6]&10)!=ospfOptions(area)){
             decision="OSPF · у соседей различаются маски, таймеры Hello/Dead или типы области.";return;
         }
         bool two=false;

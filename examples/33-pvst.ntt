@@ -1,0 +1,182 @@
+{
+    "cables": [
+        {
+            "a": 1,
+            "b": 7,
+            "id": 8,
+            "kind": "straight",
+            "length": 15,
+            "pa": "eth0",
+            "pb": "Fa0/1"
+        },
+        {
+            "a": 2,
+            "b": 7,
+            "id": 9,
+            "kind": "straight",
+            "length": 15,
+            "pa": "eth0",
+            "pb": "Fa0/2"
+        },
+        {
+            "a": 3,
+            "b": 5,
+            "id": 10,
+            "kind": "straight",
+            "length": 15,
+            "pa": "eth0",
+            "pb": "Fa0/1"
+        },
+        {
+            "a": 4,
+            "b": 6,
+            "id": 11,
+            "kind": "straight",
+            "length": 15,
+            "pa": "eth0",
+            "pb": "Fa0/2"
+        },
+        {
+            "a": 5,
+            "b": 6,
+            "id": 12,
+            "kind": "cross",
+            "length": 15,
+            "pa": "Gi0/1",
+            "pb": "Gi0/1"
+        },
+        {
+            "a": 5,
+            "b": 7,
+            "id": 13,
+            "kind": "cross",
+            "length": 15,
+            "pa": "Gi0/2",
+            "pb": "Gi0/1"
+        },
+        {
+            "a": 6,
+            "b": 7,
+            "id": 14,
+            "kind": "cross",
+            "length": 15,
+            "pa": "Gi0/2",
+            "pb": "Gi0/2"
+        }
+    ],
+    "devices": [
+        {
+            "dhcp": false,
+            "dns": "",
+            "gateway": "",
+            "id": 1,
+            "ip": "10.33.10.11",
+            "modules": 0,
+            "name": "Офис",
+            "power": true,
+            "prefix": 24,
+            "services": {},
+            "type": "pc",
+            "x": -208,
+            "y": 192
+        },
+        {
+            "dhcp": false,
+            "dns": "",
+            "gateway": "",
+            "id": 2,
+            "ip": "10.33.20.11",
+            "modules": 0,
+            "name": "Гость",
+            "power": true,
+            "prefix": 24,
+            "services": {},
+            "type": "pc",
+            "x": 208,
+            "y": 192
+        },
+        {
+            "dhcp": false,
+            "dns": "",
+            "gateway": "",
+            "id": 3,
+            "ip": "10.33.10.80",
+            "modules": 0,
+            "name": "Сервер-10",
+            "power": true,
+            "prefix": 24,
+            "services": {
+                "http": true,
+                "op": "services",
+                "page": "<h2>VLAN 10</h2><p>Путь к серверу 10.33.10.80 работает. Откройте на SW7 таблицу STP и сравните корневой порт с соседней VLAN.</p>"
+            },
+            "type": "server",
+            "x": -394,
+            "y": -90
+        },
+        {
+            "dhcp": false,
+            "dns": "",
+            "gateway": "",
+            "id": 4,
+            "ip": "10.33.20.80",
+            "modules": 0,
+            "name": "Сервер-20",
+            "power": true,
+            "prefix": 24,
+            "services": {
+                "http": true,
+                "op": "services",
+                "page": "<h2>VLAN 20</h2><p>Путь к серверу 10.33.20.80 работает. Откройте на SW7 таблицу STP и сравните корневой порт с соседней VLAN.</p>"
+            },
+            "type": "server",
+            "x": 394,
+            "y": -90
+        },
+        {
+            "config": "hostname SW5\nvlan 10\n name Office\n exit\nvlan 20\n name Guest\n exit\nspanning-tree mode rapid-pvst\nspanning-tree priority 32768\nspanning-tree vlan 10 priority 4096\ninterface Gi0/1\n switchport trunk native vlan 10\n switchport trunk allowed vlan 1,10,20\n switchport mode trunk\n no shutdown\n exit\ninterface Gi0/2\n switchport trunk native vlan 10\n switchport trunk allowed vlan 1,10,20\n switchport mode trunk\n no shutdown\n exit\ninterface Fa0/1\n switchport access vlan 10\n switchport mode access\n spanning-tree portfast\n no shutdown\n exit\ninterface Fa0/2\n switchport access vlan 20\n switchport mode access\n spanning-tree portfast\n no shutdown\n exit\nend\n",
+            "id": 5,
+            "modules": 0,
+            "name": "SW5",
+            "power": true,
+            "type": "switch",
+            "x": -212,
+            "y": -90
+        },
+        {
+            "config": "hostname SW6\nvlan 10\n name Office\n exit\nvlan 20\n name Guest\n exit\nspanning-tree mode rapid-pvst\nspanning-tree priority 32768\nspanning-tree vlan 20 priority 4096\ninterface Gi0/1\n switchport trunk native vlan 10\n switchport trunk allowed vlan 1,10,20\n switchport mode trunk\n no shutdown\n exit\ninterface Gi0/2\n switchport trunk native vlan 10\n switchport trunk allowed vlan 1,10,20\n switchport mode trunk\n no shutdown\n exit\ninterface Fa0/1\n switchport access vlan 10\n switchport mode access\n spanning-tree portfast\n no shutdown\n exit\ninterface Fa0/2\n switchport access vlan 20\n switchport mode access\n spanning-tree portfast\n no shutdown\n exit\nend\n",
+            "id": 6,
+            "modules": 0,
+            "name": "SW6",
+            "power": true,
+            "type": "switch",
+            "x": 212,
+            "y": -90
+        },
+        {
+            "config": "hostname SW7\nvlan 10\n name Office\n exit\nvlan 20\n name Guest\n exit\nspanning-tree mode rapid-pvst\nspanning-tree priority 32768\nspanning-tree vlan 1 priority 4096\ninterface Gi0/1\n switchport trunk native vlan 10\n switchport trunk allowed vlan 1,10,20\n switchport mode trunk\n no shutdown\n exit\ninterface Gi0/2\n switchport trunk native vlan 10\n switchport trunk allowed vlan 1,10,20\n switchport mode trunk\n no shutdown\n exit\ninterface Fa0/1\n switchport access vlan 10\n switchport mode access\n spanning-tree portfast\n no shutdown\n exit\ninterface Fa0/2\n switchport access vlan 20\n switchport mode access\n spanning-tree portfast\n no shutdown\n exit\nend\n",
+            "id": 7,
+            "modules": 0,
+            "name": "SW7",
+            "power": true,
+            "type": "switch",
+            "x": 0,
+            "y": 82
+        }
+    ],
+    "format": "nettracer",
+    "lesson": {},
+    "notes": [
+        {
+            "h": 0,
+            "id": 15,
+            "text": "Два корня   /   VLAN 10 и 20",
+            "w": 0,
+            "x": -110,
+            "y": -205
+        }
+    ],
+    "title": "Два дерева на одних кабелях",
+    "version": 1,
+    "walls": []
+}

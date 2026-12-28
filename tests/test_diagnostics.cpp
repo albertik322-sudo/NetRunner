@@ -78,24 +78,29 @@ int main(int argc,char** argv){
     auto missing=find("ip","DHCP");
     EXPECT(num(missing,"id")==3&&str(missing,"port")=="eth0"&&str(missing,"section")=="config");
     EXPECT(find("dhcp","Нет ответа").isEmpty());
-    // Broadcast offers can reach both PCs even when the server itself is off-subnet.
+    // On a direct link the server selects the pool by ingress subnet.
+    // An off-link pool requires a relay, as tested in test_network.
     EXPECT(host(3,"194.0.2.5"));
     EXPECT(b.configure(1,request)&&b.configure(2,request));
-    b.advance(5*SEC);
+    b.advance(8*SEC);
     for(int id:{1,2}){
         const auto lease=b.info(id)["ports"].toList().value(0).toMap();
-        EXPECT(flag(lease,"bound")&&str(lease,"ip").startsWith("10.8.0."));
-        EXPECT(str(lease,"dhcpServer")=="194.0.2.5");
+        EXPECT(!flag(lease,"bound")&&str(lease,"ip").isEmpty());
+        EXPECT(str(lease,"dhcpServer").isEmpty());
     }
-    EXPECT(b.probe(1,2));b.advance(5*SEC);
-    EXPECT(num(b.probeStatus(),"received")==1);
-    EXPECT(b.probe(1,3));b.advance(5*SEC);
-    EXPECT(num(b.probeStatus(),"received")==0);
+    EXPECT(num(find("dhcp","другой подсети"),"id")==3);
+    EXPECT(!b.probe(1,2));
     EXPECT(b.grade().contains(false));
     EXPECT(host(3,"10.8.0.5"));
     EXPECT(b.configure(1,request)&&b.configure(2,request));
-    b.advance(5*SEC);
+    b.advance(2*SEC);
+    EXPECT(find("dhcp","Нет ответа").isEmpty());
+    b.advance(6*SEC);
     EXPECT(flag(b.info(1),"bound")&&flag(b.info(2),"bound")&&str(b.info(1),"ip")!=str(b.info(2),"ip"));
+    EXPECT(b.probe(1,2));b.advance(5*SEC);
+    EXPECT(num(b.probeStatus(),"received")==1);
+    EXPECT(b.probe(1,3));b.advance(5*SEC);
+    EXPECT(num(b.probeStatus(),"received")==1);
     EXPECT(find("ip","DHCP").isEmpty());
     EXPECT(!b.grade().contains(false));
     EXPECT(b.example(34));b.advance(95*SEC);

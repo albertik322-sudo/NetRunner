@@ -15,7 +15,7 @@ struct Stream:std::enable_shared_from_this<Stream> {
     uint32_t id;
     uint16_t port;
     Ipv4 local,peer;
-    bool client,ready=false,finished=false;
+    bool client,ready=false,finished=false,ending=false;
     Handler handler;
     std::string input;
     Ns timeout=20*SEC,last=0;
@@ -23,9 +23,15 @@ struct Stream:std::enable_shared_from_this<Stream> {
         auto& t=stack.conns.at(id);local=t.localIp;peer=t.remoteIp;last=clock.now();
     }
     bool write(const std::string& data){
-        if(finished||data.empty())return false;
+        if(finished||ending||data.empty())return false;
         last=clock.now();
         return stack.send(id,reinterpret_cast<const uint8_t*>(data.data()),data.size());
+    }
+    // Half-close after queuing the last byte. For a transfer which needs
+    // positive confirmation, continue pumping until both FINs and their ACKs.
+    void finishSending(){
+        if(finished||ending)return;
+        ending=true;stack.closeConn(id);
     }
     void close(bool abort=false){
         if(finished)return;
@@ -54,12 +60,13 @@ struct Stream:std::enable_shared_from_this<Stream> {
             auto event=tcp.pollEvent(id);
             if(!event)break;
             if(event->kind==SockEvent::PeerClosed){
-                handler(*this,Eof);close();
+                if(!ending){handler(*this,Eof);close();}
             }else if(event->kind==SockEvent::Closed||event->kind==SockEvent::ConnRefused||
                      event->kind==SockEvent::Reset||event->kind==SockEvent::ConnUnreachable){
                 handler(*this,Failed);close(true);
             }
         }
+        if(!finished&&ending&&state==TcpState::TimeWait){handler(*this,Eof);close();}
     }
 };
 
@@ -68,6 +75,7 @@ class StreamHub {
     Router* router=nullptr;
     std::unique_ptr<TcpStack> local;
     Node& owner;
+    std::function<Ipv4(Ipv4)> resolve;
     Ns due=0;
     uint32_t epoch=0;
     void schedule(Ns when){
@@ -81,9 +89,11 @@ class StreamHub {
     void wire(){
         if(host){host->wireStacks();return;}
         if(!router||tcp.output)return;
+        if(!owner.ports.empty())tcp.clientPorts.seed(owner.ports.front()->mac,6,clock.now());
         tcp.now=[this]{return clock.now();};
-        tcp.output=[this](Ipv4 dst,Ipv4 src,const std::vector<uint8_t>& data){
-            router->ipSendLocal(dst,PROTO_TCP,data,src);
+        tcp.routeMtu=[this](Ipv4,Ipv4 dst){return router->localMtu(dst);};
+        tcp.output=[this](Ipv4 dst,Ipv4 src,const std::vector<uint8_t>& data,ecn::Code code,uint8_t dscp){
+            router->ipSendLocal(dst,PROTO_TCP,data,src,255,false,true,code,dscp);
         };
         tcp.wakeAt=[this](Ns when){schedule(when);};
     }
@@ -111,15 +121,20 @@ class StreamHub {
 public:
     Engine& clock;
     TcpStack& tcp;
+    StreamHub(Node& n,Engine& timer,TcpStack& stack,std::function<Ipv4(Ipv4)> resolver)
+        :owner(n),resolve(std::move(resolver)),clock(timer),tcp(stack){}
     explicit StreamHub(Host& h):host(&h),owner(h),clock(*h.eng),tcp(h.tcp){h.serveExtras=[this]{pump();};}
     explicit StreamHub(Router& r):router(&r),local(std::make_unique<TcpStack>()),owner(r),clock(*r.eng),tcp(*local){
-        r.serviceInput=[this](Ipv4 src,Ipv4 dst,const uint8_t* b,size_t n){
-            wire();if(tcp.input(src,dst,b,n))pump();
+        r.serviceMtu=[this](Ipv4 dst,const uint8_t* q,size_t n,unsigned hint){
+            tcp.tooBig(dst,q,n,hint);
+        };
+        r.serviceInput=[this](Ipv4 src,Ipv4 dst,const uint8_t* b,size_t n,ecn::Code code){
+            wire();if(tcp.input(src,dst,b,n,code))pump();
         };
     }
     StreamHub(const StreamHub&)=delete;
-    ~StreamHub(){clock.cancel(this);if(host)host->serveExtras={};if(router)router->serviceInput={};}
-    void reset(){clock.cancel(this);servers.clear();sessions.clear();busy=false;due=0;++epoch;if(local){auto next=tcp.nextEphemeral;*local=TcpStack();tcp.nextEphemeral=next;}}
+    ~StreamHub(){clock.cancel(this);if(host)host->serveExtras={};if(router){router->serviceInput={};router->serviceMtu={};}}
+    void reset(){clock.cancel(this);servers.clear();sessions.clear();busy=false;due=0;++epoch;if(local){auto next=tcp.clientPorts;*local=TcpStack();tcp.clientPorts=next;}}
     bool listening(uint16_t port)const{return servers.count(port)>0;}
     bool listen(uint16_t port,Stream::Handler cb){
         wire();
@@ -129,17 +144,26 @@ public:
     // A one-shot passive listener closes only its listening socket.
     // The accepted stream must survive until its last byte is acknowledged.
     void consume(uint16_t port){servers.erase(port);tcp.listeners.erase(port);}
-    void stop(uint16_t port){
-        if(!servers.erase(port))return;
-        tcp.unlisten(port);
+    void stopAccepted(uint16_t port){
         for(auto& [id,s]:sessions)if(s->port==port&&!s->client)s->close(true);
     }
-    std::shared_ptr<Stream> connect(Ipv4 dst,uint16_t port,Stream::Handler cb,Ns timeout=15*SEC){
+    void stop(uint16_t port){
+        if(!servers.erase(port))return;
+        tcp.unlisten(port);stopAccepted(port);
+    }
+    std::shared_ptr<Stream> connect(Ipv4 dst,uint16_t port,Stream::Handler cb,Ns timeout=15*SEC,uint32_t opened=0){
         if(!owner.powered||!dst.v||!port||sessions.size()>=256)return {};
         wire();
-        auto src=host?host->sourceFor(dst):router->sourceFor(dst);if(!src.v)return {};
-        auto id=tcp.connect(src,dst,port);
-        return attach(id,port,true,std::move(cb),timeout);
+        auto src=resolve?resolve(dst):host?host->sourceFor(dst):router->sourceFor(dst);if(!src.v)return {};
+        if(opened){
+            auto it=tcp.conns.find(opened);
+            if(it==tcp.conns.end()||it->second.state!=TcpState::Established||it->second.remotePort!=port||
+               it->second.localIp!=src||it->second.remoteIp!=dst)return {};
+        }
+        auto id=opened?opened:tcp.connect(src,dst,port);
+        auto stream=attach(id,port,true,std::move(cb),timeout);
+        if(opened&&stream)stream->poll();
+        return stream;
     }
     void pump(){
         if(busy)return;

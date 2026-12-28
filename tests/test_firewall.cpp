@@ -79,6 +79,42 @@ int main(int argc,char** argv){
     flow.key={1,{fw::LAN,"10.0.0.1"},{fw::WAN,"192.0.2.1"},17};flow.type=8;EXPECT(hit(0));
     flow.key=flow.key.reverse();EXPECT(!hit(0));flow.type=0;flow.key.query=18;EXPECT(!hit(0));
     flow.key.query=17;EXPECT(hit(0));EXPECT(!hit(0));
+    // A LAN segment and a server range, independent IPv6 policy and timers.
+    const Map range4{{"from",1},{"to",2},{"proto",6},{"port",79},{"portEnd",82},{"action",0},
+                   {"source","10.16.1.0/25"},{"target","10.16.2.0/28"}};
+    const Map range6{{"from",1},{"to",2},{"proto",17},{"port",1025},{"portEnd",2047},{"action",0},
+                   {"source","2001:db8:14::/64"},{"target","2001:db8:22::/48"}};
+    Map limits{{"limit",21},{"handshake",3},{"open",12},{"closing",4},{"exchange",36},{"udp",7},{"icmp",9}};
+    Map policy{{"op","firewall"},{"zones",live()["zones"]},{"rules",List{range4,range6}},{"timers",limits},{"enabled",true}};
+    EXPECT(b.configure(3,policy));EXPECT(send(1,"10.16.2.2",2));
+    EXPECT(active()==0&&num(live(),"expired")>0);
+    auto verify=[&](QString src,QString dst,int port,int proto=6){
+        Map r{{"from",1},{"to",2},{"source",src},{"target",dst},{"port",port},{"proto",proto}};
+        return flag(b.firewallTest(3,r),"allowed");
+    };
+    EXPECT(verify("10.16.1.127","10.16.2.15",79));
+    EXPECT(!verify("10.16.1.128","10.16.2.15",79));
+    EXPECT(!verify("10.16.1.1","10.16.2.16",80));
+    EXPECT(verify("10.16.1.17","10.16.2.4",82));
+    EXPECT(!verify("10.16.1.17","10.16.2.4",83));
+    EXPECT(verify("2001:db8:14::a","2001:db8:22:ff::a",1025,17));
+    EXPECT(!verify("2001:db8:14:1::a","2001:db8:22:ff::a",1025,17));
+    EXPECT(!verify("2001:db8:14::a","2001:db8:21:ff::a",1025,17));
+    EXPECT(verify("2001:db8:14::a","2001:db8:22:fff::a",2047,17));
+    EXPECT(!verify("2001:db8:14::a","2001:db8:22:fff::a",2048,17));
+    const auto doc=b.snapshot();EXPECT(b.load(doc));EXPECT(b.snapshot()==doc);
+    EXPECT(num(live()["timers"].toMap(),"open")==12&&num(live()["timers"].toMap(),"exchange")==36);
+    invalid("source","10.0.0.1/24");invalid("target","2001:db8::1/48");
+    invalid("portEnd",48);invalid("portEnd",65536);invalid("portEnd","non");invalid("tftp",true);
+    for(Map change:{Map{{"limit",0}},Map{{"limit",4097}},Map{{"open",0.5}},Map{{"udp",604801}},Map{{"exchange",-1}}}){
+        auto bad=policy;bad["timers"]=change;
+        EXPECT(!b.configure(3,bad)&&b.snapshot()==doc);
+    }
+    auto v4=range4;v4["source"]="0.0.0.0/0";v4["target"]="";
+    auto v6=range6;v6["source"]="::/0";v6["target"]="";
+    policy["rules"]=List{v4,v6};EXPECT(b.configure(3,policy));
+    EXPECT(verify("10.0.0.2","192.0.2.4",80)&&!verify("2001:db8::2","2001:db8::a",80));
+    EXPECT(!verify("10.0.0.2","192.0.2.4",1100,17)&&verify("2001:db8::2","2001:db8::a",1100,17));
     std::cout<<checks<<" firewall checks, "<<failures<<" failures\n";
     return failures?1:0;
 }

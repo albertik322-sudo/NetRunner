@@ -41,7 +41,7 @@ int egress(Ipv4 dst,Ipv4 bound={})const{
     for(int i=0;i<adapterCount();++i){
         auto& a=adapter(i);
         if(!a.ip.v||(bound.v&&a.ip!=bound)||!carrier(nic(i)))continue;
-        int prefix=(a.subnet(dst)||dst.isLimitedBroadcast())?a.prefixLen:a.gateway.v?0:-1;
+        int prefix=a.route(dst).first;
         if(prefix<0)continue;
         if(prefix>length||(prefix==length&&(best<0||a.metric<adapter(best).metric))){
             best=i;length=prefix;
@@ -67,16 +67,16 @@ Ipv4 targetFor(Ipv4 from={})const{
     }
     return best>=0?adapter(best).ip:backup>=0?adapter(backup).ip:Ipv4();
 }
-Ipv4 peerAddress(const Host& dest)const{
+Ipv4 peerAddress(const Host& dest,Ipv4 bound={})const{
     Ipv4 best;
     int longest=-1,metric=0;
     for(int i=0;i<dest.adapterCount();++i){
         auto ip=dest.adapter(i).ip;
         if(!ip.v||!dest.carrier(dest.nic(i)))continue;
-        int j=egress(ip);
+        int j=egress(ip,bound);
         if(j<0)continue;
         auto& outgoing=adapter(j);
-        int prefix=outgoing.subnet(ip)?outgoing.prefixLen:0;
+        int prefix=outgoing.route(ip).first;
         if(prefix>longest||(prefix==longest&&outgoing.metric<metric)){
             best=ip;longest=prefix;metric=outgoing.metric;
         }
@@ -91,14 +91,16 @@ Ipv4 resolverAddress()const{
     }
     return best>=0?adapter(best).dnsServerAddr:dnsServerAddr;
 }
+void carrierChange() override {linksChanged();}
 void linksChanged(){
     for(int i=0;i<adapterCount();++i){
         auto& a=adapter(i);bool online=carrier(nic(i));
         if(a.online==online&&a.link==nic(i).link)continue;
-        a.online=online;a.link=nic(i).link;a.resetNeighbors();
+        a.online=online;a.link=nic(i).link;a.resetNeighbors();tcp.paths.clear();
+        if(!online)fragments.reset();
         if(a.dhcpClientOn){
-            if(online)dhcpStart(i);
-            else{++a.svcEpoch;a.dhcpClient.state=DhcpClient::State::Idle;a.dhcpClient.leaseExpiry=0;a.ip=a.dnsServerAddr=a.gateway=Ipv4();}
+            if(online)dhcpStart(i,true);
+            else{++a.svcEpoch;a.dhcpClient.disconnect();a.ip=a.dnsServerAddr=a.gateway=Ipv4();}
         }
     }
 }
@@ -119,16 +121,28 @@ void wireDhcp(int i){
     a.dhcpClient.probe=[this,i](Ipv4 candidate){
         arpSendRequest(candidate,i,true);
     };
+    a.dhcpClient.announce=[this,i](Ipv4 addr,bool initial){
+        arpSendRequest(addr,i);
+        if(initial&&eng){
+            auto assigned=adapter(i).dhcpClient.requestedAt;
+            eng->scheduleFor(this,2*SEC,[this,i,addr,assigned](){
+                if(!powered||i>=adapterCount())return;
+                auto& local=adapter(i);
+                if(local.dhcpClientOn&&local.ip==addr&&local.dhcpClient.usable()&&
+                   local.dhcpClient.requestedAt==assigned)arpSendRequest(addr,i);
+            });
+        }
+    };
     a.dhcpClient.conflict=[this,i](Ipv4 address){
         auto& local=adapter(i);
         local.ip=local.gateway=local.dnsServerAddr=Ipv4();local.resetNeighbors();
-        dns.cache.clear();dns.pending.clear();dns.server=resolverAddress();
+        dns.clearClient();dns.server=resolverAddress();
         if(log)log(nic(i).name+" / DHCP. На "+address.str()+" уже отвечает другое устройство. Отправлен DECLINE. Новый запрос через 10 с.");
     };
     a.dhcpClient.applyConfig=[this,i](Ipv4 addr,Ipv4 m,int prefix,Ipv4 gw,Ipv4 ns){
         auto& local=adapter(i);
         if(local.ip!=addr||local.mask!=m||local.gateway!=gw)local.resetNeighbors();
-        if(local.dnsServerAddr!=ns){dns.cache.clear();dns.pending.clear();}
+        if(local.dnsServerAddr!=ns){dns.clearClient();}
         local.ip=addr;local.mask=m;local.prefixLen=prefix;local.gateway=gw;
         local.dnsServerAddr=ns;dns.server=resolverAddress();
         if(i==dhcpPort)dhcpServer.serverIp=addr;
@@ -151,17 +165,17 @@ void wireDhcp(int i){
     };
 }
 
-void dhcpStart(int i=0){
+void dhcpStart(int i=0,bool reconnect=false){
     wireStacks();
     auto& a=adapter(i);
     a.online=carrier(nic(i));a.link=nic(i).link;
     if(a.ip.v||a.gateway.v||a.dnsServerAddr.v){
         a.ip=a.gateway=a.dnsServerAddr=Ipv4();a.resetNeighbors();
-        dns.cache.clear();dns.pending.clear();dns.server=resolverAddress();
+        dns.clearClient();dns.server=resolverAddress();
         if(i==dhcpPort)dhcpServer.serverIp=Ipv4();
     }
     a.dhcpClientOn=true;a.dhcpClient.chaddr=nic(i).mac;
-    a.dhcpClient.start();
+    a.dhcpClient.start(reconnect);
 }
 bool dhcpRelease(int i=0){
     auto& a=adapter(i);
@@ -172,45 +186,61 @@ bool dhcpRelease(int i=0){
     a.resetNeighbors();
     a.dhcpClient.release();
     a.ip=a.gateway=a.dnsServerAddr=Ipv4();
-    dns.cache.clear();dns.pending.clear();dns.server=resolverAddress();
+    dns.clearClient();dns.server=resolverAddress();
     if(i==dhcpPort)dhcpServer.serverIp=Ipv4();
     return true;
 }
-void ipSend(Ipv4 dst,uint8_t proto,const std::vector<uint8_t>& payload,uint8_t ttl=128,Ipv4 bind={}){
+void ipSend(Ipv4 dst,uint8_t proto,const std::vector<uint8_t>& payload,uint8_t ttl=128,Ipv4 bind={},bool df=false,uint8_t dscp=0,ecn::Code code=ecn::NotEct){
     if(!powered||!eng)return;
     auto i=egress(dst,bind);
     if(i<0){
         if(log)log("Нет маршрута к "+dst.str()+". Проверьте адрес, шлюз и подключение.");
         return;
     }
-    ipSendFrom(adapter(i).ip,dst,proto,payload,ttl,i);
+    ipSendFrom(adapter(i).ip,dst,proto,payload,ttl,i,df,dscp,code);
 }
-void ipSendFrom(Ipv4 src,Ipv4 dst,uint8_t proto,const std::vector<uint8_t>& payload,uint8_t ttl=128,int i=0){
+void ipSendFrom(Ipv4 src,Ipv4 dst,uint8_t proto,const std::vector<uint8_t>& payload,uint8_t ttl=128,int i=0,bool df=false,uint8_t dscp=0,ecn::Code code=ecn::NotEct){
     if(!eng||!powered||payload.size()>65515)return;
     auto& port=adapter(i);
-    Ipv4 hop=port.subnet(dst)||dst.isLimitedBroadcast()?dst:port.gateway;
+    Ipv4 hop=port.route(dst).second;
     if(!hop.v)return;
     std::vector<uint8_t> pkt(Ipv4Hdr::LEN+payload.size());
     Ipv4Hdr h;h.totalLen=uint16_t(pkt.size());h.id=ipIdCounter++;
-    h.src=src;h.dst=dst;h.ttl=ttl;h.proto=proto;
+    h.src=src;h.dst=dst;h.ttl=ttl;h.proto=proto;h.tos=ecn::set(uint8_t((dscp&63)<<2),code);h.flagsFrag=df||proto==PROTO_TCP?ip4::df:0;
     h.write(pkt.data());
     std::copy(payload.begin(),payload.end(),pkt.begin()+Ipv4Hdr::LEN);
     if(dst==port.ip&&dst.v){
         eng->scheduleFor(this,US,[this,pkt,i](){if(powered)onIpv4(pkt.data(),pkt.size(),i);});
         return;
     }
-    ipForward(pkt.data(),pkt.size(),hop,i);
+    if(pkt.size()>port.ipMtu){
+        if(h.flagsFrag&ip4::df){
+            ++mtuErrors;
+            if(proto==PROTO_TCP){
+                // Local feedback must be deferred until pushData records the segment.
+                pkt.resize(28);
+                eng->scheduleFor(this,1,[this,src,i,mtu=port.ipMtu,pkt=std::move(pkt)](){
+                    if(powered&&i<adapterCount()&&adapter(i).ip==src)tcp.tooBig(src,pkt.data(),pkt.size(),mtu);
+                });
+                return;
+            }
+            if(log)log("Пакет больше MTU порта "+nic(i).name+" ("+std::to_string(port.ipMtu)+" байт). DF запрещает фрагментацию.");
+            return;
+        }
+        auto parts=ip4::split(pkt,port.ipMtu);fragmentsSent+=parts.size();
+        for(auto& part:parts)ipForward(part.data(),part.size(),hop,i);
+    }else ipForward(pkt.data(),pkt.size(),hop,i);
 }
 void ipForward(const uint8_t* pkt,size_t len,Ipv4 hop,int i=0){
     auto& a=adapter(i);
     if(isLocalBroadcast(hop,i)){ethSend(Mac::broadcast(),ETH_IPV4,pkt,len,i);return;}
-    auto neighbor=a.arpCache.find(hop);
+    auto neighbor=currentNeighbor(a.arpCache,hop,eng?eng->now():0);
     if(neighbor!=a.arpCache.end()&&neighbor->second.complete){
         ethSend(neighbor->second.mac,ETH_IPV4,pkt,len,i);
         return;
     }
     if(a.arpWaiters.size()>=256)return;
-    a.arpWaiters.push_back({hop,{pkt,pkt+len}});
+    a.arpWaiters.push_back({hop,{pkt,pkt+len},receiving,eng?eng->now():0});
     arpResolve(hop,1,i);
 }
 void arpResolve(Ipv4 target,int attempt=1,int i=0){
@@ -239,7 +269,8 @@ void ethSend(Mac dst,uint16_t type,const uint8_t* pl,size_t len,int i=0){
     sendFrame(*eng,nic(i),std::move(f));
 }
 void onArp(const uint8_t* p,size_t len,int i=0){
-    auto a=ArpPkt::parse(p,len);if(!a)return;
+    auto a=ArpPkt::parse(p,len);
+    if(!a||(a->op!=ArpPkt::REQUEST&&a->op!=ArpPkt::REPLY)||a->sha.isMulticast()||a->sha.isZero())return;
     auto& port=adapter(i);
     auto& dhcp=port.dhcpClient;
     if(dhcp.state==DhcpClient::State::Probing&&a->sha!=nic(i).mac&&
@@ -247,10 +278,17 @@ void onArp(const uint8_t* p,size_t len,int i=0){
         decision="Конфликт DHCP. Адрес "+dhcp.offered.str()+" занят. Сообщаем серверу и ждём новый адрес.";
         dhcp.decline();return;
     }
-    if(a->spa.v)port.arpCache[a->spa]={a->sha,eng?eng->now():0,true};
-    port.arpPending.erase(a->spa);
-    decision=nic(i).name+(a->op==ArpPkt::REPLY?" · Получен ответ ARP. Обновлена таблица соседей.":
-        (a->tpa==port.ip?" · Запрошен наш IP. Отправляем свой MAC.":" · Запрошен другой IP. Ответ не нужен."));
+    if(a->spa.v&&a->spa==port.ip&&a->sha!=nic(i).mac){
+        decision="Конфликт IPv4. На адрес "+a->spa.str()+" отвечает другой MAC.";
+        if(port.dhcpClientOn&&dhcp.usable()&&dhcp.offered==a->spa)dhcp.defend();
+        if(log)log(decision);
+        return;
+    }
+    bool ours=port.ip.v&&a->tpa==port.ip;
+    bool learned=mergeNeighbor(port.arpCache,*a,ours||port.arpPending.count(a->spa),eng?eng->now():0,ArpEntry::hostLifetime);
+    if(learned)port.arpPending.erase(a->spa);
+    decision=nic(i).name+(a->op==ArpPkt::REPLY?(learned?" · Получен ответ ARP. Обновлена таблица соседей.":" · Этот ответ ARP нам не нужен."):
+        (ours?" · Запрошен наш IP. Отправляем свой MAC.":" · Запрошен другой IP. Ответ не нужен."));
     if(port.ip.v&&a->op==ArpPkt::REQUEST&&a->tpa==port.ip){
         ArpPkt r;r.op=ArpPkt::REPLY;r.sha=nic(i).mac;r.spa=port.ip;r.tha=a->sha;r.tpa=a->spa;
         std::vector<uint8_t> pl(ArpPkt::LEN);r.write(pl.data());
@@ -261,7 +299,7 @@ void onArp(const uint8_t* p,size_t len,int i=0){
 void flushArpWaiters(int i=0){
     auto& a=adapter(i);
     for(auto it=a.arpWaiters.begin();it!=a.arpWaiters.end();){
-        auto e=a.arpCache.find(it->nextHop);
+        auto e=currentNeighbor(a.arpCache,it->nextHop,eng?eng->now():0);
         if(e!=a.arpCache.end()&&e->second.complete){
             // Account for initial neighbour resolution only for our own
             // pending Echo Request. Do not infer this interval from unrelated
@@ -270,7 +308,7 @@ void flushArpWaiters(int i=0){
             if(eng&&!pings.empty()&&ip.size()>=Ipv4Hdr::LEN+8){
                 auto h=Ipv4Hdr::parse(ip.data(),ip.size());
                 const auto icmp=ip.data()+Ipv4Hdr::LEN;
-                if(h&&h->proto==PROTO_ICMP&&icmp[0]==ICMP_ECHO&&h->src==a.ip){
+                if(h&&!ip4::start(*h)&&h->proto==PROTO_ICMP&&icmp[0]==ICMP_ECHO&&h->src==a.ip){
                     auto found=pings.find(rd16(icmp+4));
                     if(found!=pings.end()&&found->second.running&&found->second.dst==h->dst){
                         auto& stamps=found->second.sentAt;
@@ -279,6 +317,7 @@ void flushArpWaiters(int i=0){
                     }
                 }
             }
+            Release release(*this,it->parent,eng?eng->now()-it->since:0);
             ethSend(e->second.mac,ETH_IPV4,ip.data(),ip.size(),i);
             it=a.arpWaiters.erase(it);
         }else ++it;

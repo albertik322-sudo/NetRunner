@@ -13,6 +13,7 @@ struct LinkIds {
     }
 };
 }
+#include "OspfNssa.inc"
 std::set<Router::Prefix> Router::ospfExternalRoutes()const{
     std::set<Prefix> external;
     if(ospfConnected)for(int i=0;i<int(ifaces.size());++i){
@@ -38,30 +39,25 @@ void Router::ospfRebuild(bool force){
     std::set<uint32_t> areas;
     for(auto& [i,link]:ospfPorts)areas.insert(link.area);
     bool abr=areas.size()>1&&areas.count(0);
-    std::optional<uint32_t> transit;
-    for(auto area:areas)if(!stubAreas.count(area)){transit=area;break;}
+    bool nssaBorder=abr&&std::any_of(areas.begin(),areas.end(),[this](auto area){return nssaAreas.count(area);});
+    for(auto it=translators.begin();it!=translators.end();)
+        if(!abr||!areas.count(it->first)||!nssaAreas.count(it->first))it=translators.erase(it);else ++it;
     for(auto it=database.begin();it!=database.end();){
         auto [a,type,adv,id]=it->first;
-        if(!areas.count(a)||(type>=4&&stubAreas.count(a)))it=database.erase(it);else ++it;
+        if(!areas.count(a)||!acceptsLsa(a,type))it=database.erase(it);else ++it;
     }
     // An AS-external LSA is one instance throughout the AS, including
     // newly attached regular areas. Stub areas get a summary default.
     if(abr)for(auto& [key,lsa]:database)
         if(std::get<1>(key)==5&&std::get<2>(key)!=rid())ospfShareExternal(key);
     ospfAdvertised=ospfExternalRoutes();
-    if(transit){
-        LinkIds ids;
-        for(auto prefix:ospfAdvertised)ids.reserve(prefix);
-        for(auto prefix:ospfAdvertised){
-            auto id=ids.take(prefix);if(!id)continue;
-            Bytes e(36);wr32(e.data()+20,prefix.second);
-            wr32(e.data()+24,(ospfMetricType==2?0x80000000u:0u)|uint32_t(ospfMetric));
-            ospfOriginate(*transit,5,*id,e,force);
-            ospfShareExternal({*transit,5,rid(),*id});
-        }
-    }
     for(auto area:areas){
-        Bytes b(24);b[20]=(abr?1:0)|(!ospfAdvertised.empty()&&!stubAreas.count(area)?2:0);
+        const bool nssa=nssaAreas.count(area);
+        if(nssa)nssaAnnounce(area,abr,force);
+        bool asbr=type5Area(area)?(nssaBorder||!ospfAdvertised.empty()):
+            nssa&&(!ospfAdvertised.empty()||nssaDefaultReady(area,abr));
+        bool always=abr&&nssa&&nssaAreas.at(area).always;
+        Bytes b(24);b[20]=(abr?1:0)|(asbr?2:0)|(always?16:0);
         auto link=[&](uint32_t id,uint32_t data,int type,int cost){
             if(b.size()+12>bodyLimit-4)return;
             auto pos=b.size();b.resize(pos+12);
@@ -73,14 +69,14 @@ void Router::ospfRebuild(bool force){
             std::vector<uint32_t> members;
             for(auto& [key,nb]:neighbors){
                 if(key.first!=i||!nb.full())continue;
-                if(line.point)link(key.second,in.ip.v,1,in.cost);
+                if(line.point)link(key.second,in.ip.v,1,ospfCost(i));
                 else if(line.dr.v){
                     if(line.dr==in.ip||line.dr==nb.address)transit=true;
                     members.push_back(key.second);
                 }
             }
-            if(!transit){link(in.ip.v&in.mask.v,in.mask.v,3,in.cost);continue;}
-            link(line.dr.v,in.ip.v,2,in.cost);
+            if(!transit){link(in.ip.v&in.mask.v,in.mask.v,3,ospfCost(i));continue;}
+            link(line.dr.v,in.ip.v,2,ospfCost(i));
             if(line.dr==in.ip){
                 Bytes net(28);wr32(net.data()+20,in.mask.v);wr32(net.data()+24,rid());
                 for(auto id:members)if(net.size()+4<=bodyLimit-4){
@@ -101,6 +97,18 @@ void Router::ospfRoutes(const std::set<uint32_t>& areas,bool force){
     using Rank=std::tuple<int,int,int>;
     struct Winner {Rank rank{};std::set<Hop> hops;};
     std::map<Prefix,Winner> best;
+    // Resolve forwarding addresses only after all interior paths have
+    // converged. Partition 0 holds Type-5 capable paths, the others
+    // hold each NSSA's own intra-area paths (RFC 3101 §2.5).
+    struct External {uint32_t area;const Bytes* bytes;Winner asbr;};
+    std::vector<External> pending;
+    std::map<uint32_t,std::map<Prefix,Winner>> interior;
+    std::map<uint32_t,std::map<uint32_t,uint8_t>> nssaReach;
+    std::set<uint32_t> transitReach;
+    const bool needFa=std::any_of(database.begin(),database.end(),[](auto& row){
+        auto t=std::get<1>(row.first);
+        return (t==7||t==5)&&row.second.raw.size()>=36&&rd32(row.second.raw.data()+28);
+    });
     std::map<uint32_t,std::map<Prefix,int>> summaries;
     std::map<OspfRange,int> aggregates;
     ospfDiscard.clear();
@@ -128,13 +136,19 @@ void Router::ospfRoutes(const std::set<uint32_t>& areas,bool force){
             if(type==2)networks[id]=&l.raw;
             if(adv==rid())continue;
             if(type==3||type==4)summary.emplace(adv,&l.raw);
-            if(type==5&&!stubAreas.count(area))externals.push_back(&l.raw);
+            if((type==5||type==7)&&acceptsLsa(area,type))externals.push_back(&l.raw);
         }
         auto putMin=[](auto& table,auto key,int metric){
             if(metric<int(infinity)&&(!table.count(key)||table.at(key)>metric))table[key]=metric;
         };
         auto announce=[&](Prefix key,Hop hop,int total,bool inter){
             install(key,hop,inter?1:0,total);
+            if(needFa&&hop.first>=0&&total<int(infinity)&&!stubAreas.count(area)&&(!inter||type5Area(area))){
+                auto& w=interior[type5Area(area)?0:area][key];
+                Rank rank{inter?1:0,total,0};
+                if(w.hops.empty()||rank<w.rank){w.rank=rank;w.hops.clear();}
+                if(rank==w.rank&&int(w.hops.size())<ospfPaths)w.hops.insert(hop);
+            }
             if(!abr||(inter&&area!=0)||total>=int(infinity))return;
             if(!inter&&!ospfRanges.empty()){
                 const OspfRange* range=nullptr;
@@ -157,8 +171,9 @@ void Router::ospfRoutes(const std::set<uint32_t>& areas,bool force){
             auto& w=borders[id];Rank rank{inter?1:0,total,0};
             if(w.hops.empty()||rank<w.rank){w.rank=rank;w.hops.clear();}
             if(rank==w.rank&&int(w.hops.size())<ospfPaths)w.hops.insert(hop);
-            if(abr&&(!inter||area==0))for(auto other:areas)
-                if(other!=area&&!stubAreas.count(other))putMin(asbrSummary[other],id,total);
+            if(type5Area(area))transitReach.insert(id);
+            if(abr&&type5Area(area)&&(!inter||area==0))for(auto other:areas)
+                if(other!=area&&type5Area(other))putMin(asbrSummary[other],id,total);
         };
         auto back=[&](uint32_t target,int type,uint32_t id){
             if(!routers.count(target))return false;
@@ -177,6 +192,7 @@ void Router::ospfRoutes(const std::set<uint32_t>& areas,bool force){
             if(int(seen[id].size())>=ospfPaths||!seen[id].insert(hop).second)continue;
             distance[id]=cost;auto& b=*routers.at(id);
             if(b[20]&2)border(id,hop,cost,false);
+            if(abr&&nssaAreas.count(area)&&(b[20]&1))nssaReach[area][id]=b[20];
             for(size_t k=24;k+12<=b.size();k+=12){
                 auto p=b.data()+k;auto dst=rd32(p),data=rd32(p+4);int total=cost+rd16(p+10);
                 auto visit=[&](uint32_t target,bool full){
@@ -205,22 +221,21 @@ void Router::ospfRoutes(const std::set<uint32_t>& areas,bool force){
                 if(metric>=infinity)continue;
                 auto target=rd32(h+4),mask=rd32(h+20);
                 if(h[3]==3)announce({target&mask,mask},hop,cost+int(metric),true);
-                else if(!stubAreas.count(area))border(target,hop,cost+int(metric),true);
+                else if(type5Area(area))border(target,hop,cost+int(metric),true);
             }
         }
         if(abr&&stubAreas.count(area))summaries[area][{0,0}]=1;
         for(auto data:externals){
-            auto h=data->data();auto adv=rd32(h+8),mask=rd32(h+20),metric=rd32(h+24)&infinity;
-            if(metric>=infinity||!borders.count(adv)||rd32(h+28))continue;
-            auto& w=borders.at(adv);int internal=std::get<1>(w.rank);
-            bool e2=h[24]&128;
-            for(auto hop:w.hops)install({rd32(h+4)&mask,mask},hop,e2?3:2,int(metric)+(e2?0:internal),e2?internal:0);
+            auto it=borders.find(rd32(data->data()+8));
+            if(it!=borders.end()&&!it->second.hops.empty())pending.push_back({area,data,it->second});
         }
     }
+    #include "OspfExternals.inc"
     ospfKinds.clear();
     learned.erase(std::remove_if(learned.begin(),learned.end(),[](auto& rt){return rt.origin=='O';}),learned.end());
     for(auto& [prefix,w]:best){
-        ospfKinds[prefix]="IA12"[std::get<0>(w.rank)];
+        auto kind=std::get<0>(w.rank);
+        ospfKinds[prefix]=kind>=2&&selected.at(prefix).nssa?(kind==2?'n':'N'):"IA12"[kind];
         for(auto [i,via]:w.hops)learned.push_back({Ipv4(prefix.first),Ipv4(prefix.second),Ipv4(via),i,false,110,std::get<1>(w.rank),'O'});
     }
     for(auto& [range,cost]:aggregates)if(ospfRanges.at(range)){
@@ -228,6 +243,9 @@ void Router::ospfRoutes(const std::set<uint32_t>& areas,bool force){
             auto& target=summaries[area];auto p=range.second;
             if(!target.count(p)||cost<target[p])target[p]=cost;
         }
+    }
+    if(abr)for(auto& [area,cfg]:nssaAreas)if(cfg.noSummary&&areas.count(area)){
+        auto& table=summaries[area];table.clear();table[{0,0}]=1;
     }
     for(auto& [a,routes]:summaries){
         LinkIds ids;

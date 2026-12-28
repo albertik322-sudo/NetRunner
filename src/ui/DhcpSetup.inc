@@ -25,7 +25,7 @@ struct AddressPools {
     }
     static Map properties(const DhcpServer& pool){
         return {{"network",ipText(Ipv4(pool.poolStart.v&pool.mask.v))},{"prefix",pool.prefixLen},
-                {"gateway",ipText(pool.gateway)},{"dns",ipText(pool.dns)},{"minutes",int(pool.leaseTime/(60*SEC))},
+                {"dhcpRoutes",dhcpRouteText(pool.routes)},{"gateway",ipText(pool.gateway)},{"dns",ipText(pool.dns)},{"minutes",int(pool.leaseTime/(60*SEC))},
                 {"range",pool.poolStart.v?label({pool.poolStart,pool.poolEnd}):QString()}};
     }
     QString nextName()const{
@@ -89,9 +89,10 @@ struct AddressPools {
         if(it!=pools.end())out["name"]=qs(it->first);
         for(auto range:router->exclusions)ranges<<rangeData(range);
         for(int i=0;i<int(router->ifaces.size());++i){
-            auto& in=router->ifaces[i];QString name=qs(router->ports[i]->name);
+            auto& in=router->ifaces[i];if(in.loopback)continue;
+            QString name=qs(router->ports[i]->name);
             auto text=name+"   "+(in.ip.v?ipText(in.ip)+"/"+QString::number(in.prefixLen):"нет IPv4");
-            ports<<Map{{"name",name},{"label",text},{"ip",ipText(in.ip)},{"up",router->online(i)},{"helper",ipText(in.helper)}};
+            ports<<Map{{"name",name},{"label",text+(router->wan.count(i)?"   ·   DHCP":"")},{"client",bool(router->wan.count(i))},{"ip",ipText(in.ip)},{"up",router->online(i)},{"helper",ipText(in.helper)}};
         }
         out["ports"]=ports;out["excluded"]=ranges;out["names"]=names;out["nextName"]=nextName();
         return out;
@@ -101,6 +102,7 @@ struct AddressPools {
         auto warn=[](QString message){return Map{{"reason",message}};};
         if(index<0)return warn("Выберите порт со стороны клиентов.");
         auto& in=router->ifaces[index];
+        if(router->wan.count(index))return warn("Этот порт сам получает IPv4 по DHCP. Выберите порт локальной сети со стороны клиентов.");
         if(!valid(in.ip))return warn("Сначала задайте порту адрес IPv4 и префикс.");
         if(in.prefixLen<1||in.prefixLen>30)return warn("Для клиентов нужна подсеть с префиксом от 1 до 30.");
         if(!router->online(index))return warn("Порт не передаёт данные. Проверьте кабель, питание и состояние порта.");
@@ -272,9 +274,12 @@ struct AddressPools {
         next.dns=address(str(value,"dns"));next.gateway=address(str(value,"gateway"));
         if(!str(value,"gateway").isEmpty()&&!usable(next.gateway,next))return "Шлюз должен находиться в сети пула.";
         if(!str(value,"dns").isEmpty()&&!valid(next.dns))return "Проверьте адрес DNS или оставьте поле пустым.";
+        auto text=value.contains("dhcpRoutes")?str(value,"dhcpRoutes"):it!=pools.end()?dhcpRouteText(it->second.routes):QString();
+        if(auto issue=readDhcpRoutes(text,next);!issue.isEmpty())return issue;
         for(auto& [label,pool]:pools)if(label!=key&&intersect(pool,next))return "Сеть уже используется в пуле "+qs(label)+".";
         if(it!=pools.end()){
             if(it->second.poolStart==next.poolStart&&it->second.poolEnd==next.poolEnd){
+                it->second.routes=std::move(next.routes);
                 it->second.leaseTime=next.leaseTime;it->second.gateway=next.gateway;it->second.dns=next.dns;
                 return {};
             }

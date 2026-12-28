@@ -51,7 +51,7 @@ struct CliCmd {
 
 class Cli {
 public:
-    enum class Mode { UserExec, PrivExec, Config, ConfigIf, Vlan, Dhcp, Acl, Rip, Ospf, Bgp, Eigrp };
+    enum class Mode { UserExec, PrivExec, Config, ConfigIf, Vlan, Dhcp, Acl, Rip, Ospf, Bgp, Eigrp, Vrf, BgpVpn, Ospf6, Acl6, Bgp6 };
     int vlan=1;
     std::string context;
     std::function<std::optional<std::string>(const std::vector<std::string>&,Cli&)> extra;
@@ -159,10 +159,13 @@ public:
         case Mode::UserExec: return hostname + ">";
         case Mode::PrivExec: return hostname + "#";
         case Mode::Config:   return hostname + "(config)#";
+        case Mode::Vrf:return hostname+"(config-vrf)#";
+        case Mode::Bgp6:case Mode::BgpVpn:return hostname+"(config-router-af)#";
         case Mode::Vlan:return hostname+"(config-vlan)#";
         case Mode::Dhcp:return hostname+"(dhcp-config)#";
+        case Mode::Acl6:return hostname+"(config-ipv6-acl)#";
         case Mode::Acl:return hostname+"(config-acl)#";
-        case Mode::Rip:case Mode::Ospf:case Mode::Eigrp:case Mode::Bgp:return hostname+"(config-router)#";
+        case Mode::Rip:case Mode::Ospf:case Mode::Ospf6:case Mode::Eigrp:case Mode::Bgp:return hostname+"(config-router)#";
         case Mode::ConfigIf: return hostname + (range.size()>1?"(config-if-range)#":"(config-if)#");
         }
         return hostname + ">";
@@ -229,7 +232,8 @@ public:
         if (words[0] == "enable" && (mode == Mode::UserExec || mode == Mode::PrivExec)) { mode = Mode::PrivExec; return ""; }
         if (words[0] == "disable") { mode = Mode::UserExec; return ""; }
         if (words[0] == "exit") {
-            if (mode > Mode::Config) mode = Mode::Config;
+            if(mode==Mode::BgpVpn||mode==Mode::Bgp6)mode=Mode::Bgp;
+            else if (mode > Mode::Config) mode = Mode::Config;
             else if (mode == Mode::Config) mode = Mode::PrivExec;
             else if (mode == Mode::PrivExec) mode = Mode::UserExec;
             return "";
@@ -285,13 +289,100 @@ inline std::string hostCommand(Host& h, const std::string& line) {
     if (words.empty()) return "";
     std::string cmd = words[0];
     std::transform(cmd.begin(), cmd.end(), cmd.begin(), [](unsigned char ch){return std::tolower(ch);});
-    if(cmd=="?"||cmd=="help")return "ipconfig  адрес и шлюз\nipconfig /renew [порт]  запросить адрес DHCP\nipconfig /release [порт]  освободить адрес DHCP\nroute print  подключённые сети и шлюзы\nroute get <IPv4>  проверить выбор интерфейса\nping <IP или имя>  проверить связь\ntracert <IP>  путь до узла\narp -a  соседи\nnslookup <имя>  запрос DNS\nntp <IPv4>  сверить время, time  статус\nsyslog <IPv4> <текст>  отправить в журнал\ntftp <IPv4> get|put <файл>\ndir  файлы, type <имя>  прочитать\n";
+    if(cmd=="?"||cmd=="help")return "ipconfig  адрес и шлюз\nipconfig /renew [порт]  запросить адрес DHCP\nipconfig /release [порт]  освободить адрес DHCP\ncurl -I http://lab.local  заголовки сайта, -r 0-100  часть файла\nnetstat -an  соединения и порты, ss -i  TCP подробно\nnetstat -s  статистика TCP и UDP\nroute print  подключённые сети и шлюзы\nroute get <IPv4>  проверить выбор интерфейса\nping <IP или имя>  проверить связь\nping -n 1 -l 1472 -f <IP>  проверить MTU, -i задаёт TTL\ntracert <IP>  путь до узла\narp -a  соседи\nnslookup <имя>  запрос DNS, -type=AAAA для IPv6, -vc через TCP\nnslookup -norecurse <имя> <IP>  спросить одну зону\ndnsstat  путь запроса на сервере, -flush  очистить его кэш\nipconfig /displaydns  кэш DNS, /flushdns  очистить\nntp <IPv4>  сверить время, time  статус, time drift <ppm>  дрейф часов\nsyslog <IPv4> <текст>  отправить в журнал\ntftp <IPv4> get|put <файл> [blksize 1428 windowsize 4 timeout 1 tsize] [local-port 50000]\ndir  файлы, type <имя>  прочитать\n";
+    if(cmd=="curl"){
+        const std::string usage="curl [-I | -i] [-r 0-127] http://<имя или IPv4>[:порт]/путь\n";
+        std::string url;http::Options opts;bool include=false;
+        for(size_t i=1;i<words.size();++i){
+            auto& w=words.at(i);
+            if(w=="-I"||w=="--head")opts.head=include=true;
+            else if(w=="-i"||w=="--include")include=true;
+            else if((w=="-r"||w=="--range")&&i+1<words.size()){
+                opts.range=words[++i];
+                if(opts.range.empty()||opts.range.find_first_not_of("0123456789-")!=std::string::npos||
+                    std::count(opts.range.begin(),opts.range.end(),'-')!=1)return usage;
+            }else if(!w.empty()&&w[0]!='-'&&url.empty())url=w;
+            else return usage;
+        }
+        if(url.rfind("http://",0)==0)url.erase(0,7);
+        if(url.find("://")!=std::string::npos||url.empty()||url.size()>2048)return usage;
+        url.resize(std::min(url.size(),url.find('#')));
+        auto at=url.find_first_of("/?");auto name=url.substr(0,at);
+        auto path=at==std::string::npos?"/":url.substr(at);
+        if(path[0]=='?')path="/"+path;
+        uint16_t port=80;
+        if(auto colon=name.find(':');colon!=std::string::npos){
+            auto end=name.data()+name.size();auto parsed=std::from_chars(name.data()+colon+1,end,port);
+            if(parsed.ec!=std::errc{}||parsed.ptr!=end||!port)return usage;
+            name.resize(colon);
+        }
+        if(!dnsValid(name)||(opts.head&&!opts.range.empty()))return usage;
+        h.wireStacks();
+        auto get=[&h,name,port,path,opts,include](Ipv4 ip){
+            h.webGet(ip,name,path,[&h,include](bool ok,const std::string& data){
+                if(!h.log)return;
+                auto start=ok&&!include?data.find("\r\n\r\n")+4:0;
+                h.log(data.substr(start,16384)+(data.size()>start+16384?"\n…":""));
+            },port,opts);
+        };
+        if(auto ip=Ipv4::parse(name))get(*ip);
+        else if((h.dns.server=h.resolverAddress()).v)h.dns.lookup(name,RT_A,[&h,get](const DnsResolver::Result& r){
+            if(auto ip=r.address())get(*ip);else if(h.log)h.log(r.message());
+        });
+        else return "DNS-сервер не задан.\n";
+        return "";
+    }
+    if(cmd=="netstat"||cmd=="ss"){
+        auto arg=words.size()>1?words.at(1):"";
+        if(words.size()>2||(arg!=""&&arg!="-an"&&arg!="-n"&&arg!="-a"&&arg!="-s"&&arg!="-i"))
+            return "netstat [-an | -s], ss [-i | -s]\n";
+        auto& tcp=h.tcp;auto& udp=h.udp;std::ostringstream s;
+        if(arg=="-s"){
+            s<<"TCP   отправлено "<<tcp.segsOut<<"   получено "<<tcp.segsIn<<"   повторов "<<tcp.retransmitted
+             <<"\n      быстрых повторов "<<tcp.fastRetransmits<<"   тайм-аутов "<<tcp.timeouts
+             <<"   сбросов "<<tcp.rstSent<<"   уменьшений MTU "<<tcp.mtuUpdates
+             <<"\n      вне порядка "<<tcp.outOfOrder<<"   подтверждено SACK "<<tcp.sacked<<"   проб окна "<<tcp.zeroProbes
+             <<"\n      перегрузка ECN   получено CE "<<tcp.ecnMarks<<"   уменьшений окна "<<tcp.ecnReductions<<"   повторов SYN без ECN "<<tcp.ecnFallbacks
+             <<"\n      замеров RTT по метке "<<tcp.timestampSamples<<"   отброшено PAWS "<<tcp.pawsDrops<<"   без метки "<<tcp.missingTimestamp
+             <<"\nUDP   отправлено "<<udp.out<<"   доставлено "<<udp.in<<"   порт закрыт "<<udp.noPort
+             <<"\n      неверная длина "<<udp.lengthErrors<<"   ошибки суммы "<<udp.badChecksums<<"   нет места "<<udp.overflows<<"\n";
+        }else{
+            s<<"Протокол    Локальный адрес    Удалённый адрес    Состояние\n";
+            for(auto& [id,t]:tcp.conns)if(t.state!=TcpState::Closed){
+                s<<"TCP    "<<t.localIp.str()<<":"<<t.localPort<<"    "<<t.remoteIp.str()<<":"<<t.remotePort<<"    "<<tcpStateName(t.state)<<"\n";
+                if(arg=="-i"){
+                    s<<"  Эффективный MSS "<<t.sndMss<<"   CWND "<<t.cwnd<<" Б   неподтверждено "<<t.sndNxt-t.sndUna<<" Б   SACK "<<(t.sack?"да":"нет");
+                    s<<"   ECN "<<(t.ecnOk?"да":"нет")<<"   CE "<<t.marked<<"   уменьшений окна "<<t.reductions;
+                    if(t.srtt>=0)s<<"   RTT "<<t.srtt<<" мс";
+                    s<<"   RTO "<<t.rto<<" мс\n";
+                    s<<"  Окно партнёра "<<t.sndWnd<<" Б   наше окно "<<t.rcvWnd<<" Б   TS "<<(t.timestamps?"да":"нет");
+                    if(t.scaled)s<<"   WS партнёра × "<<(1u<<t.sndShift)<<"   наш × "<<(1u<<t.rcvShift);
+                    s<<"\n";
+                }
+            }
+            if(arg=="-an"||arg=="-a"){
+                for(auto& [port,on]:tcp.listeners)if(on)s<<"TCP    0.0.0.0:"<<port<<"    *:*    LISTEN\n";
+                for(auto& [port,sock]:udp.socks)s<<"UDP    "<<sock.bindIp.str()<<":"<<port<<"    *:*\n";
+            }
+        }
+        return s.str();
+    }
     if(cmd=="dir"||cmd=="ls")return h.services.disk.listing();
     if(cmd=="type"||cmd=="cat"){
         if(words.size()!=2||!h.services.disk.files.count(words[1]))return "Файл не найден. Список файлов: dir\n";
         return h.services.disk.files.at(words[1])+"\n";
     }
-    if(cmd=="time"&&h.eng)return h.services.clock.status(h.eng->now());
+    if(cmd=="time"&&h.eng){
+        if(words.size()==1)return h.services.clock.status(h.eng->now());
+        if(words.size()==2&&words[1]=="peers")return h.services.clock.association(h.eng->now());
+        if(words.size()==3&&words[1]=="drift"){
+            int ppm;auto end=words[2].data()+words[2].size();auto parsed=std::from_chars(words[2].data(),end,ppm);
+            if(parsed.ec==std::errc{}&&parsed.ptr==end&&ppm>=-100&&ppm<=100){
+                h.services.clock.changeDrift(h.eng->now(),ppm);return h.services.clock.status(h.eng->now());
+            }
+        }
+        return "time, time peers, time drift <-100..100>. При 20 ppm часы уходят вперёд на 20 мкс за секунду.\n";
+    }
     if(cmd=="ntp"||cmd=="syslog"||cmd=="tftp"){
         auto server=words.size()>1?Ipv4::parse(words[1]):std::nullopt;
         if(!server||!server->v||server->octet(0)>=224)return "После команды укажите IPv4 сервера.\n";
@@ -303,24 +394,51 @@ inline std::string hostCommand(Host& h, const std::string& line) {
             std::string text=words[2];for(size_t i=3;i<words.size();++i)text+=" "+words[i];
             h.services.syslog(*server,text);return "Сообщение отправлено без подтверждения.\n";
         }
-        if(words.size()!=4||(words[2]!="get"&&words[2]!="put"))return "tftp <IPv4> get|put <файл>\n";
-        return h.services.transfer(*server,words[3],words[2]=="put");
-    }
-    if (cmd == "ping" && words.size() >= 2) {
-        auto dst = Ipv4::parse(words[1]);
-        if (!dst) {
-            // может это имя — пробуем через DNS, как в жизни
-            if (!h.resolverAddress().isZero()) {
-                h.wireStacks();
-                h.dns.server = h.resolverAddress();
-                h.dns.resolve(words[1], [&h](std::optional<Ipv4> a) {
-                    if (a) h.ping(*a); else if (h.log) h.log("DNS не вернул адрес");
-                });
-                return "";
-            }
-            return "Неверный адрес: " + words[1] + "\n";
+        const std::string usage="tftp <IPv4> get|put <файл> [blksize 8..65464] [windowsize 1..65535] [timeout 1..255] [tsize] [local-port 1024..65535]\n";
+        if(words.size()<4||(words[2]!="get"&&words[2]!="put"))return usage;
+        unsigned block=0,window=0,timeout=0,local=0;bool size=false;
+        for(size_t i=4;i<words.size();++i){
+            auto& key=words[i];
+            if(key=="tsize"&&!size){size=true;continue;}
+            if(++i>=words.size())return usage;
+            unsigned n;auto end=words[i].data()+words[i].size();auto p=std::from_chars(words[i].data(),end,n);
+            if(p.ec!=std::errc{}||p.ptr!=end||!n)return usage;
+            if(key=="blksize"&&!block&&n>=8&&n<=65464)block=n;
+            else if(key=="windowsize"&&!window&&n<=65535)window=n;
+            else if(key=="timeout"&&!timeout&&n<=255)timeout=n;
+            else if(key=="local-port"&&!local&&n>=1024&&n<=65535)local=n;
+            else return usage;
         }
-        h.ping(*dst);
+        return h.services.transfer(*server,words[3],words[2]=="put",block,window,timeout,size,uint16_t(local));
+    }
+    if(cmd=="ping"){
+        const std::string usage="ping [-n 1..1000] [-l 0..65500] [-f] [-i 1..255] <IPv4 или имя>\n";
+        int count=4,size=32,ttl=128;bool df=false;
+        std::string target;
+        for(size_t k=1;k<words.size();++k){
+            auto s=words[k];
+            if(s.size()>1&&(s[0]=='-'||s[0]=='/')){
+                if(s.size()!=2)return usage;
+                char opt=char(std::tolower(static_cast<unsigned char>(s[1])));
+                if(opt=='f'){df=true;continue;}
+                if(++k==words.size())return usage;
+                auto& arg=words[k];int value=0;
+                auto end=arg.data()+arg.size();auto parsed=std::from_chars(arg.data(),end,value);
+                if(parsed.ec!=std::errc{}||parsed.ptr!=end)return usage;
+                if(opt=='n'&&value>=1&&value<=1000)count=value;
+                else if(opt=='l'&&value>=0&&value<=65500)size=value;
+                else if(opt=='i'&&value>=1&&value<=255)ttl=value;
+                else return usage;
+            }else if(target.empty())target=s;else return usage;
+        }
+        if(target.empty())return usage;
+        if(auto dst=Ipv4::parse(target))h.ping(*dst,count,size,df,ttl);
+        else if(!h.resolverAddress().isZero()){
+            h.wireStacks();h.dns.server=h.resolverAddress();
+            h.dns.lookup(target,RT_A,[&h,count,size,df,ttl](const DnsResolver::Result& r){
+                if(auto a=r.address())h.ping(*a,count,size,df,ttl);else if(h.log)h.log(r.message());
+            });
+        }else return "Неверный адрес: "+target+"\n";
         return "";
     }
     if ((cmd == "tracert" || cmd == "traceroute") && words.size() >= 2) {
@@ -329,19 +447,53 @@ inline std::string hostCommand(Host& h, const std::string& line) {
         h.traceroute(*dst);
         return "";
     }
-    if (cmd == "nslookup" && words.size() >= 2) {
-        if (h.resolverAddress().isZero()) return "DNS-сервер не задан\n";
-        h.wireStacks();
-        h.dns.server = h.resolverAddress();
-        std::string name = words[1];
-        h.dns.resolve(name, [&h, name](std::optional<Ipv4> a) {
-            if (!h.log) return;
-            if (a) h.log("Сервер:  " + h.resolverAddress().str() + "\nИмя:    " + name +
-                         "\nAddress:  " + a->str());
-            else h.log("*** " + name + ": не найден (NXDOMAIN)");
-        });
+    if(cmd=="dnsstat"){
+        if(!h.dnsServerOn)return "Служба DNS выключена. Запустите её на сервере.\n";
+        if(words.size()==1)return h.dnsServer.report();
+        if(words.size()==2&&words[1]=="-flush"){
+            h.dnsServer.clearRecords();return "Кэш DNS-сервера очищен.\n";
+        }
+        return "dnsstat [-flush]\n";
+    }
+    if(cmd=="nslookup"){
+        const std::string usage="nslookup [-type=A|AAAA|CNAME|NS|MX|TXT|PTR|SOA] [-vc] [-norecurse] <имя или IPv4> [DNS-сервер]\n";
+        if(words.size()<2)return usage;
+        auto ns=h.resolverAddress();std::string name;uint16_t type=RT_A;bool direct=false,explicitType=false,manual=false,recurse=true;
+        for(size_t i=1;i<words.size();++i){
+            auto word=words[i];auto lower=dnsCanonical(word);
+            if(lower=="-vc"||lower=="-tcp")direct=true;
+            else if(lower=="-norecurse"||lower=="-norec")recurse=false;
+            else if(lower.rfind("-type=",0)==0||lower.rfind("-q=",0)==0){
+                type=dnsType(lower.substr(lower.find('=')+1));if(!type||type==RT_OPT)return usage;
+                explicitType=true;
+            }else if(word[0]=='-')return usage;
+            else if(name.empty())name=word;
+            else if(!manual){
+                auto ip=Ipv4::parse(word);if(!ip||!ip->v||ip->octet(0)>=224)return usage;
+                ns=*ip;manual=true;
+            }else return usage;
+        }
+        if(name!="."&&!dnsValid(name))return usage;
+        if(!ns.v)return "DNS-сервер не задан. Укажите его в настройках IPv4 или после имени.\n";
+        if(auto ip=Ipv4::parse(name);ip&&(!explicitType||type==RT_PTR)){
+            type=RT_PTR;
+            name=std::to_string(ip->octet(3))+"."+std::to_string(ip->octet(2))+"."+
+                std::to_string(ip->octet(1))+"."+std::to_string(ip->octet(0))+".in-addr.arpa";
+        }
+        h.wireStacks();h.dns.server=ns;
+        h.dns.lookup(name,type,[&h,name,ns,type](const DnsResolver::Result& answer){
+            if(!h.log)return;
+            std::string line="Сервер:  "+ns.str()+(answer.tcp?"  TCP/53":"  UDP/53")+"\nИмя:    "+name+"   "+dnsType(type);
+            for(auto& rr:answer.records)
+                line+="\n"+std::string(rr.type==RT_A?"Address:  ":dnsType(rr.type)+"  ")+rr.text()+"   TTL "+std::to_string(rr.ttl)+" с";
+            if(answer.status!="NOERROR")line+="\n"+answer.message();
+            h.log(line);
+        },direct,false,recurse);
+        h.dns.server=h.resolverAddress();
         return "";
     }
+    if(cmd=="ipconfig"&&words.size()==2&&words[1]=="/displaydns")return h.dns.display();
+    if(cmd=="ipconfig"&&words.size()==2&&words[1]=="/flushdns"){h.dns.cache.clear();return "Кэш DNS очищен.\n";}
     if (cmd == "ipconfig" && words.size() >= 2 && (words[1] == "/renew" || words[1] == "/release")) {
         auto i=words.size()>2?h.adapterIndex(words[2]):0;
         if(i<0||words.size()>3)return "Укажите имя карты, например eth1. Список покажет ipconfig.\n";
@@ -349,6 +501,12 @@ inline std::string hostCommand(Host& h, const std::string& line) {
             if(!h.dhcpRelease(i))return "На этой карте нет действующей аренды DHCP.\n";
             return h.nic(i).name+" / адрес освобождён. Для нового запроса введите ipconfig /renew "+h.nic(i).name+".\n";
         }
+        auto& a=h.adapter(i);
+        if(a.dhcpClientOn&&a.dhcpClient.usable()){a.dhcpClient.renew();return "";}
+        if(a.dhcpClientOn&&a.dhcpClient.state==DhcpClient::State::Probing)
+            return "Проверка адреса уже идёт. Статус покажет ipconfig.\n";
+        if(a.dhcpClientOn&&a.dhcpClient.state==DhcpClient::State::Declined)
+            return "Обнаружен конфликт адреса. Повторный запрос запустится автоматически.\n";
         h.dhcpStart(i);
         return "";
     }
@@ -356,7 +514,8 @@ inline std::string hostCommand(Host& h, const std::string& line) {
         auto dst=Ipv4::parse(words[2]);if(!dst)return "Укажите адрес IPv4.\n";
         int i=h.egress(*dst);if(i<0)return "Нет маршрута до "+dst->str()+"\n";
         auto& iface=h.adapter(i);
-        return dst->str()+(iface.subnet(*dst)?" напрямую":" через "+iface.gateway.str())+
+        auto hop=iface.route(*dst).second;
+        return dst->str()+(hop==*dst?" напрямую":" через "+hop.str())+
             " dev "+h.nic(i).name+" src "+iface.ip.str()+" metric "+std::to_string(iface.metric)+"\n";
     }
     if(cmd=="route"&&words.size()==2&&words[1]=="print"){
@@ -365,7 +524,10 @@ inline std::string hostCommand(Host& h, const std::string& line) {
             auto& a=h.adapter(i);if(!a.ip.v||!h.carrier(h.nic(i)))continue;
             auto col="   "+h.nic(i).name+"    "+std::to_string(a.metric)+"\n";
             out+=Ipv4(a.ip.v&a.mask.v).str()+"/"+std::to_string(a.prefixLen)+"   on-link"+col;
-            if(a.gateway.v)out+="0.0.0.0/0   "+a.gateway.str()+col;
+            if(a.dhcpClientOn&&a.dhcpClient.usable()&&!a.dhcpClient.routes.empty()){
+                for(auto& row:a.dhcpClient.routes)
+                    out+=row.network.str()+"/"+std::to_string(row.bits)+"   "+(row.gateway.v?row.gateway.str():"on-link")+"   DHCP"+col;
+            }else if(a.gateway.v)out+="0.0.0.0/0   "+a.gateway.str()+col;
         }
         return out;
     }
@@ -375,6 +537,21 @@ inline std::string hostCommand(Host& h, const std::string& line) {
             auto& a=h.adapter(i);auto& port=h.nic(i);
             out+="\n"+port.name+"   "+(h.carrier(port)?"подключён":"нет связи")+"   "+port.mac.str()+"\n";
             out+="   IPv4-адрес       "+a.ip.str()+(a.dhcpClientOn?"   DHCP":"")+"\n";
+            if(a.dhcpClientOn){
+                auto& d=a.dhcpClient;
+                auto seconds=[&](Ns t){return std::to_string(t>d.time()?(t-d.time()+SEC-1)/SEC:0);};
+                if(d.usable()){
+                    out+="   Сервер DHCP       "+d.serverId.str()+"   осталось "+seconds(d.leaseExpiry)+" с\n";
+                    if(d.state!=DhcpClient::State::Bound)
+                        out+=d.state==DhcpClient::State::Renewing?"   Продление у сервера (T1)\n":"   Продление у всех серверов (T2)\n";
+                }else if(d.state==DhcpClient::State::Probing)
+                    out+="   Проверка "+d.offered.str()+"   отправлено проб ARP "+std::to_string(d.probes)+" из 3\n";
+                else if(d.state!=DhcpClient::State::Idle){
+                    out+=d.state==DhcpClient::State::Selecting?"   Поиск сервера DHCP":d.state==DhcpClient::State::Declined?
+                        "   Адрес занят":"   Ожидание подтверждения DHCP";
+                    out+="   повтор через "+seconds(d.retryAt)+" с\n";
+                }
+            }
             out+="   Маска подсети    "+a.mask.str()+"\n";
             out+="   Основной шлюз    "+(a.gateway.v?a.gateway.str():"нет")+"\n";
             out+="   DNS-сервер       "+(a.dnsServerAddr.v?a.dnsServerAddr.str():"нет")+"\n";
@@ -384,7 +561,7 @@ inline std::string hostCommand(Host& h, const std::string& line) {
     if (cmd == "arp" && words.size() >= 2 && words[1] == "-a") {
         std::string out="\nIPv4            MAC                Интерфейс\n";
         for(int i=0;i<h.adapterCount();++i)for(auto& [ip,e]:h.adapter(i).arpCache)
-            out+="  "+ip.str()+"   "+e.mac.str()+"   "+h.nic(i).name+"\n";
+            if(!h.eng||e.alive(h.eng->now()))out+="  "+ip.str()+"   "+e.mac.str()+"   "+h.nic(i).name+"\n";
         return out;
     }
     return "\"" + cmd + "\" не является командой. Введите ping, ipconfig, arp -a\n";
@@ -420,6 +597,7 @@ inline void setupBaseRouterCli(Cli& cli, Router& r) {
             if (c.mode != Cli::Mode::ConfigIf || c.configIfIndex < 0)
                 return std::string("% Эта команда доступна в режиме интерфейса\n");
             bool no = !args.empty() && args[0] == "no";
+            if(r.ifaces[c.configIfIndex].gre)return "% Измените адрес в параметрах GRE или командой tunnel <номер> routed-gre.\n";
             if (no) {
                 r.setIp(c.configIfIndex, Ipv4(), 0);
                 return "";
@@ -437,6 +615,7 @@ inline void setupBaseRouterCli(Cli& cli, Router& r) {
             if (ip->v == netPart && prefix<31) return "% Адрес сети нельзя назначить интерфейсу\n";
             if ((ip->v & ~mask->v) == (~mask->v & 0xffffffffu) && prefix < 31)
                 return std::string("% Широковещательный адрес нельзя назначить интерфейсу\n");
+            if(r.ifaces[c.configIfIndex].loopback&&prefix!=32)return "% Для Loopback задайте маску 255.255.255.255 (/32).\n";
             if(!prefix||ip->isZero()||ip->octet(0)>=224)return "% Неверный адрес интерфейса\n";
             if(!ip->octet(0)||ip->octet(0)==127)return "% Неверный адрес интерфейса\n";
             for(size_t i=0;i<r.ifaces.size();++i){
@@ -505,6 +684,7 @@ inline void setupBaseRouterCli(Cli& cli, Router& r) {
                 out += ips;
                 for (size_t k = ips.size(); k < 16; k++) out += " ";
                 out+=!r.ports[i]->up?"administratively down":r.online(int(i))?"up":"down";
+                if(r.wan.count(int(i)))out+="  DHCP";
                 out += "\n";
             }
             return out;
@@ -514,7 +694,7 @@ inline void setupBaseRouterCli(Cli& cli, Router& r) {
             std::string out = "Protocol  Address           Hardware Addr    Interface\n";
             for (size_t i = 0; i < r.ifaces.size(); i++)
                 for (auto& [ip, e] : r.ifaces[i].arp)
-                    out += "Internet  " + ip.str() + "      " + e.mac.str() + "   " + r.ports[i]->name + "\n";
+                    if(!r.eng||e.alive(r.eng->now(),ArpEntry::routerLifetime))out += "Internet  " + ip.str() + "      " + e.mac.str() + "   " + r.ports[i]->name + "\n";
             return out;
         });
     cli.add({"show","running-config"}, "текущая конфигурация",
@@ -522,7 +702,8 @@ inline void setupBaseRouterCli(Cli& cli, Router& r) {
             std::string out = "Building configuration...\n!\nhostname " + r.hostname + "\n!\n";
             for (size_t i = 0; i < r.ports.size(); i++) {
                 out += "interface " + r.ports[i]->name + "\n";
-                if (!r.ifaces[i].ip.isZero())
+                if(r.wan.count(int(i)))out+=" ip address dhcp\n";
+                else if (!r.ifaces[i].ip.isZero())
                     out += " ip address " + r.ifaces[i].ip.str() + " " + r.ifaces[i].mask.str() + "\n";
                 if (!r.ports[i]->up) out += " shutdown\n";
                 out += "!\n";

@@ -4,7 +4,7 @@ Column {
     id:pane
     required property var panel
     readonly property var ports:panel.dataMap.ports||[]
-    readonly property var physical:ports.filter(p=>!p.sub)
+    readonly property var physical:ports.filter(p=>!p.sub&&!p.loopback&&!p.gre)
     readonly property var target:physical[base.currentIndex]||({})
     readonly property var entries:ports.filter(p=>p.parent===target.name)
     readonly property string desired:panel.app.study.part==="dot1q"?String(panel.app.study.pointer.extra||""):""

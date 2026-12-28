@@ -16,7 +16,7 @@ void ospf(const uint8_t* p,size_t n){
     p+=24;n-=24;
     if(kind==1&&n>=20){
         info+="\nМаска "+addr(rd32(p))+"    Приоритет "+number(p[7]);
-        info+="\nHello "+number(rd16(p+4))+" с    Dead "+number(rd32(p+8))+" с    "+(p[6]&2?"Обычная область":"Тупиковая область");
+        info+="\nHello "+number(rd16(p+4))+" с    Dead "+number(rd32(p+8))+" с    "+(p[6]&2?"Обычная область":p[6]&8?"NSSA   ·   N=1, E=0":"Тупиковая область");
         info+="\nDR "+addr(rd32(p+12))+"    BDR "+addr(rd32(p+16));
         QStringList heard;
         for(size_t j=20;j+4<=n&&heard.size()<12;j+=4)heard<<addr(rd32(p+j));
@@ -39,7 +39,7 @@ void ospf(const uint8_t* p,size_t n){
             if(kind!=3)info+="\nSEQ "+hexNum(rd32(p+12))+"    Возраст "+number(rd16(p))+" с"+(rd16(p)>=3600?"    Отзыв":"");
             if(kind==4&&length>=24){
                 if(type==1){
-                    info+="\nСвязей  "+number(rd16(p+22))+(p[20]&1?"    ABR":"")+(p[20]&2?"    ASBR":"");
+                    info+="\nСвязей  "+number(rd16(p+22))+(p[20]&1?"    ABR":"")+(p[20]&2?"    ASBR":"")+(p[20]&16?"    Nt":"");
                     for(size_t k=24;k+12<=length&&k<24+12*8;k+=12){
                         auto target=rd32(p+k),mask=rd32(p+k+4);
                         auto detail=p[k+8]==3?"Сеть "+addr(target&mask)+"/"+QString::number(maskLength(Ipv4(mask))):
@@ -51,7 +51,11 @@ void ospf(const uint8_t* p,size_t n){
                     auto mask=rd32(p+20);
                     if(type!=4)info+="\nСеть "+addr(id&mask)+"/"+QString::number(maskLength(Ipv4(mask)));
                     if(type==5)info+=p[24]&128?"    E2":"    E1";
+                    if(type==7)info+=p[24]&128?"    N2":"    N1";
                     info+="    Метрика "+number(rd32(p+24)&0xffffff);
+                    if(type==7)info+=p[2]&8?"\nP=1    Разрешён перевод в LSA 5":"\nP=0    Остаётся в NSSA";
+                    if((type==5||type==7)&&length>=36)
+                        info+="\nForwarding Address    "+addr(rd32(p+28))+"    Tag "+number(rd32(p+32));
                 }
             }
             p+=length;n-=length;

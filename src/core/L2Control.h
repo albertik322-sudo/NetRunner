@@ -28,11 +28,66 @@ inline View parse(const EthHdr& h, const Frame& frame) {
        rd32(p)==0xaaaa0300 && rd16(p+4)==12) return {rd16(p+6),p+8,size_t(h.ethertype-8)};
     return {};
 }
+// IEEE 802.1D LLC and per-VLAN Cisco SNAP BPDUs. The Ethernet length
+// excludes padding and the optional 802.1Q tag. PVST+ pads the original
+// configuration BPDU to 36 octets before the Originating VLAN TLV.
+inline constexpr Mac pvst{{1,0,12,204,204,205}};
+inline Frame pvstFrame(Mac from,uint16_t origin,uint16_t native,const Bytes& bpdu){
+    Bytes body;
+    bool tagged=origin!=native;
+    if(tagged)body={uint8_t(0xe0|(origin>>8)),uint8_t(origin),0,0};
+    body.insert(body.end(),{0xaa,0xaa,3,0,0,12,1,11});
+    body.insert(body.end(),bpdu.begin(),bpdu.end());
+    if(bpdu.size()==35)body.push_back(0);
+    body.insert(body.end(),{0,0,0,2,uint8_t(origin>>8),uint8_t(origin)});
+    if(tagged)wr16(body.data()+2,uint16_t(body.size()-4));
+    return makeFrame(pvst,from,tagged?ETH_VLAN:uint16_t(body.size()),body);
+}
+struct PerVlan {
+    const uint8_t* bpdu=nullptr;
+    size_t size=0;
+    uint16_t origin=0,tag=0;
+};
+inline std::optional<PerVlan> parsePvst(const EthHdr& h,const Frame& frame){
+    if(h.dst!=pvst||frame.size()<EthHdr::LEN)return {};
+    auto p=frame.data()+EthHdr::LEN;
+    size_t n=frame.size()-EthHdr::LEN;
+    uint16_t tag=0,length=h.ethertype;
+    if(length==ETH_VLAN){
+        if(n<4)return {};
+        tag=rd16(p)&4095;length=rd16(p+2);p+=4;n-=4;
+        if(!tag||tag==4095)return {};
+    }
+    if(length<18||length>1500||n<length||rd32(p)!=0xaaaa0300||rd32(p+4)!=0x000c010b)return {};
+    p+=8;n=length-8;
+    if(rd16(p))return {};
+    const bool tcn=!p[2]&&p[3]==0x80;
+    const size_t offset=tcn?4:36;
+    if(n<offset+6||(!tcn&&(p[35]||!((!p[2]&&!p[3])||(p[2]==2&&p[3]==2)))))return {};
+    uint16_t origin=0;
+    for(size_t i=offset;i<n;){
+        if(n-i<4)return {};
+        auto type=rd16(p+i),len=rd16(p+i+2);i+=4;
+        if(len>n-i)return {};
+        if(!type){
+            if(len!=2||origin)return {};
+            origin=rd16(p+i);
+            if(!origin||origin>4094)return {};
+        }
+        i+=len;
+    }
+    if(!origin)return {};
+    return PerVlan{p,offset,origin,tag};
+}
 struct Endpoint {
     Mac system;
     uint16_t key=0,port=0;
     uint8_t flags=0;
-    bool same(const Endpoint& rhs) const {return system==rhs.system && key==rhs.key && port==rhs.port;}
+    uint16_t systemPriority=32768,portPriority=32768;
+    bool same(const Endpoint& rhs) const {
+        return system==rhs.system&&key==rhs.key&&port==rhs.port&&
+            systemPriority==rhs.systemPriority&&portPriority==rhs.portPriority;
+    }
     bool present() const {return !system.isZero() && !system.isMulticast() && key && port;}
 };
 struct Exchange {
@@ -43,9 +98,9 @@ struct Exchange {
             body[0]=1;body[1]=1;
             auto fill=[](uint8_t* p,const Endpoint& e,uint8_t type){
                 p[0]=type;p[1]=20;
-                wr16(p+2,32768);
+                wr16(p+2,e.systemPriority);
                 std::copy_n(e.system.b.begin(),6,p+4);
-                wr16(p+10,e.key);wr16(p+12,32768);wr16(p+14,e.port);p[16]=e.flags;
+                wr16(p+10,e.key);wr16(p+12,e.portPriority);wr16(p+14,e.port);p[16]=e.flags;
             };
             fill(body.data()+2,actor,1);fill(body.data()+22,partner,2);
             body[42]=3;body[43]=16;
@@ -67,6 +122,7 @@ struct Exchange {
             if(v.size<60||rd16(p)!=0x0101||rd16(p+2)!=0x0114||rd16(p+22)!=0x0214||
                rd16(p+42)!=0x0310||rd16(p+58)!=0) return {};
             auto fill=[](const uint8_t* p,Endpoint& e){
+                e.systemPriority=rd16(p+2);e.portPriority=rd16(p+12);
                 std::copy_n(p+4,6,e.system.b.begin());e.key=rd16(p+10);e.port=rd16(p+14);e.flags=p[16];
             };
             fill(p+2,msg.actor);fill(p+22,msg.partner);
@@ -120,6 +176,10 @@ struct Vtp {
     uint32_t revision=0;
     uint8_t code=0,sequence=0;
     VlanSet vlans;
+    uint16_t startValue=0;
+    Bytes request(uint16_t first=0)const{
+        auto b=header(3,0);b.resize(38);wr16(b.data()+36,first);return b;
+    }
     Bytes header(uint8_t kind,uint8_t number) const {
         Bytes data(kind==1?72:40,0);
         data[0]=2;data[1]=kind;data[2]=number;
@@ -148,9 +208,15 @@ struct Vtp {
     }
     static std::optional<Vtp> decode(View v) {
         auto p=v.data;
-        if(v.pid!=vtp||v.size<40||p[0]!=2||p[3]>32||!p[3])return {};
+        if(v.pid!=vtp||v.size<38||p[0]!=2||p[3]>32||!p[3])return {};
         Vtp msg;msg.code=p[1];msg.sequence=p[2];
-        msg.domain.assign(reinterpret_cast<const char*>(p+4),p[3]);msg.revision=rd32(p+36);
+        msg.domain.assign(reinterpret_cast<const char*>(p+4),p[3]);
+        if(msg.code==3){
+            if(msg.sequence||v.size!=38)return {};
+            msg.startValue=rd16(p+36);return msg;
+        }
+        if(v.size<40)return {};
+        msg.revision=rd32(p+36);
         if(msg.code==1 && v.size>=72)return msg;
         if(msg.code!=2||!msg.sequence)return {};
         for(size_t pos=40;pos<v.size;){

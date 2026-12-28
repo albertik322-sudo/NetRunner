@@ -29,6 +29,7 @@ inline AccessResult checkAccess(const SwitchL2& source,Port* port,AccessTest kin
     input->mac=Mac{{2,0,0x5e,1,2,1}};monitor->mac=Mac{{2,0,0x5e,1,2,2}};
     sw.vlanCreate(vlan);sw.portCfg[input]=config;
     auto& tap=sw.portCfg[monitor];tap.accessVlan=vlan;tap.dhcpTrusted=true;tap.arpTrusted=true;
+    sw.arpChecks=source.arpChecks;
     sw.snooping=source.snooping;sw.snoopVlans=source.snoopVlans;sw.inspectVlans=source.inspectVlans;
     auto other=extra.addSwitchPort("uplink");other->mac=Mac{{2,0,0x5e,1,3,1}};
     auto first=connect(kind==AccessTest::ExtraSwitch?other:&a.nic(),input),second=connect(monitor,&b.nic());
@@ -58,12 +59,16 @@ inline AccessResult checkAccess(const SwitchL2& source,Port* port,AccessTest kin
         for(int i=0;i<64;++i)e.schedule(i*10*MS,[&a](){a.arpSendRequest(Ipv4::bytes(192,0,2,254));});
         break;
     case AccessTest::ExtraSwitch:
-        extra.eng=&e;extra.rootId=extra.bridgeId();extra.sendBpdu(other);break;
+        extra.eng=&e;extra.rootId=extra.bridgeId();extra.sendBpdu(extra,other);break;
     }
     if(!e.runUntil(900*MS,5000))return {};
     if(!sw.guardLog.empty())report.mechanism=sw.guardLog.back().feature;
     report.stopped=report.offered>0&&report.passed==0&&!report.mechanism.empty();
     report.limited=report.offered>report.passed&&report.passed>0&&sw.members[input].drops>0;
+    if(kind==AccessTest::Burst&&sw.faults.count(input)){
+        report.mechanism="DAI · порт отключён";
+        report.limited=false; // err-disable is not a continuous broadcast policer
+    }
     if(kind==AccessTest::ExtraSwitch){
         report.stopped=!input->up&&sw.blocked[input].guard==1;
         report.passed=report.stopped?0:report.offered;

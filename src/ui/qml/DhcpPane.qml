@@ -25,8 +25,8 @@ Column {
         if(index<2)records.reset()
     }
     function create(){
-        let index=interfaces.findIndex(p=>p.name===panel.app.desiredPort&&p.ip&&p.up)
-        if(index<0)index=interfaces.findIndex(p=>p.up&&p.ip&&!p.helper)
+        let index=interfaces.findIndex(p=>p.name===panel.app.desiredPort&&p.ip&&p.up&&!p.client)
+        if(index<0)index=interfaces.findIndex(p=>p.up&&p.ip&&!p.helper&&!p.client)
         if(index<0)index=interfaces.findIndex(p=>p.ip)
         ports.currentIndex=Math.max(index,0)
         edit=false;open(3)
@@ -37,9 +37,10 @@ Column {
         key.value=p.name||setup.nextName||""
         network.value=p.network||""
         prefix.value=String(p.prefix||24)
-        gateway.value=p.gateway||""
+        defaultGw.value=p.gateway||""
         dns.value=p.dns||""
         minutes.value=String(p.minutes||1440)
+        leasePaths.reset(p.dhcpRoutes||"")
         open(4)
     }
     function change(v){
@@ -149,14 +150,15 @@ Column {
             ConfigField {id:network;label:"Адрес сети";Layout.fillWidth:true;placeholder:"192.168.10.0";hint:"Сетевой адрес, без номера устройства. Для маски /24 это, например, 192.168.10.0."}
             ConfigField {id:prefix;label:"Префикс";Layout.preferredWidth:85;hint:"От 1 до 30. Префикс 24 соответствует маске 255.255.255.0."}
         }
-        ConfigField {id:gateway;label:"Шлюз";placeholder:"Необязательно";hint:"IPv4 маршрутизатора в сети клиентов. Для HSRP укажите общий виртуальный адрес."}
+        ConfigField {id:defaultGw;label:"Шлюз";placeholder:"Необязательно";hint:"IPv4 маршрутизатора в сети клиентов. Для HSRP укажите общий виртуальный адрес."}
         ConfigField {id:dns;label:"DNS для клиентов";placeholder:"Необязательно";hint:"IPv4 сервера имён. Местный или доступный через шлюз."}
+        DhcpRoutes {id:leasePaths;gateway:defaultGw.value}
         ConfigField {id:minutes;label:"Аренда, мин";hint:"На половине срока клиент попробует продлить аренду. В сутках 1440 минут."}
         RowLayout {
             width:parent.width
             Btn {
                 objectName:"savePool";text:pane.edit?"Сохранить":"Добавить пул";primary:true;Layout.fillWidth:true
-                onClicked:pane.change({action:pane.edit?"edit":"add",name:key.value.trim(),network:network.value,prefix:prefix.value,gateway:gateway.value,dns:dns.value,minutes:minutes.value})
+                onClicked:pane.change({action:pane.edit?"edit":"add",name:key.value.trim(),network:network.value,prefix:prefix.value,gateway:defaultGw.value,dns:dns.value,minutes:minutes.value,dhcpRoutes:leasePaths.value})
             }
             Btn {text:"Отмена";onClicked:pane.edit?pane.open(0):pane.create()}
         }
@@ -168,6 +170,8 @@ Column {
         ValueLine {label:"Шлюз";value:pane.setup.gateway||"Не задан"}
         ValueLine {label:"DNS";value:pane.setup.dns||"Не задан"}
         ValueLine {label:"Аренда";value:Theme.duration((pane.setup.minutes||0)*60)}
+        Para {visible:!!pane.setup.dhcpRoutes;small:true;strong:true;text:"Маршруты DHCP · 121"}
+        Para {visible:!!text;mono:true;small:true;text:pane.setup.dhcpRoutes||""}
         Rule {}
     }
     DhcpLeases {

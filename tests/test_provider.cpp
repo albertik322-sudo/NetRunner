@@ -60,7 +60,9 @@ int main(int argc,char** argv){
     EXPECT(port(4,0,2));b.advance(5*SEC);EXPECT(num(info(4),"established")==2);
     EXPECT(!info(4)["mappings"].toList().isEmpty());
     EXPECT(!op(4,{{"action","identifier"},{"ip","224.0.0.1"}}));
-    EXPECT(op(4,{{"action","identifier"},{"ip","192.0.2.2"}}));b.advance(10*SEC);
+    EXPECT(!op(4,{{"action","identifier"},{"ip","192.0.2.2"},{"hold",1}}));
+    EXPECT(op(4,{{"action","identifier"},{"ip","192.0.2.2"},{"period",2},{"hold",7},{"keep",9}}));b.advance(10*SEC);
+    EXPECT(num(info(4),"period")==2&&num(info(4),"hold")==7&&num(info(4),"keep")==9);
     EXPECT(num(info(4),"established")==2);EXPECT(str(info(4),"identifier")=="192.0.2.2");
     EXPECT(b.configure(4,{{"op","apps"},{"action","settings"},{"ssh",true}}));b.advance(10*SEC);
     EXPECT(num(info(4),"established")==2);

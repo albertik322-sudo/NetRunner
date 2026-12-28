@@ -7,6 +7,16 @@
 // monitors. Reserve room for the Windows title bar and frame on a restored
 // window. High scaling must never force the resize limit beyond the desktop.
 namespace windowSizing {
+// On Windows a single threaded render clock can follow the primary
+// display even when the window is on a much slower secondary display.
+// Treat e.g. 59.94 and 60 Hz as the same mode.
+inline bool mixedRefresh(const QList<qreal>& rates){
+    qreal low=0,high=0;
+    for(qreal hz:rates)if(hz>0&&qIsFinite(hz)){
+        low=low?std::min(hz,low):hz;high=std::max(hz,high);
+    }
+    return high-low>1.;
+}
 inline QSize limit(QSize workArea){
     return {std::max(1,workArea.width()-32),std::max(1,workArea.height()-60)};
 }

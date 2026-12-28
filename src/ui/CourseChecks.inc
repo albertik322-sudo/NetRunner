@@ -60,7 +60,7 @@ struct CourseChecks {
     // Check both ends of a lease. An address set by hand, a stale offer or
     // an ACK from the wrong server must never pass the DHCP exercise.
     bool leased(Host* h,const DhcpServer& pool)const{
-        if(!ready(h)||!h->dhcpClientOn||h->dhcpClient.state!=DhcpClient::State::Bound||
+        if(!ready(h)||!h->dhcpClientOn||!h->dhcpClient.usable()||
            h->dhcpClient.serverId!=pool.serverIp||h->prefixLen!=pool.prefixLen)return false;
         auto it=pool.leases.find(h->nic().mac);
         return it!=pool.leases.end()&&!it->second.offered&&it->second.ip==h->ip&&
@@ -226,11 +226,11 @@ struct CourseChecks {
                 for(int n:{3,4,5}){
                     auto device=net.get(n);auto member=device?device->sw():nullptr;
                     if(!member||!member->powered||!member->stpEnabled){ok=false;break;}
-                    if(!root||member->bridgePriority<root->bridgePriority)root=member;
+                    if(!root||member->priorityFor(member->vid)<root->priorityFor(root->vid))root=member;
                 }
                 if(ok)for(int n:{3,4,5}){
                     auto member=net.get(n)->sw();
-                    if(member->rootId!=root->bridgeId()||(member!=root&&member->bridgePriority==root->bridgePriority))ok=false;
+                    if(member->rootId!=root->bridgeId()||(member!=root&&member->priorityFor(member->vid)==root->priorityFor(root->vid)))ok=false;
                 }
                 decisions[i]=ok;
             }else if(k=="band"){
@@ -262,10 +262,11 @@ struct CourseChecks {
                 decisions[i]=false;
                 if(!peer||!peer->gateway.v||!r||!routerAt(3))continue;
                 for(auto& [key,g]:r->standby)
-                    if(g.vip==peer->gateway&&g.state==hsrp::Standby&&g.active.v&&!g.disagreement.v){
+                    if(g.vip==peer->gateway&&g.state==hsrp::Standby&&g.active.v&&!g.disagreement.v&&!g.mismatch.v){
                         auto primary=routerAt(3);
                         for(auto& [other,p]:primary->standby)
                             if(other.second==key.second&&p.vip==g.vip&&p.state==hsrp::Active&&
+                               primary->ifaces[other.first].standbyVersion==r->ifaces[key.first].standbyVersion&&
                                primary->ifaces[other.first].ip==g.active)decisions[i]=true;
                     }
             }else if(k=="publish"){
@@ -278,7 +279,7 @@ struct CourseChecks {
             }else if(k=="bgpPeer"){
                 auto provider=routerAt(4);decisions[i]=false;
                 if(r&&provider)for(auto& [addr,peer]:r->bgpPeers)
-                    if(peer.session.state==bgp::Established&&provider->isOwnAddress(addr))decisions[i]=true;
+                    if(peer.session.state==bgp::Established&&provider->bgpOwn(addr))decisions[i]=true;
             }else if(k=="bgpRoute"||k=="staticPath"||k=="rip"||k=="ospf"||k=="eigrp"){
                 int target=k=="eigrp"?(i==0?1:2):(id==3?2:1);
                 Route route;

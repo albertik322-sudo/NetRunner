@@ -25,6 +25,43 @@ bool ping(Bridge& b,int a,int d,QString target=""){
     if(!b.probe(a,d,target))return false;
     b.advance(100*MS);return num(b.probeStatus(),"received")==1;
 }
+void dualStackCards(){
+    Bridge b(nullptr,true);
+    EXPECT(b.example(-1));
+    for(int id:{1,2}){
+        EXPECT(b.add("pc",id*120,0)==id);install(b,id,1);
+        for(int iface:{0,1}){
+            int subnet=(id==1?10:20)+iface;
+            if(iface==1)subnet=31;
+            auto prefix=QString::number(subnet);
+            EXPECT(ip(b,id,"192.168."+prefix+"."+QString::number(id),"eth"+QString::number(iface)));
+            EXPECT(b.configure(id,{{"op","ipv6"},{"action","interface"},{"mode",2},{"index",iface},
+                {"ip","2001:db8:"+prefix+"::"+QString::number(id)},{"prefix",64}}));
+        }
+    }
+    int wrong=b.connectPorts(1,"eth0",2,"eth0","auto",30),right=b.connectPorts(1,"eth1",2,"eth1","auto",15);
+    EXPECT(wrong>0&&right>0);
+    b.advance(6*SEC);auto doc=b.snapshot();b.clearEvents();
+    EXPECT(b.probe(1,2,"",6));b.advance(100*MS);
+    auto six=b.probeStatus();
+    EXPECT(num(six,"received")==1&&str(six,"sourceIp")=="2001:db8:31::1"&&str(six,"ip")=="2001:db8:31::2");
+    EXPECT(b.events("ICMPv6",wrong).empty()&&b.events("ICMPv6",right).size()==2);
+    EXPECT(num(six,"egress")==1);
+    EXPECT(b.probe(1,2,"eth0",6,"eth0"));b.advance(50*MS);
+    EXPECT(str(b.probeStatus(),"ip")=="2001:db8:20::2"&&!num(b.probeStatus(),"received")&&!flag(b.probeStatus(),"running"));
+    EXPECT(str(b.probeStatus(),"reason").contains("маршрута"));
+    EXPECT(b.probe(1,2,"eth1",4,"eth0"));b.advance(50*MS);
+    EXPECT(!num(b.probeStatus(),"received")&&str(b.probeStatus(),"reason").contains("маршрута"));
+    EXPECT(b.probe(1,2,"eth1",4,"eth1"));b.advance(50*MS);
+    EXPECT(num(b.probeStatus(),"received")==1&&str(b.probeStatus(),"sourceIp")=="192.168.31.1");
+    EXPECT(b.events("ICMP",wrong).empty()&&b.events("ICMP",right).size()==2);
+    EXPECT(!b.probe(1,2,"eth1",6,"eth5")&&b.snapshot()==doc);
+    EXPECT(b.openPreset("48-gre"));b.advance(10*SEC);
+    for(int family:{4,6}){
+        EXPECT(b.probe(1,2,"",family));b.advance(SEC);
+        EXPECT(num(b.probeStatus(),"family")==family&&num(b.probeStatus(),"received")==1);
+    }
+}
 void dualServing(){
     Bridge b(nullptr,true);b.example(-1);
     int s=b.add("server",0,0),h=b.add("pc",200,100),g=b.add("pc",200,-100);
@@ -49,12 +86,28 @@ void dualServing(){
     EXPECT(b.configure(g,{{"op","host"},{"ip","10.16.0.5"},{"prefix",24},{"dns","10.16.0.2"}}));
     b.browse(h,"192.168.10.2");b.browse(g,"store.test");b.advance(2*SEC);
     EXPECT(b.webPage(h)=="test on two cards");EXPECT(b.webPage(g)=="test on two cards");
+    b.browse(g,"store.test");b.advance(SEC);
+    EXPECT(flag(b.webStatus(g),"reused")&&flag(b.webStatus(g),"cached")&&str(b.webStatus(g),"status")=="304");
+    EXPECT(b.webPage(g)=="test on two cards"&&str(b.webStatus(g),"headers").contains("ETag"));
     b.browse(g,"missing.test");b.browse(g,"10.16.0.2");b.advance(8*SEC);
     EXPECT(b.webPage(g)=="test on two cards");
+    QString zone="A store.test 10.16.0.2 45\nCNAME shop.test store.test 10\nAAAA store.test 2001:db8:1::1\n"
+                 "TXT store.test \"Мой магазин\" 20\nMX store.test 5 mail.store.test\nPTR 2.0.16.10.in-addr.arpa store.test";
+    auto change=[&](QString input){return b.configure(s,{{"op","services"},{"http",true},{"page","test on two cards"},{"dnsOn",true},{"zone",input}});};
+    EXPECT(change(zone));EXPECT(!change(zone+"\nCNAME store.test alias.test"));EXPECT(!change(zone+"\nTXT invalid.test \"unclosed"));
+    EXPECT(!change(zone+"\nMX test 70000 mail.test"));EXPECT(!change(zone+"\nAAAA broken.test example.com"));
+    b.execute(g,"nslookup -vc -type=TXT store.test\nnslookup -type=AAAA store.test\nnslookup -type=MX store.test\nnslookup 10.16.0.2");b.advance(SEC);
+    for(auto line:{"TCP/53","Мой магазин","2001:db8:1::1","5 mail.store.test","PTR  store.test"})EXPECT(b.output(g).contains(line));
+    b.browse(g,"shop.test");b.advance(SEC);EXPECT(b.webPage(g)=="test on two cards");
+    b.browse(g,"absent.test");b.advance(SEC);EXPECT(b.webPage(g).contains("NXDOMAIN"));
+    b.browse(g,"absent.test");EXPECT(b.webPage(g).contains("кэша"));
+    b.execute(g,"ipconfig /flushdns");
     auto snapshot=b.snapshot();
     QTemporaryDir tmp;auto url=QUrl::fromLocalFile(tmp.filePath("two.ntt"));
     EXPECT(b.save(url));EXPECT(b.open(url));EXPECT(b.snapshot()==snapshot);
     EXPECT(ping(b,g,s));EXPECT(ping(b,h,s));
+    b.execute(g,"nslookup -vc -type=TXT store.test");b.advance(SEC);
+    EXPECT(b.output(g).contains("Мой магазин"));
     EXPECT(b.copySelection({h,g,s}));auto ids=b.pasteSelection();EXPECT(ids.size()==3);
     int copied=0;
     for(auto raw:ids)if(str(b.info(raw.toInt()),"type")=="server")copied=raw.toInt();
@@ -135,7 +188,7 @@ void dualClients(){
 }
 int main(int argc,char** argv){
     QCoreApplication app(argc,argv);
-    dualServing();dualClients();proxyBrowser();
+    dualServing();dualClients();dualStackCards();proxyBrowser();
     std::cout<<"Adapters: "<<checks<<" checks, "<<failures<<" failed\n";return failures?1:0;
 }
 

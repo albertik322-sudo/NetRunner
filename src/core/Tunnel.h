@@ -2,8 +2,10 @@
 // topology. A Network owns ephemeral classroom identities, never user keys.
 #pragma once
 #include "Frame.h"
+#include "Ecn.h"
 #include <memory>
 #include <map>
+#include <deque>
 #include <limits>
 #include <utility>
 #include <string>
@@ -38,6 +40,23 @@ struct Config {
     // Optional outer identity used by the opposite site. This does not turn on
     // NAT. A separate router must actually translate the packets on its path.
     Ipv4 publicIp;
+    // In numbered point-to-point mode these are addresses with a common
+    // prefix, not protected subnets. Keep old policy files unambiguous.
+    bool routed=false;
+    int retries=3;
+    int dscp=-1; // GRE and ESP only. -1 copies the original six bits.
+    bool diffserv()const{return kind==Kind::Gre||kind==Kind::Ipsec;}
+    uint8_t outerClass(uint8_t tos)const{return !diffserv()?0:dscp<0?tos>>2:uint8_t(dscp);}
+    bool numbered()const{
+        auto host=[](Subnet a){
+            if(a.bits<1||a.bits>31||!(a.ip.v>>24)||a.ip.v>=0xe0000000||a.ip.v>>24==127)return false;
+            auto bits=~maskBits(a.bits);
+            auto low=a.ip.v&bits;
+            return a.bits==31||(low&&low!=bits);
+        };
+        return kind==Kind::Gre&&host(local)&&host(remote)&&local.bits==remote.bits&&
+            local.ip!=remote.ip&&local.contains(remote.ip)&&!local.contains(source)&&!local.contains(endpoint);
+    }
     Ipv4 identity()const{return publicIp.v?publicIp:source;}
     int overhead(bool encap=false)const{
         if(kind==Kind::Gre)return pair?28:24;
@@ -51,8 +70,9 @@ struct Config {
     bool valid()const{
         auto address=[](Ipv4 v){return (v.v>>24)>0&&v.v<0xe0000000&&(v.v>>24)!=127;};
         return id>0&&id<=64&&address(source)&&address(endpoint)&&source!=endpoint&&
-            local.valid()&&remote.valid()&&!local.overlaps(remote)&&!remote.contains(endpoint)&&
-            !local.contains(source)&&!remote.contains(source)&&!local.contains(endpoint)&&
+            (routed?numbered():local.valid()&&remote.valid()&&!local.overlaps(remote)&&!remote.contains(endpoint)&&
+                !local.contains(source)&&!remote.contains(source)&&!local.contains(endpoint))&&
+            retries>=1&&retries<=255&&dscp>=-1&&dscp<=63&&(diffserv()||dscp==-1)&&
             (!publicIp.v||(kind!=Kind::Gre&&address(publicIp)&&publicIp!=source&&publicIp!=endpoint&&
               !local.contains(publicIp)&&!remote.contains(publicIp)))&&
             (kind!=Kind::Ipsec||(listen==500&&port==500))&&
@@ -60,7 +80,7 @@ struct Config {
             pair<=2147483647u&&padding>=8&&padding<=192&&mtu>=576&&mtu<=1500-overhead();
     }
     bool matches(const Config& r)const{
-        return identity()==r.endpoint&&endpoint==r.identity()&&local==r.remote&&remote==r.local&&kind==r.kind&&
+        return routed==r.routed&&identity()==r.endpoint&&endpoint==r.identity()&&local==r.remote&&remote==r.local&&kind==r.kind&&
             pair==r.pair&&(kind==Kind::Gre||(port==r.listen&&listen==r.port))&&(kind!=Kind::AwgModel||padding==r.padding);
     }
     Config mirror(int number)const{
@@ -70,13 +90,13 @@ struct Config {
         return copy;
     }
 };
-inline Bytes gre(const Bytes& ip,uint32_t key){
-    Bytes b(key?8:4);wr16(b.data(),key?0x2000:0);wr16(b.data()+2,ETH_IPV4);
+inline Bytes gre(const Bytes& ip,uint32_t key,uint16_t proto=ETH_IPV4){
+    Bytes b(key?8:4);wr16(b.data(),key?0x2000:0);wr16(b.data()+2,proto);
     if(key)wr32(b.data()+4,key);
     b.insert(b.end(),ip.begin(),ip.end());return b;
 }
-inline size_t greStart(const uint8_t* p,size_t n,uint32_t& key){
-    if(n<4||rd16(p+2)!=ETH_IPV4)return 0;
+inline size_t greStart(const uint8_t* p,size_t n,uint32_t& key,uint16_t proto=ETH_IPV4){
+    if(n<4||rd16(p+2)!=proto)return 0;
     if(!rd16(p)){key=0;return 4;}
     if(rd16(p)!=0x2000||n<8)return 0;
     key=rd32(p+4);return key?8:0;
@@ -169,6 +189,31 @@ struct State {
     int destPort(const Config& cfg)const{
         return peerPort?peerPort:cfg.kind==Kind::Ipsec&&udpEsp()?4500:cfg.port;
     }
+    struct SentOuter {
+        Ns when;
+        uint16_t id,size;
+        uint8_t proto;
+        std::array<uint8_t,8> start;
+    };
+    std::deque<SentOuter> recent;
+    // The existing tunnel engines can queue inner datagrams during setup.
+    // Keep the DS octet in the same order until the matching transport
+    // datagram is produced. Exchanges and NAT refreshes never dequeue.
+    std::deque<uint8_t> pendingDs;
+    uint64_t ecnOuter=0,ecnRelayed=0,ecnRejected=0;
+    uint8_t nextDs(){
+        if(pendingDs.empty())return 0;
+        auto value=pendingDs.front();pendingDs.pop_front();return value;
+    }
+    uint64_t probes=0,returned=0,reflected=0,lineFailures=0,recursive=0;
+    int missed=0;
+    Ns probeAt=0,retryAt=0,lastReturn=0;
+    bool keepDown=false,line=false;
+    uint64_t sent6=0,received6=0,outerSplits=0;
+    unsigned lastMtu6=0;
+    Ns mtuExpires=0;
+    int outerMtu=1500;
+    uint64_t innerFragments=0,mtuUpdates=0,dfDrops=0,wirePadding=0;
     uint32_t publicTag=0,remoteTag=0;
     bool ready=false;
     std::string issue;
@@ -228,5 +273,6 @@ struct State {
 struct Tunnel {
     Config cfg;
     State state;
+    int iface=-1;
 };
 } // namespace net::vpn

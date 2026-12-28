@@ -33,6 +33,7 @@ Popup {
         ["steps","Разобрать пакеты","Остановить время и открыть журнал кадров","анализ симуляция трафик OSI сниффер pcap пауза","", "simulation"],
         ["list-bullets","Найти устройство на схеме","Искать по имени или адресу IPv4","поиск компьютер","Ctrl+F","search"],
         ["broadcast","Настроить Wi-Fi","Изменить сеть, частоту и канал или проверить покрытие","wifi сигнал помехи стена радио преграда антенна","", "radio","ap laptop"],
+        ["pulse","Измерить скорость сети","Сравнить TCP и UDP между двумя устройствами схемы","iperf iperf3 скорость потери пропускная способность джиттер нагрузка канал", "", "tools/iperf","pc laptop server"],
         ["pulse","Мониторинг портов SNMP","Наблюдать за нагрузкой, принимать события и читать OID","счётчики скорость snmp опрос нагрузка байты получено уведомления trap oid", "", "snmp","pc laptop router firewall server switch ap camera phone printer iot"],
         ["lock","Настроить HTTPS","Имя сайта, сертификат и шифрование TLS","сайт https tls сертификат ключ", "", "services/https","server"],
         ["terminal-window","Подключиться по SSH или Telnet","Открыть удалённую консоль","ssh telnet вход пароль", "", "tools/remote","pc laptop router firewall server"],

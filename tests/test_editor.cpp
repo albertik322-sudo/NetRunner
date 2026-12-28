@@ -14,6 +14,14 @@ int main(int argc,char** argv){
     auto url=[&](QString f){return QUrl::fromLocalFile(tmp.filePath(f));};
     EXPECT(tmp.isValid());
     {
+        auto parse=[](QVariant v){return num(Map{{"bytes",v}},"bytes",-2);};
+        EXPECT(parse(1e6)==1000000&&parse(1e8)==100000000&&parse(-1e7)==-10000000);
+        EXPECT(parse(0.125)==-2&&parse(10.00000000001)==-2&&parse(true)==-2);
+        EXPECT(parse(qQNaN())==-2&&parse(qInf())==-2&&parse(2147483648.)==-2);
+        EXPECT(parse(2147483647.)==2147483647&&parse(-2147483648.)==(-2147483647-1));
+        EXPECT(parse("1e6")==-2&&parse("1000000")==1000000&&parse("  +10 ")==10);
+    }
+    {
         Bridge first(nullptr,false,tmp.path());
         EXPECT(first.example(-1));EXPECT(first.add("pc",10,40)>0);first.autosave();
         EXPECT(QDir(tmp.path()).entryList({"recovery*.ntt"}).size()==1);
@@ -147,9 +155,12 @@ int main(int argc,char** argv){
                 b.undo(false);break;
             }
             case 40:{
-                b.advance(2*SEC);EXPECT(b.info(1)["ip"].toString().startsWith("10.99."));
+                b.advance(8*SEC);EXPECT(b.info(1)["ip"].toString().startsWith("10.99."));
                 EXPECT(b.configure(4,{{"op","protection"},{"mode","policy"},{"port","Fa0/2"},{"vlan",1},{"snooping",true},{"dhcpTrusted",true}}));
                 b.execute(1,"ipconfig /renew");b.advance(2*SEC);
+                EXPECT(b.info(1)["ip"].toString().startsWith("10.99."));
+                b.execute(1,"ipconfig /release");b.advance(100*MS);
+                b.execute(1,"ipconfig /renew");b.advance(8*SEC);
                 EXPECT(b.info(1)["ip"].toString().startsWith("10.40."));
                 auto protection=b.info(4)["protection"].toMap();
                 EXPECT(!protection["events"].toList().empty()&&!protection["entries"].toList().empty());
@@ -305,6 +316,16 @@ int main(int argc,char** argv){
     b.advance(5*SEC);EXPECT(b.dirty());EXPECT(str(b.fileData(1,"abc.txt"),"text")=="Привет!");
     EXPECT(b.logText(6).contains("test"));EXPECT(b.clockText(1).contains("stratum 3"));
     for(QString filter:{"Syslog","NTP","TFTP"})EXPECT(!b.events(filter,0).empty());
+    Map requestFile{{"op","utility"},{"task","get"},{"target","192.168.20.10"},{"value","abc.txt"},
+                    {"block","8"},{"window","4"},{"wait","1"},{"tsize",true},{"overwrite",true}};
+    EXPECT(b.configure(1,requestFile));b.advance(5*SEC);
+    EXPECT(str(b.fileData(1,"abc.txt"),"text")=="Привет!"&&b.output(1).contains("окно 4"));
+    requestFile["block"]=7;EXPECT(!b.configure(1,requestFile));
+    EXPECT(b.configure(1,{{"op","utility"},{"task","log"},{"target","192.168.20.10"},{"value","office"},{"severity",3}}));
+    b.advance(SEC);EXPECT(b.logText(6).contains("Error")&&b.logText(6).contains("office"));
+    EXPECT(b.configure(6,{{"op","services"},{"dnsOn",true},{"zone","AAAA box.test 2001:db8:20::10"}}));
+    EXPECT(b.configure(1,{{"op","utility"},{"task","dns"},{"value","box.test"},{"record","AAAA"},{"tcp",true}}));
+    b.advance(SEC);EXPECT(b.output(1).contains("TCP/53")&&b.output(1).contains("2001:db8:20::10"));
     EXPECT(b.example(0));EXPECT(b.complete(4,"en")=="enable ");b.execute(4,"en");
     EXPECT(b.complete(4,"sh ip rou")=="show ip route ");EXPECT(b.complete(4,"conf t")=="configure terminal ");
     b.execute(4,"conf t\nint gi0/2\nip address 192.168.10.13 255.255.255.0");

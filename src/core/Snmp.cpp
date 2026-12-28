@@ -45,6 +45,7 @@ String kind(Tag tag){
     case Bulk:return "GetBulk";
     case Set:return "Set";
     case Trap:return "Trap";
+    case Inform:return "InformRequest";
     case Response:return "Response";
     default:return "SNMP";
     }
@@ -173,7 +174,7 @@ std::optional<Message> Message::read(const uint8_t* bytes,size_t length){
        !message.part(Octets,group)||group.n==0||group.n>64||!message.n)return {};
     result.community.assign(reinterpret_cast<const char*>(group.p),group.n);
     result.type=Tag(*message.p);
-    if(result.type!=Get&&result.type!=GetNext&&result.type!=Bulk&&result.type!=Response&&result.type!=Set&&result.type!=Trap)return {};
+    if(result.type!=Get&&result.type!=GetNext&&result.type!=Bulk&&result.type!=Response&&result.type!=Set&&result.type!=Trap&&result.type!=Inform)return {};
     if(!message.part(result.type,pdu)||message.n||!pdu.integer(result.id)||!pdu.integer(result.status)||
        !pdu.integer(result.index)||result.status<0||result.index<0||!pdu.part(Sequence,list)||pdu.n)return {};
     while(list.n){

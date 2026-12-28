@@ -66,10 +66,10 @@ Rectangle {
         }
         TabStrip {
             objectName:"deviceMore";width:parent.width;spacing:3;visible:side.dev&&!app.study.focusForm
-            Btn {visible:Theme.station(side.selectedData.type);text:"Wi-Fi";symbol:"wifi-high";compact:true;active:app.section==="radio";onClicked:app.section="radio"}
+            Btn {visible:Theme.station(side.selectedData.type);objectName:"radioStationTab";text:"Wi-Fi";symbol:"wifi-high";compact:true;active:app.section==="radio";onClicked:app.section="radio"}
             Btn {visible:side.isSwitch;objectName:"switchingTab";text:"Коммутация";compact:true;help:"Виртуальные сети, дерево STP, группы каналов и VTP";active:app.section==="switching";onClicked:app.section="switching"}
             Btn {visible:side.isSwitch;objectName:"protectionTab";text:"Защита";symbol:"shield-check";compact:true;help:"DHCP Snooping, DAI, IP Source Guard, учебная проверка и журнал блокировок";active:app.section==="protection";onClicked:app.section="protection"}
-            Btn {visible:side.router;objectName:"routerProtocols";text:side.selectedData.type==="firewall"?"Экран и протоколы":"Протоколы";compact:true;help:"Маршрутизация OSPF, RIPv2, EIGRP и BGP, фильтрация ACL, резервный шлюз HSRP, NAT и VPN";active:app.section==="protocols";onClicked:app.section="protocols"}
+            Btn {visible:side.router;objectName:"routerProtocols";text:side.selectedData.type==="firewall"?"Экран и протоколы":"Протоколы";compact:true;help:"Маршрутизация OSPF, OSPFv3 для IPv6, RIPv2, EIGRP и BGP, фильтрация ACL, резервный шлюз HSRP, NAT и VPN";active:app.section==="protocols";onClicked:app.section="protocols"}
             Btn {visible:side.accessPoint||side.isSwitch;objectName:"snmpEntry";text:side.accessPoint||parent.width>363?"SNMP":"";active:app.section==="snmp";symbol:"pulse";compact:true;help:"IPv4 управления, агент SNMP, нагрузка портов и события";onClicked:app.section="snmp"}
             Btn {visible:side.server;text:"Службы";help:"Настроить выдачу адресов, имена, сайт, время, журнал и файлы";symbol:"gear";compact:true;active:app.section==="services";onClicked:app.section="services"}
             Btn {visible:side.host||side.router;objectName:"networkTools";text:!side.router&&(!side.server&&!Theme.station(side.selectedData.type)||parent.width>378)?"Инструменты":"";symbol:"wrench";help:"Инструменты сети, время, журнал и передача файлов";compact:true;active:app.section==="tools"||app.section==="snmp";onClicked:app.section="tools"}
@@ -192,6 +192,22 @@ Rectangle {
                 Para {visible:side.selectedData.kind==="wifi";text:Theme.distanceLabel(side.selectedData.length)+"    ·    "+(side.selectedData.speed||0)+" Мбит/с"}
                 CablePanel {visible:app.pane==="wire"&&side.selectedData.kind!=="wifi";width:parent.width;app:side.app;lineData:side.selectedData}
                 Para {visible:side.selectedData.kind==="wifi";text:visible?(sim.info(side.selectedData.b).radio?.state||""):""}
+                Para {
+                    visible:side.selectedData.kind==="wifi";small:true
+                    text:{
+                        let t=app.heartbeat
+                        if(!visible)return ""
+                        let s=sim.info(app.selected)
+                        return "Повторы "+(s.retries||0)+"  ·  Коллизии "+(s.collisions||0)+"  ·  Потери "+((s.errors||0)+(s.discarded||0))+
+                            "\nСуммарное время передач точки и клиентов "+Theme.nsLabel(s.airtimeNs||0)+
+                            (s.hiddenOverlaps||s.rtsSent||s.captures?"\nНа всей точке за время наблюдения"+
+                                "\nПомехи от скрытых станций "+(s.hiddenOverlaps||0)+"  ·  Успешный захват "+(s.captures||0)+
+                                "\nRTS "+(s.rtsSent||0)+"  ·  CTS "+(s.ctsSent||0)+"  ·  Без ответа "+(s.rtsLost||0):"")+
+                            (s.foreignWait||s.foreignOverlaps?"\nСоседние сети на этой точке"+
+                                "\nОжиданий "+(s.foreignWait||0)+"  ·  Наложений "+(s.foreignOverlaps||0)+
+                                "\nОшибок из-за помех "+(s.foreignLosses||0)+"  ·  Потеряно ACK "+(s.ackLoss||0):"")
+                    }
+                }
                 Repeater {
                     model:app.pane==="wire"?["a","b"]:[]
                     delegate:Column {

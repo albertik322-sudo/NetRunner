@@ -25,7 +25,16 @@ ColumnLayout {
         Btn {symbol:"swap";text:"Сравнить";enabled:view.canCompare;help:"Сравнить кадры на входе и выходе устройства";outline:true;active:view.comparing;onClicked:view.mode=1}
         Btn {symbol:"brackets-curly";text:"Байты";outline:true;active:view.hex;onClicked:view.mode=2}
     }
-    Txt {text:(view.record.from||"")+"  →  "+(view.record.to||"");strong:true;Layout.fillWidth:true;elide:Text.ElideRight}
+    RowLayout {
+        Layout.fillWidth:true
+        Txt {text:(view.record.from||"")+"  →  "+(view.record.to||"");strong:true;Layout.fillWidth:true;elide:Text.ElideRight}
+        Btn {
+            objectName:"followExchange";visible:app.modal==="packet"&&!!view.record.exchangeLabel
+            compact:true;outline:true;symbol:"swap";text:"Показать обмен"
+            help:(view.record.exchangeLabel||"")+"\nОтфильтровать кадры этого обмена. Нажмите «× Обмен», чтобы вернуть прежние фильтры."
+            onClicked:app.followPacket(view.record.serial,view.record.wire)
+        }
+    }
     Rectangle {
         Layout.fillWidth:true;implicitHeight:reason.height+24;radius:5;color:Theme.desk
         Para {id:reason;x:14;y:12;width:parent.width-28;text:(view.comparing?view.difference.reason:view.record.decision)||"Кадр отсутствует в журнале.";muted:false}
@@ -60,6 +69,17 @@ ColumnLayout {
                     }
                 }
             }
+            RowLayout {
+                visible:view.mode===0&&!!view.timing.resolutionNs
+                width:parent.width;spacing:16
+                Para {
+                    objectName:"lookupBeforeSend";Layout.fillWidth:true;small:true;muted:false
+                    text:"До передачи пакет ждал MAC-адрес "+Theme.nsLabel(view.timing.resolutionNs||0)+". Это время учтено отдельно от работы порта."
+                }
+                Btn {objectName:"openResolution";visible:!!view.timing.resolvedBy
+                    text:"Открыть "+(view.timing.resolution||"")+"  № "+(view.timing.resolvedBy||"")
+                    compact:true;outline:true;symbol:"arrow-up-right";onClicked:app.switchPacket(view.timing.resolvedBy)}
+            }
             Column {
                 objectName:"physicalTiming"
                 visible:view.mode===0&&view.timing.metres!==undefined
@@ -71,20 +91,56 @@ ColumnLayout {
                         Layout.fillWidth:true;Layout.preferredWidth:390;Layout.alignment:Qt.AlignTop;spacing:6
                         Repeater {
                             model:[
-                                ["Ожидание порта",view.timing.queuedNs],
+                                [view.timing.radio?"Очередь, эфир и повторы":view.timing.attempts?"Очередь, паузы и повторы":view.timing.band!==undefined?["Очередь голоса","Видео и управление","Общая очередь","Фоновая очередь"][view.timing.band]:"Ожидание порта",view.timing.queuedNs],
+                                ["Резервирование RTS/CTS",view.timing.rtsNs,true],
                                 ["Передача битов",view.timing.serializationNs],
-                                ["Путь сигнала",view.timing.propagationNs],
-                                [view.timing.received?"Всего до приёма":"Расчётное время",view.timing.queuedNs+view.timing.serializationNs+view.timing.propagationNs]]
+                                [view.timing.transitNs?"Медный участок":"Путь сигнала",view.timing.propagationNs-(view.timing.transitNs||0),false,"path"],
+                                ["Канал провайдера",view.timing.transitNs,true,"path"],
+                                [view.timing.lost?"Время до потери":view.timing.received?"Всего до приёма":"Расчётное время",view.timing.queuedNs+(view.timing.rtsNs||0)+view.timing.serializationNs+view.timing.propagationNs,false,"total"]].filter(r=>!r[2]||r[1])
                             delegate:RowLayout {
                                 required property int index
                                 required property var modelData
                                 width:parent.width
-                                Txt {text:modelData[0];Layout.fillWidth:true;strong:index===2||index===3;small:true}
-                                Txt {text:Theme.nsLabel(modelData[1]);mono:true;strong:index===3;color:index===2?Theme.accent:Theme.ink}
+                                Txt {text:modelData[0];Layout.fillWidth:true;strong:!!modelData[3];small:true}
+                                Txt {text:Theme.nsLabel(modelData[1]);mono:true;strong:modelData[3]==="total";color:modelData[3]==="path"?Theme.accent:Theme.ink}
                             }
                         }
                     }
-                    Para {text:"Пока порт занят, кадр ждёт. Время передачи битов зависит от размера кадра и скорости портов. На каждый метр кабеля сигнал тратит около 5 нс. Здесь сохранена длина при отправке.";Layout.preferredWidth:310;Layout.fillWidth:true;Layout.alignment:Qt.AlignTop}
+                    Column {
+                        spacing:5;Layout.preferredWidth:310;Layout.fillWidth:true;Layout.alignment:Qt.AlignTop
+                        Para {
+                            strong:true;muted:false;color:view.timing.lost?Theme.red:Theme.accent
+                            text:view.timing.radio?"Wi-Fi   ·   "+(view.timing.access||"DCF")+"   ·   Попыток "+(view.timing.attempts||1)+"   ·   Коллизий "+(view.timing.collisions||0):
+                                "Ethernet   ·   FCS   "+(view.timing.fcs||"")
+                        }
+                        Para {
+                            small:true;visible:!view.timing.radio&&view.timing.attempts>0
+                            text:"CSMA/CD   ·   Попыток "+(view.timing.attempts||1)+"   ·   Коллизий "+(view.timing.collisions||0)
+                        }
+                        Para {
+                            small:true;visible:!!(view.timing.rtsTries||view.timing.hidden||view.timing.captured)
+                            text:[view.timing.rtsTries?"Запросов RTS "+view.timing.rtsTries+". Время последнего обмена с CTS показано отдельно.":"",
+                                  view.timing.hidden?"Передачи скрытых станций совпали "+view.timing.hidden+" раз.":"",
+                                  view.timing.captured?"Приёмник смог разобрать кадр на фоне другого сигнала.":""].filter(Boolean).join(" ")
+                        }
+                        Para {
+                            visible:!!view.timing.otherAP;small:true;objectName:"packetOtherAir"
+                            text:"На приём наложился сигнал "+(view.timing.otherTx||"")+
+                                  (view.timing.otherTx!==view.timing.otherAP?" из сети "+(view.timing.otherAP||""):"")+
+                                  ". Общее время наложения за все попытки "+Theme.nsLabel(view.timing.otherNs||0)+
+                                  ". Минимальное SINR "+Number(view.timing.otherMin||0).toFixed(1)+" дБ."+
+                                  (view.timing.otherLosses?" Ошибок из-за помех "+view.timing.otherLosses+".":"")
+                        }
+                        Para {
+                            small:true
+                            text:view.timing.radio?(view.timing.group?"Групповая передача точки доступа. Подтверждение и повторы не предусмотрены.":
+                                "После передачи кадра канал занят ещё "+Theme.nsLabel(view.timing.ackNs)+" с учётом паузы и ожидания подтверждения ACK. Эта часть не входит во время до приёма.") :
+                                view.timing.lost&&view.timing.collisions>=view.timing.attempts&&view.timing.attempts?"Встречная передача прервала приём кадра. Проверьте режим дуплекса на обоих концах линии.":
+                                view.timing.lost?"Показана контрольная сумма отправителя. Приёмник обнаружил повреждение и отбросил кадр.":
+                                view.timing.transitNs?"Канал провайдера учитывает путь по оптоволокну и задержку этого направления. Кадр уже вышел с порта, поэтому в это время можно передавать следующий.":
+                                "Скорость портов и размер кадра задают время передачи. Путь по кабелю добавляет около 5 нс на метр. Длина зафиксирована при отправке."
+                        }
+                    }
                 }
                 Rule {}
             }

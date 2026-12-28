@@ -1,12 +1,36 @@
 // Static label operations use a compact NetTracer syntax. The same API backs
 // the graphical editor, the running configuration and .ntt round trips.
 {
-    auto domain=[&r](Args& a,Cli&)->std::string{
-        if(a[0]=="no")return r.removeDomain(a.back())?"":"% Уберите интерфейсы, маршруты и метки этой VRF.\n";
-        return r.labels.add(a.back())?"":"% Имя VRF — до 24 латинских букв, цифр или знаков - и _.\n";
+    auto domain=[&r](Args& a,Cli& cli)->std::string{
+        if(a[0]=="no")return r.removeDomain(a.back())?"":"% Уберите интерфейсы, маршруты, метки и настройки VPNv4 этой VRF.\n";
+        if(!r.labels.add(a.back()))return "% Имя VRF — до 24 латинских букв, цифр или знаков - и _.\n";
+        cli.mode=Mode::Vrf;cli.context=a.back();return {};
     };
     c.add({"vrf","definition","<имя>"},"изолированная таблица IPv4",domain,true,configs);
     c.add({"ip","vrf","<имя>"},"создать VRF",domain,true,configs);
+    constexpr int onlyVrf=1<<int(Mode::Vrf);
+    c.add({"rd","<администратор:номер>"},"уникальный идентификатор маршрутов этой VRF",[&r](Args& a,Cli& cl)->std::string{
+        auto rd=bgp::routeTag(a.back());
+        if(!rd)return "% Проверьте RD. Пример 65000:101 или 10.1.1.1:101.\n";
+        bgp::VpnPolicy rule;
+        if(r.vpnPolicies.count(cl.context))rule=r.vpnPolicies.at(cl.context);
+        rule.rd=*rd;
+        return r.vpnConfigure(cl.context,&rule)?"":"% Выберите отдельный RD для каждой VRF на этом маршрутизаторе.\n";
+    },false,onlyVrf);
+    c.add({"rd"},"no rd отключает VPNv4 в этой VRF",[&r](Args& a,Cli& cl)->std::string{
+        return a.front()=="no"&&r.vpnConfigure(cl.context,nullptr)?"":invalid;
+    },true,onlyVrf);
+    for(auto dir:{"import","export","both"})c.add({"route-target",dir,"<администратор:номер>"},"фильтр обмена маршрутами VPNv4",[&r](Args& a,Cli& cl)->std::string{
+        auto target=bgp::routeTag(a.back());if(!target)return invalid;
+        auto found=r.vpnPolicies.find(cl.context);
+        if(found==r.vpnPolicies.end())return "% Сначала назначьте RD, например rd 65000:101.\n";
+        auto next=found->second;
+        auto edit=[&](bgp::Targets& set){if(a.front()=="no")set.erase(*target);else set.insert(*target);};
+        auto& op=a[a.size()-2];
+        if(op!="export")edit(next.imports);
+        if(op!="import")edit(next.exports);
+        return r.vpnConfigure(cl.context,&next)?"":"% Не больше 64 RT в каждом направлении.\n";
+    },true,onlyVrf);
     auto assign=[&r](Args& a,Cli& cli)->std::string{
         if(cli.range.size()>1)return "% Выберите один интерфейс.\n";
         return r.changeDomain(cli.configIfIndex,a.front()=="no"?"":a.back())?"":"% Проверьте имя VRF, пересечение сетей и режим MPLS, NAT, DHCP или HSRP.\n";
@@ -35,6 +59,23 @@
         auto ip=Ipv4::parse(a.back());if(!ip||!mpls::hostIp(*ip))return invalid;
         r.ldpId=a[0]=="no"?Ipv4{}:*ip;if(r.ldpChanged)r.ldpChanged();return {};
     },true,configs);
+    auto ldpTimer=[&r](Args& a,Cli&)->std::string{
+        bool reset=a.front()=="no";
+        auto offset=reset?1:0;
+        bool discovery=a[2+offset]=="discovery",period=discovery&&a[4+offset]=="interval";
+        int value=reset?(period?5:discovery?15:30):integer(a.back(),period?1:3,65535);
+        if(value<0)return invalid;
+        (period?r.ldpHelloInterval:discovery?r.ldpHelloHold:r.ldpSessionHold)=uint16_t(value);
+        if(r.ldpChanged)r.ldpChanged();
+        return {};
+    };
+    c.add({"mpls","ldp","discovery","hello","interval","<сек>"},"период Hello по UDP",ldpTimer,true,configs);
+    c.add({"mpls","ldp","discovery","hello","holdtime","<сек>"},"срок соседства от последнего Hello",ldpTimer,true,configs);
+    c.add({"mpls","ldp","holdtime","<сек>"},"срок сессии без сообщений по TCP",ldpTimer,true,configs);
+    auto resetTimer=[ldpTimer](Args& a,Cli& cli)->std::string{return a.front()=="no"?ldpTimer(a,cli):invalid;};
+    c.add({"mpls","ldp","discovery","hello","interval"},"период по умолчанию",resetTimer,true,configs);
+    c.add({"mpls","ldp","discovery","hello","holdtime"},"срок соседства по умолчанию",resetTimer,true,configs);
+    c.add({"mpls","ldp","holdtime"},"срок сессии по умолчанию",resetTimer,true,configs);
     auto push=[&r](Args& a,Cli&)->std::string{
         int off=a[0]=="no"?1:0;
         auto table=a[2+off]=="global"?"":a[2+off];

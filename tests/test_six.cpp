@@ -31,6 +31,14 @@ int main(int argc,char** argv){
     EXPECT(b.configure(client,cfg));b.advance(SEC);
     EXPECT(str(station(),"state")=="Подключено"&&station()["association"].toList().size()==3);
     EXPECT(num(station(),"frequency")==6025);
+    auto history=[&](){
+        QStringList out;
+        for(auto raw:station()["management"].toList())out<<str(raw.toMap(),"frame");
+        return out.join(";");
+    };
+    EXPECT(history().contains("SAE Commit")&&history().contains("SAE Confirm"));
+    EXPECT(!history().contains("Probe Request")&&(history().contains("6 ГГц")||history().contains("Beacon")));
+    EXPECT(history().contains("Association Response")&&num(station(),"aid")==1&&num(station(),"beacons")>=8);
     EXPECT(b.probe(client,server));b.advance(SEC);EXPECT(b.probeStatus()["received"]==1);
     auto wall=b.wall({{"x",-120},{"x2",120},{"y",0},{"y2",0},{"material","metal"}});
     EXPECT(wall>0);
@@ -51,6 +59,7 @@ int main(int argc,char** argv){
     EXPECT(str(station(),"state")=="Другой режим защиты");
     EXPECT(b.configure(client,cfg));b.advance(SEC);
     EXPECT(str(station(),"state")=="Подключено"&&station()["association"].toList().size()==2);
+    EXPECT(!history().contains("SAE")&&history().contains("Open System")&&history().contains("Обмен ключами 4/4"));
     QTemporaryDir tmp;auto url=QUrl::fromLocalFile(tmp.filePath("6e.ntt"));
     auto snap=b.snapshot();EXPECT(b.save(url));EXPECT(b.open(url));b.advance(SEC);EXPECT(b.snapshot()==snap);
     EXPECT(str(station(),"state")=="Подключено"&&str(station(),"auth")=="owe");

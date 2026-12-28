@@ -12,19 +12,33 @@ QString tagFor(uint32_t key){
 Map tunnelState(Router& r){
     List profiles,ports;
     for(size_t i=0;i<r.ifaces.size();++i){
-        auto& f=r.ifaces[i];if(!f.vrf.empty()||!f.ip.v)continue;
+        auto& f=r.ifaces[i];if(f.gre||!f.vrf.empty()||!f.ip.v)continue;
         ports<<Map{{"name",qs(r.ports[i]->name)},{"ip",ipText(f.ip)},{"up",r.online(int(i))},
                    {"network",qs(vpn::Subnet{Ipv4(f.ip.v&f.mask.v),f.prefixLen}.str())}};
     }
     int free=1;while(r.tunnels.count(free))++free;
     for(auto& [id,t]:r.tunnels){
         auto& c=t.cfg;auto& s=t.state;
+        QString neighbor;
+        if(c.routed)for(auto& [key,peer]:r.neighbors)if(key.first==t.iface){
+            neighbor=qs(Router::ospfStateName(peer.state));break;
+        }
         profiles<<Map{{"id",id},{"protocol",vpn::type(c.kind)},{"label",vpn::label(c.kind)},
             {"source",ipText(c.source)},{"endpoint",ipText(c.endpoint)},{"local",qs(c.local.str())},{"remote",qs(c.remote.str())},
+            {"routed",c.routed},{"line",c.routed&&r.online(t.iface)},{"admin",!c.routed||r.ports.at(t.iface)->up},
+            {"ospfPeer",neighbor},{"ospfCost",c.routed&&r.ospfPorts.count(t.iface)?r.ospfCost(t.iface):0},
+            {"checks",c.retries},{"outerDscp",c.dscp<0?QStringLiteral("inherit"):qs(ds::name(c.dscp))},
+            {"probes",qulonglong(s.probes)},{"returned",qulonglong(s.returned)},{"reflected",qulonglong(s.reflected)},
+            {"missed",s.missed},{"outages",qulonglong(s.lineFailures)},{"recursive",qulonglong(s.recursive)},
+            {"holdLeft",r.eng&&s.retryAt>r.eng->now()?int((s.retryAt-r.eng->now()+SEC-1)/SEC):0},
+            {"tx6",qulonglong(s.sent6)},{"rx6",qulonglong(s.received6)},{"outerSplits",qulonglong(s.outerSplits)},
             {"pair",c.pair},{"listen",c.listen},{"port",c.port},{"keepalive",c.keepalive},{"mtu",c.mtu},{"padding",c.padding},
             {"publicIp",c.publicIp.v?ipText(c.publicIp):QString()},{"natTraversal",s.udpEsp()||s.negotiatingNat()},
             {"localNat",s.behindNat()||bool(s.nat&0x100)},{"remoteNat",bool(s.nat&0x202)},
-            {"actualPort",s.destPort(c)},{"pathMtu",s.pathMtu(c)},{"natSent",qulonglong(s.natSent)},
+            {"actualPort",s.destPort(c)},{"pathMtu",r.tunnelMtu(t)},{"outerMtu",r.tunnelOuterMtu(t)},
+            {"fragments",qulonglong(s.innerFragments)},{"mtuUpdates",qulonglong(s.mtuUpdates)},{"dfDrops",qulonglong(s.dfDrops)},
+            {"ecnOuter",qulonglong(s.ecnOuter)},{"ecnRelayed",qulonglong(s.ecnRelayed)},{"ecnRejected",qulonglong(s.ecnRejected)},
+            {"wirePadding",qulonglong(s.wirePadding)},{"natSent",qulonglong(s.natSent)},
             {"natReceived",qulonglong(s.natReceived)},{"replayDrops",qulonglong(s.replayDrops)},{"renewals",qulonglong(s.renewals)},
             {"txBytes",qulonglong(s.txBytes)},{"rxBytes",qulonglong(s.rxBytes)},
             {"overhead",c.overhead(s.udpEsp()||s.negotiatingNat())},{"enabled",c.enabled},{"clamp",c.clamp},{"ipSent",qulonglong(s.ipSent)},{"ipReceived",qulonglong(s.ipReceived)},
@@ -54,11 +68,21 @@ QString tunnelFromFields(Router& r,const Map& v,vpn::Config& c){
         if(!c.publicIp.v||c.publicIp==c.source||c.publicIp==c.endpoint)
             return "Укажите адрес провайдера после NAT. Для прямого соединения оставьте поле пустым.";
     }
-    if(!c.local.valid()||!c.remote.valid())return "Введите адрес каждой сети вместе с префиксом. Например, 10.1.0.0/24.";
-    if(c.local.overlaps(c.remote))return "Диапазоны двух площадок пересекаются. Выберите разные подсети.";
+    c.routed=flag(v,"routed");
+    if(c.routed&&!c.numbered())return "Подойдут два адреса одной сети. Например, 10.77.0.1/30 и 10.77.0.2/30. Внешние адреса должны быть за её пределами.";
+    auto outer=str(v,"outerDscp").trimmed().toLower();
+    if(!outer.isEmpty()&&outer!="inherit"){
+        if(!c.diffserv()||(c.dscp=ds::parse(outer.toStdString()))<0)return "Внешний DSCP для GRE или ESP задают словом inherit, именем класса или числом от 0 до 63.";
+    }
+    if(!c.routed&&(!c.local.valid()||!c.remote.valid()))return "Введите адрес каждой сети вместе с префиксом. Например, 10.1.0.0/24.";
+    if(!c.routed&&c.local.overlaps(c.remote))return "Диапазоны двух площадок пересекаются. Выберите разные подсети.";
     auto number=[&](QString key,int fallback){return v.contains(key)?num(v,key,-1):fallback;};
     c.listen=number("listen",51820);c.port=number("port",51820);c.keepalive=number("keepalive",0);
     if(c.kind==vpn::Kind::Ipsec)c.listen=c.port=500;
+    if(c.routed){
+        c.retries=number("checks",3);
+        if(c.retries<1||c.retries>255)return "Число пропущенных проверок GRE должно быть от 1 до 255.";
+    }
     c.pair=number("pair",1);c.padding=number("padding",32);
     if(c.pair>2147483647u)return "Номер пары должен быть целым числом от 0 до 2147483647.";
     if(c.listen<1||c.port<1||c.listen>65535||c.port>65535||c.keepalive<0||c.keepalive>65535)
@@ -75,7 +99,9 @@ bool siteReachable(Router& a,const vpn::Config& c){
     Route rt;
     if(!a.lookup(c.endpoint,rt))return false;
     int out=rt.connected?rt.ifIndex:a.direct(rt.nextHop);
-    if(out<0||a.ifaces[out].ip!=c.source)return false;
+    if(out<0)return false;
+    if(c.routed)return true;
+    if(a.ifaces[out].ip!=c.source)return false;
     for(int i=0;i<int(a.ifaces.size());++i){
         auto& f=a.ifaces[i];
         if(f.vrf.empty()&&a.online(i)&&f.ip.v&&f.prefixLen==c.local.bits&&c.local.contains(f.ip))return true;
@@ -83,7 +109,7 @@ bool siteReachable(Router& a,const vpn::Config& c){
     return false;
 }
 }
-Map Network::tunnelSuggestion(int id,int remoteId){
+Map Network::tunnelSuggestion(int id,int remoteId,bool routed){
     auto a=get(id),b=get(remoteId);
     if(!a||!b||a==b||!a->router()||!b->router())return {{"reason","Укажите второй маршрутизатор."}};
     auto l=a->router(),r=b->router();
@@ -92,7 +118,7 @@ Map Network::tunnelSuggestion(int id,int remoteId){
         std::set<std::pair<uint32_t,int>> values;
         for(int i=0;i<int(router->ifaces.size());++i){
             auto& in=router->ifaces[i];
-            if(in.vrf.empty()&&in.ip.v&&router->online(i)&&in.ip!=outer&&in.prefixLen>0)values.emplace(in.ip.v&in.mask.v,in.prefixLen);
+            if(!in.gre&&!in.loopback&&in.vrf.empty()&&in.ip.v&&router->online(i)&&in.ip!=outer&&in.prefixLen>0)values.emplace(in.ip.v&in.mask.v,in.prefixLen);
         }
         return values;
     };
@@ -126,7 +152,7 @@ Map Network::tunnelSuggestion(int id,int remoteId){
         return outer;
     };
     for(auto& left:l->ifaces)for(auto& right:r->ifaces){
-        if(!left.vrf.empty()||!right.vrf.empty()||!left.ip.v||!right.ip.v||left.ip==right.ip)continue;
+        if(left.gre||right.gre||!left.vrf.empty()||!right.vrf.empty()||!left.ip.v||!right.ip.v||left.ip==right.ip)continue;
         if(l->sourceFor(right.ip)!=left.ip)continue;
         auto mapped=identity(l,left.ip,right.ip);
         if(!mapped)continue;
@@ -134,6 +160,12 @@ Map Network::tunnelSuggestion(int id,int remoteId){
         if(r->sourceFor(visible)!=right.ip)continue;
         auto opposite=identity(r,right.ip,visible);
         if(!opposite||opposite->v)continue;
+        if(routed){
+            if(mapped->v||!l->isOwnAddress(left.ip)||!r->isOwnAddress(right.ip))continue;
+            vpn::Config c;c.routed=true;c.source=left.ip;c.endpoint=right.ip;
+            if(l->tunnelOnline(c)&&r->tunnelOnline(c.mirror(1)))options.push_back(c);
+            continue;
+        }
         auto locals=inside(l,left.ip),remotes=inside(r,right.ip);
         if(locals.size()!=1||remotes.size()!=1)continue;
         vpn::Config cfg;cfg.source=left.ip;cfg.endpoint=right.ip;
@@ -153,10 +185,52 @@ Map Network::tunnelSuggestion(int id,int remoteId){
             }
         if(local&&remote)options.push_back(cfg);
     }
+    if(options.empty()&&routed)return {{"reason","Для GRE нужны внешние адреса с прямой или маршрутизируемой связью в обе стороны без трансляции. Проверьте путь до адреса соседа."}};
     if(options.empty())return {{"reason","Нужны рабочие внешние маршруты в обе стороны и по одной внутренней сети с клиентами и шлюзом. Заполните адреса вручную, если схема сложнее."}};
     if(options.size()>1)return {{"reason","Нашлось несколько подходящих линий. Выберите адреса вручную."}};
     auto& c=options[0];
+    if(routed){
+        // Pick a /30 wholly outside all known addressing plans. Jump over
+        // allocated ranges instead of probing millions of candidate hosts.
+        std::vector<std::pair<uint32_t,uint32_t>> occupied;
+        auto reserve=[&](Ipv4 ip,uint32_t mask){
+            if(mask&&ip.v)occupied.emplace_back(ip.v&mask,ip.v|~mask);
+        };
+        for(auto& [key,device]:devices){
+            if(auto router=device.router()){
+                for(auto& f:router->ifaces)reserve(f.ip,f.mask.v);
+                for(auto& [id,t]:router->tunnels){
+                    reserve(t.cfg.local.ip,maskBits(t.cfg.local.bits));
+                    reserve(t.cfg.remote.ip,maskBits(t.cfg.remote.bits));
+                }
+                for(auto& [name,pool]:router->pools)reserve(pool.poolStart,pool.mask.v);
+                for(auto& plan:router->staticRoutes)reserve(plan.net,plan.mask.v);
+                for(auto& plan:router->learned)reserve(plan.net,plan.mask.v);
+            }
+            if(auto host=device.host()){
+                for(int i=0;i<host->adapterCount();++i){
+                    auto& nic=host->adapter(i);reserve(nic.ip,maskBits(nic.prefixLen));
+                }
+                reserve(host->dhcpServer.poolStart,host->dhcpServer.mask.v);
+            }
+        }
+        std::sort(occupied.begin(),occupied.end(),std::greater<>());
+        uint32_t base=0;
+        for(auto [first,last]:{std::pair{0x0a000000u,0x0affffffu},std::pair{0xac100000u,0xac1fffffu},std::pair{0xc0a80000u,0xc0a8ffffu}}){
+            for(auto [lo,hi]:occupied){
+                if(last<first)break;
+                if(lo<=last&&hi>=last-3)last=lo<=first?0:(lo&~3u)-1;
+            }
+            if(last>=first){base=last-3;break;}
+        }
+        if(!base)return {{"reason","Не нашлось свободной частной сети /30. Задайте пару внутренних адресов вручную."}};
+        c.local={Ipv4(base+1),30};c.remote={Ipv4(base+2),30};
+        std::set<uint32_t> used;
+        for(auto box:{l,r})for(auto& [id,t]:box->tunnels)if(t.cfg.kind==vpn::Kind::Gre)used.insert(t.cfg.pair);
+        while(used.count(c.pair))++c.pair;
+    }
     Map result{{"source",ipText(c.source)},{"endpoint",ipText(c.endpoint)},{"local",qs(c.local.str())},{"remote",qs(c.remote.str())}};
+    if(routed)result["pair"]=c.pair;
     if(c.publicIp.v)result["publicIp"]=ipText(c.publicIp);
     return result;
 }

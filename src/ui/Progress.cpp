@@ -33,7 +33,7 @@ static bool originalArpTask(Map task){
 }
 Map Bridge::lesson()const{
     const auto& original=net_->lesson;
-    if(original.contains("edition"))return original;
+    if(original.contains("edition")&&num(original,"code")!=6&&num(original,"code")!=39&&num(original,"code")!=40)return original;
     const int id=knownLesson(original);
     if(!id)return original;
     auto revised=library().at(id).toMap()["doc"].toMap()["lesson"].toMap();
@@ -54,7 +54,10 @@ int Bridge::knownLesson(const Map& task)const{
         return hash==item.value("previous").toByteArray()||originalArpTask(actual)?id:0;
     }
     const auto expected=item.value("doc").toMap().value("lesson").toMap();
-    return studyJson(actual)==studyJson(expected)?id:0;
+    auto bytes=studyJson(actual);
+    if(bytes==studyJson(expected))return id;
+    auto prior=item.value("prior").toByteArray();
+    return !prior.isEmpty()&&QCryptographicHash::hash(bytes,QCryptographicHash::Sha256).toHex()==prior?id:0;
 }
 int Bridge::practiceId()const{return knownLesson(lesson());}
 QString Bridge::recordKey()const{

@@ -1,4 +1,5 @@
 #include "Bridge.h"
+#include "Transport6.h"
 
 namespace {
 bool loginName(const QString& name){
@@ -11,6 +12,7 @@ bool teachingCode(const QString& value){
 }
 bool siteName(const QString& v){
     if(Ipv4::parse(v.toStdString()))return true;
+    if(auto addr=v6::Address::parse(v.toStdString());addr&&addr->usable())return true;
     static const QRegularExpression label(R"(\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\z)");
     static const QRegularExpression digits(R"(\A[0-9.]+\z)");
     if(v.size()>253||digits.match(v).hasMatch())return false;
@@ -88,7 +90,7 @@ Map Device::applicationInfo(bool detail)const{
     m["sent"]=qulonglong(apps->filesSent);m["received"]=qulonglong(apps->filesReceived);
     const auto& t=apps->terminal;
     m["terminal"]=Map{{"active",t.active},{"ready",t.ready},{"ask",t.ask},{"secure",t.encryption},
-        {"address",ipText(t.peer)},{"proof",qs(t.proof)},{"algorithm",qs(t.algorithm)},{"state",qs(t.state)}};
+        {"address",ipText(t.peer)},{"previous",qs(t.previous)},{"known",t.verified},{"proof",qs(t.proof)},{"algorithm",qs(t.algorithm)},{"state",qs(t.state)}};
     const auto& f=apps->transfer;
     QStringList names;for(const auto& name:f.names)names.append(qs(name));
     m["transfer"]=Map{{"busy",f.busy},{"success",f.success},{"address",ipText(f.peer)},{"action",qs(f.action)},{"count",qulonglong(f.count)},
@@ -120,7 +122,7 @@ QString Device::configureApps(const Map& o){
             auto raw=str(o,"names").toLower();if(raw.size()>4096)return "Слишком длинный список имён.";
             auto names=raw.split(QRegularExpression("[,;\\s]+"),Qt::SkipEmptyParts);names.removeDuplicates();
             if(names.size()>16)return "Сертификат поддерживает до 16 адресов.";
-            for(const auto& name:names)if(!siteName(name))return "Проверьте имя сайта или IPv4 в сертификате. Пример — portal.test, 10.1.0.2";
+            for(const auto& name:names)if(!siteName(name))return "Проверьте имя сайта, IPv4 или IPv6 в сертификате. Пример — portal.test, 2001:db8::2";
             s.names=names.join(',').toStdString();
         }
         if(s.https&&s.names.empty())return "Для HTTPS укажите имя сайта или IP сервера. Их можно перечислить через запятую.";
@@ -131,6 +133,7 @@ QString Device::configureApps(const Map& o){
             service["page"]=o["page"].toString();
             host()->httpServer.pages["/"]=o["page"].toString().toStdString();
         }
+        if(ipv6&&ipv6->activeSockets())ipv6->sockets().services();
         return {};
     }
     if(!node->powered)return "Сначала включите устройство.";

@@ -7,6 +7,8 @@
 static int checks=0,failures=0;
 #define EXPECT(expr) do{++checks;if(!(expr)){std::cerr<<"FAIL #"<<id<<" line "<<__LINE__<<": "<<#expr<<"\n";++failures;}}while(false)
 
+#include "ChoicePhysics.inc"
+
 // Every built-in task must accept an independent solution. Assertions inspect
 // the isolated grader, not an instructor transcript or a "completed" flag.
 int main(int argc,char** argv){
@@ -21,6 +23,7 @@ int main(int argc,char** argv){
         if(result.empty()||result.contains(false))std::cerr<<"Exercise "<<id<<" "<<QJsonDocument::fromVariant(result).toJson(QJsonDocument::Compact).toStdString()<<"\n";
         EXPECT(!result.empty()&&!result.contains(false));EXPECT(b.snapshot()==before);
         EXPECT(num(b.rating(result),"stars")==3);
+        if(!covered.contains(id))checkPhysical(id,before,result);
         covered.insert(id);
     };
     auto fail=[&](int row=-1){
@@ -179,6 +182,16 @@ int main(int argc,char** argv){
         host(1+n,n?"10.16.1.60":"10.16.0.66",24,vip);
     }
     pass();
+    // Independent fast HSRPv2 group numbers and an asymmetric return path.
+    for(int n:{0,1})for(int node:{3,4}){
+        auto iface=n?"Gi0/1":"Gi0/0";auto vip=n?"10.16.1.254":"10.16.0.254";
+        EXPECT(b.configure(node,{{"op","protocol"},{"kind","hsrp"},{"group",7},{"port",iface},{"remove",true}}));
+        EXPECT(b.configure(node,{{"op","protocol"},{"kind","hsrp"},{"version",2},{"group",n?4095:3210},{"port",iface},
+            {"vip",vip},{"priority",node==3?123:94},{"helloMs",n?1000:250},{"holdMs",n?8000:900}}));
+    }
+    pass();
+    cli(4,"int Gi0/0\nno standby 3210\nstandby 3211 ip 10.16.0.254\nstandby 3211 priority 95");
+    fail(0);
     start(35);host(1,"10.33.0.147",24,"10.33.0.1");
     EXPECT(b.configure(3,{{"op","protocol"},{"kind","nat"},{"mode","tcp"},{"inside","Gi0/0"},{"outside","Gi0/1"},{"local","10.33.0.147"},{"internal",80},{"global","198.51.100.1"},{"external",9001}}));
     pass();host(1,"10.33.0.150",24,"10.33.0.1");fail(0);
@@ -202,7 +215,8 @@ int main(int argc,char** argv){
     auto settings=b.tunnelSuggestion(3,5);
     settings.insert({{"op","protocol"},{"kind","tunnel"},{"protocol",vpn::wireAvailable?"wireguard":"gre"},{"id",8},{"mirror",true},{"peerId",5}});
     EXPECT(b.configure(3,settings));pass();
-    start(39);host(2,"10.38.2.210",24,"10.38.2.1");
+    start(39);host(2,"10.38.2.210",24,"10.38.2.1");fail(2);
+    cli(5,"int Gi0/1\nip unreachables");pass();cli(5,"int Gi0/1\nno ip unreachables");fail(2);
     auto profile=b.info(3)["tunnels"].toMap()["profiles"].toList().value(0).toMap();
     profile.insert({{"op","protocol"},{"kind","tunnel"},{"clamp",true}});
     EXPECT(b.configure(3,profile));pass();
@@ -245,6 +259,8 @@ int main(int argc,char** argv){
             if(id==2){pair();pass();}
         }
     }
+    std::cout<<"Course physics "<<physicalWires<<" wires, "<<physicalRuns<<" changes, "<<brokenRuns<<" disconnections\n";
+    EXPECT(brokenRuns==covered.size()&&physicalRuns==brokenRuns*3);
     std::cout<<checks<<" checks for "<<covered.size()<<" exercises, "<<failures<<" failures\n";
     return failures?1:0;
 }

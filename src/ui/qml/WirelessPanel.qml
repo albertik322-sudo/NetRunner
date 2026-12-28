@@ -35,6 +35,16 @@ Column {
     }
     property var scan:{let r=app.revision;return ap?[]:sim.surveyBand(uid,[0,24,50,60][clientBand.currentIndex]||0)}
     property var stations:ap?app.board.points.filter(d=>d.ap===uid):[]
+    readonly property var others:ap&&setup.measured&&stations.length?
+        app.board.points.filter(d=>d.ap&&d.ap!==uid&&app.board.nodes[d.ap]?.measured&&app.board.nodes[d.ap]?.band===setup.band):[]
+    function previewChannel(n){
+        const index=rfChannels.indexOf(n)
+        if(index<0||setup.band!==chosenBand||setup.width!==bandwidth)return
+        channel.currentIndex=index
+        forecast()
+        app.revealGoal(channel)
+        app.message("Выбран канал "+n+". Проверьте параметры и нажмите «Применить».")
+    }
     property var fiveChannels:[36,40,44,48,52,56,60,64,100,104,108,112,116,120,124,128,132,136,140,144,149,153,157,161]
     property var rfChannels:six?Array.from({length:bandwidth===20?59:bandwidth===40?58:56},(v,i)=>1+4*i):chosenBand===50?(bandwidth===160?fiveChannels.slice(0,16):fiveChannels):Array.from({length:13},(v,i)=>i+1)
     property var channelInfo:{
@@ -80,13 +90,14 @@ Column {
     function setRadio(){
         let values={op:"radio",enabled:on.checked,ssid:ssid.text.trim(),secure:needsKey,key:key.text,auth:protection,
             wifi6:six||highEfficiency.checked,streams:streamCount.currentIndex+1,guardNs:[800,1600,3200][guardTime.currentIndex]||800,
-            reflections:reflect.checked}
+            rtsThreshold:rtsEnabled.checked?rtsBytes.text.trim():2347,reflections:reflect.checked}
         if(ap){
             values.band=chosenBand
             values.channel=Number(channel.currentText)
             values.width=Number(widthSelect.currentText)
             values.load=Number(duty.text)
             values.measured=actual.checked
+            values.trustDscp=priority.checked
         }else values.band=[0,24,50,60][clientBand.currentIndex]||0
         values.powerDbm=txLevel
         if(sim.configure(uid,values)){
@@ -225,6 +236,29 @@ Column {
                     Choice {id:guardTime;Layout.fillWidth:true;Layout.preferredWidth:105;model:["0,8","1,6","3,2"];currentIndex:Math.max(0,[800,1600,3200].indexOf(wifi.setup.guardNs));help:"Защитный интервал между символами. Больший запас по задержке снижает физическую скорость."}
                 }
             }
+            Check {
+                id:priority;objectName:"radioPriority";visible:wifi.ap;width:parent.width
+                text:"Учитывать приоритет трафика";checked:wifi.setup.trustDscp!==false
+                help:"В очередях WMM звонки и видео с меткой DSCP обычно ждут меньше. Снимите флажок для сравнения с общей очередью."
+            }
+            Check {
+                id:rtsEnabled;objectName:"radioRts";width:parent.width
+                text:"Резервировать эфир RTS/CTS";checked:(wifi.setup.rtsThreshold??2347)<2347
+                help:"Перед длинным кадром передатчик просит разрешение RTS. Получатель отвечает CTS. Соседи, услышавшие ответ, ждут. В свободном эфире этот обмен замедляет передачу."
+            }
+            RowLayout {
+                visible:rtsEnabled.checked;width:parent.width
+                Caption {text:"Кадр больше, Б";Layout.fillWidth:true}
+                Field {
+                    id:rtsBytes;objectName:"radioRtsBytes";Layout.preferredWidth:78;maximumLength:4
+                    text:(wifi.setup.rtsThreshold??2347)<2347?String(wifi.setup.rtsThreshold):"512"
+                    help:"Размер с заголовками Wi-Fi. 0 включает запрос перед каждым адресным кадром данных, 2347 отключает его для обычных кадров."
+                }
+            }
+            Para {
+                visible:rtsEnabled.checked;small:true
+                text:wifi.ap?"Действует при отправке с точки. Для передачи от ноутбука включите RTS/CTS на самом ноутбуке.":"Применяется к исходящим кадрам этого устройства. На других устройствах порог задаётся отдельно."
+            }
             Check {id:reflect;onClicked:wifi.forecast();objectName:"enableReflections";text:"Учитывать отражения";width:parent.width;visible:wifi.ap;checked:wifi.setup.reflections!==false;help:"Сравните уровень у стены с отражёнными лучами и без них."}
         }
         Caption {visible:!wifi.guided;text:"Защита"}
@@ -247,11 +281,189 @@ Column {
         objectName:"saveWireless";visible:!wifi.guided||on.checked;enabled:!wifi.guided||!!ssid.text.trim();onClicked:wifi.setRadio()
     }
     Column {
-        visible:!wifi.guided&&!wifi.ap&&!!wifi.setup.enabled&&!!wifi.setup.association?.length
-        width:parent.width;spacing:6
-        Btn {id:authLog;checkable:true;compact:true;symbol:checked?"caret-down":"caret-right";text:"Как прошло подключение"}
-        Repeater {model:authLog.checked?wifi.setup.association||[]:[]
-            delegate:Para {required property string modelData;text:modelData;small:true}
+        visible:!wifi.guided&&!!wifi.setup.enabled&&!!wifi.setup.hiddenPeers?.length
+        width:parent.width;spacing:7
+        Btn {
+            id:hiddenInfo;objectName:"hiddenStations";compact:true;checkable:true
+            symbol:checked?"caret-down":"caret-right"
+            text:"Скрытые станции";help:"Две станции достают до точки, но одна не слышит другую. Их передачи могут совпасть и помешать друг другу."
+        }
+        Column {
+            width:parent.width;spacing:7;visible:hiddenInfo.checked
+            Para {text:"Оба устройства слышат точку. Если одно не замечает передачу другого, они могут заговорить одновременно."}
+            Repeater {
+                model:hiddenInfo.checked?(wifi.setup.hiddenPeers||[]).slice(0,4):[]
+                delegate:Para {
+                    required property var modelData
+                    small:true;muted:false
+                    text:(app.board.nodes[modelData.listener]?.name||"Клиент")+" не слышит "+(app.board.nodes[modelData.sender]?.name||"соседа")+
+                         "\n"+modelData.level.toFixed(1)+" дБм при пороге "+modelData.gate.toFixed(1)+" дБм"+
+                         (modelData.wallLoss>0?" · преграды "+modelData.wallLoss.toFixed(1)+" дБ":"")
+                }
+            }
+            Para {visible:(wifi.setup.hiddenPeers?.length||0)>4;small:true;text:"Других направлений "+Math.max(0,(wifi.setup.hiddenPeers?.length||0)-4)}
+            Para {
+                small:true
+                text:"Сблизьте станции или откройте «Режим Wi-Fi и потоки» на передающем устройстве. Попробуйте RTS/CTS для кадров больше 512 Б."
+            }
+            Para {
+                visible:wifi.ap;small:true;objectName:"radioRtsTotals"
+                text:{
+                    let t=app.heartbeat
+                    if(!visible)return ""
+                    const r=sim.info(wifi.uid).radio||{}
+                    return "На этой точке за всё время\nПередач с наложением от скрытых станций "+(r.overlaps||0)+
+                        "\nЗапросов RTS "+(r.rtsSent||0)+"  ·  Ответов CTS "+(r.ctsSent||0)
+                }
+            }
+        }
+    }
+    Loader {
+        width:parent.width;active:wifi.ap&&!!wifi.others.length&&!wifi.unsaved;visible:active
+        sourceComponent:Component {SharedAir {panel:wifi;signalsList:wifi.others}}
+    }
+    Column {
+        id:trial
+        visible:wifi.ap&&wifi.setup.measured===true&&wifi.stations.length>=2
+        width:parent.width;spacing:7
+        property var results:null
+        readonly property var names:visible?wifi.stations.map(s=>s.name):[]
+        readonly property int first:wifi.stations[staOne.currentIndex]?.id||0
+        readonly property int second:wifi.stations[staTwo.currentIndex]?.id||0
+        readonly property int bytes:[128,512,1500][amount.currentIndex]||1500
+        onFirstChanged:results=null
+        onSecondChanged:results=null
+        onBytesChanged:results=null
+        Connections {target:sim;function onChanged(){trial.results=null}}
+        Btn {
+            id:showTrials;objectName:"radioTrials";checkable:true;compact:true
+            text:"Сравнить RTS/CTS";symbol:checked?"caret-down":"caret-right"
+            help:"Сравните, сколько кадров два клиента доставят на точку за одну серию. Опыт на копии канала не меняет сеть."
+        }
+        Column {
+            width:parent.width;spacing:7;visible:showTrials.checked
+            Para {text:"В копии радиоканала два клиента одновременно отправят на точку по 64 кадра. Используются сохранённые настройки и преграды."}
+            RowLayout {
+                width:parent.width;spacing:6
+                Choice {id:staOne;objectName:"radioLeft";Layout.fillWidth:true;Layout.preferredWidth:108;model:trial.names;currentIndex:0;help:"Первый отправитель"}
+                Choice {id:staTwo;objectName:"radioRight";Layout.fillWidth:true;Layout.preferredWidth:108;model:trial.names;currentIndex:1;help:"Второй отправитель"}
+            }
+            RowLayout {
+                width:parent.width
+                Choice {id:amount;objectName:"radioBytes";Layout.fillWidth:true;Layout.preferredWidth:94;model:["128 Б","512 Б","1500 Б"];currentIndex:2;help:"Размер данных до добавления заголовков Wi-Fi."}
+                Btn {
+                    objectName:"runRadioTrials";Layout.fillWidth:true;compact:true;outline:true;symbol:"play";text:"Сравнить"
+                    enabled:!!trial.first&&!!trial.second&&trial.first!==trial.second
+                    onClicked:trial.results=sim.compareUplinks(wifi.uid,trial.first,trial.second,trial.bytes)
+                }
+            }
+            Para {visible:!trial.first||!trial.second||trial.first===trial.second;small:true;text:"Выберите двух разных клиентов."}
+            Para {visible:!!trial.results&&!trial.results?.current;small:true;color:Theme.amber;text:"Оба клиента должны подключиться к точке. Запустите симуляцию и повторите опыт."}
+            Column {
+                visible:!!trial.results?.current;width:parent.width;spacing:7;objectName:"radioTrialResults"
+                Para {
+                    small:true
+                    text:trial.results?.leftHears&&trial.results?.rightHears?"Станции слышат друг друга.":
+                         trial.results?.leftHears||trial.results?.rightHears?"Только одна станция слышит другую.":"Станции не слышат друг друга."
+                }
+                Repeater {
+                    model:trial.results?.current?[["Как на схеме","current"],["Без RTS","off"],["С RTS","on"]]:[]
+                    delegate:Column {
+                        id:modeLine
+                        required property var modelData
+                        readonly property var reading:trial.results?.[modelData[1]]
+                        width:parent.width;spacing:4
+                        RowLayout {
+                            width:parent.width
+                            Txt {text:modeLine.modelData[0];Layout.fillWidth:true;small:true;strong:true}
+                            Txt {text:(modeLine.reading?.received||0)+" / 128";small:true;mono:true;strong:true}
+                            Txt {text:(modeLine.reading?.ms||0).toFixed(1)+" мс";small:true;mono:true}
+                        }
+                        Rectangle {
+                            width:parent.width;height:4;color:Theme.edge;radius:2
+                            Rectangle {width:parent.width*(modeLine.reading?.received||0)/128;height:parent.height;radius:2;color:Theme.accent}
+                        }
+                        Para {
+                            small:true
+                            text:"Повторов "+(modeLine.reading?.retries||0)+"   ·   "+(modeLine.reading?.mbps||0).toFixed(2)+" Мбит/с"
+                        }
+                        HoverHandler {
+                            id:trialHover
+                            onHoveredChanged:Theme.explainHover(trialHover,staOne.currentText+"  "+(modeLine.reading?.left||0)+
+                                " / 64\n"+staTwo.currentText+"  "+(modeLine.reading?.right||0)+" / 64\nЗапросов RTS "+(modeLine.reading?.rts||0)+
+                                "  ·  Ответов CTS "+(modeLine.reading?.cts||0))
+                        }
+                    }
+                }
+                Para {small:true;text:"Полоса показывает доставленные кадры, справа указано время серии. Сравните полезную скорость с запросом перед каждым кадром и без него. Учтена фоновая загрузка, остальной живой трафик исключён."}
+            }
+        }
+    }
+    Column {
+        visible:!wifi.guided&&!wifi.ap&&!!wifi.setup.enabled&&!!wifi.setup.management?.length
+        width:parent.width;spacing:7
+        Btn {
+            id:authLog;objectName:"joinDetails";checkable:true;compact:true;symbol:checked?"caret-down":"caret-right"
+            text:"Как прошло подключение"
+            help:"От поиска точки до передачи данных. Время с начала подключения и повторы в эфире."
+        }
+        Column {
+            width:parent.width;spacing:6;visible:authLog.checked
+            Para {
+                objectName:"joinAccessPoint";small:true;strong:true;muted:false
+                text:(wifi.setup.previousBssid?"Переход с "+wifi.setup.previousBssid+"\n":"")+
+                     "BSSID  "+(wifi.setup.bssid||"—")+(wifi.setup.aid?"   ·   AID "+wifi.setup.aid:"")
+            }
+            Para {
+                small:true
+                text:"↑  От клиента       ↓  От точки\nВремя от начала подключения"
+            }
+            Repeater {
+                model:authLog.checked?wifi.setup.management||[]:[]
+                delegate:RowLayout {
+                    id:step
+                    required property var modelData
+                    required property int index
+                    readonly property var frame:step.modelData
+                    width:parent.width;spacing:6
+                    Txt {
+                        Layout.alignment:Qt.AlignTop;small:true;muted:true
+                        text:step.frame.dir===1?"↑":step.frame.dir===0?"↓":"·"
+                        Layout.preferredWidth:12;horizontalAlignment:Text.AlignHCenter
+                    }
+                    ColumnLayout {
+                        Layout.fillWidth:true;spacing:1
+                        Txt {
+                            objectName:"joinEntry"+step.index
+                            Layout.fillWidth:true;small:true;wrapMode:Text.Wrap
+                            color:step.frame.lost?Theme.amber:Theme.ink;text:step.frame.frame
+                        }
+                        Txt {
+                            visible:!!step.frame.lost||step.frame.retry>0
+                            Layout.fillWidth:true;small:true;color:Theme.amber;wrapMode:Text.Wrap
+                            text:[step.frame.lost?"Не доставлен":"",step.frame.retry?"Повторов "+step.frame.retry:"",
+                                  step.frame.collisions?"Коллизий "+step.frame.collisions:""].filter(Boolean).join(" · ")
+                        }
+                    }
+                    Txt {Layout.alignment:Qt.AlignTop;small:true;muted:true;text:step.frame.at}
+                    HoverHandler {
+                        id:joinHover
+                        readonly property string title:step.frame.frame||""
+                        readonly property string detail:title.includes("Probe Request")?"Клиент ищет точку с выбранным именем.":
+                            title.includes("Probe Response")||title==="Beacon"?"Точка сообщает имя сети, возможности и режим защиты.":
+                            title.includes("Open System")?"Начало обмена. При WPA2 проверка ключа идёт отдельным шагом.":
+                            title.includes("association")||title.includes("Association")?"Точка выделяет клиенту номер AID. IP-адрес назначается отдельно.":
+                            title.includes("SAE")?"Стороны проверяют, что у них одинаковый пароль. Сам пароль в эфир не передаётся.":
+                            title.includes("EAPOL")?"Клиент и точка проверяют ключ. Данные пока передавать нельзя.":
+                            title.includes("оценка")?"Показано расчётное время в эфире для сообщения согласования ключа.":""
+                        onHoveredChanged:Theme.explainHover(joinHover,[detail,step.frame.bytes?step.frame.bytes+
+                            " Б без FCS · ожидание "+step.frame.queue:""].filter(Boolean).join("\n"))
+                    }
+                }
+            }
+            Repeater {model:authLog.checked?wifi.setup.association||[]:[]
+                delegate:Para {required property string modelData;text:modelData;small:true}
+            }
         }
     }
     RowLayout{

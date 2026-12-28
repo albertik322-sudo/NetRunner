@@ -16,7 +16,7 @@ void Router::ospfAck(NeighborKey key,const uint8_t* p,size_t len){
 void Router::ospfFlood(uint32_t area,const Bytes& raw,NeighborKey from){
     auto k=lsaKey(area,raw.data());Bytes packet=update(raw);
     for(auto& [i,line]:ospfPorts){
-        if(line.area!=area||passiveOspf.count(i))continue;
+        if(line.area!=area||ospfSilent(i))continue;
         if(i==from.first){
             auto address=neighbors.at(from).address;
             if(line.point||ifaces[i].ip!=line.dr||address==line.bdr)continue;
@@ -37,7 +37,8 @@ void Router::ospfOriginate(uint32_t area,int type,uint32_t id,Bytes b,bool force
     Key k{area,type,rid(),id};auto it=database.find(k);
     if(it==database.end()&&database.size()>=maxLsas)return;
     ospfOwned.insert(k);
-    b[2]=stubAreas.count(area)?0:2;b[3]=uint8_t(type);
+    if(!acceptsLsa(area,type)){ospfOwned.erase(k);return;}
+    b[2]=type==7?(b[2]&8):type5Area(area)?2:0;b[3]=uint8_t(type);
     if(!force&&it!=database.end()&&ospfAge(it->second)<refreshAt&&it->second.raw[2]==b[2]&&
        b.size()==it->second.raw.size()&&std::equal(b.begin()+20,b.end(),it->second.raw.begin()+20))return;
     wr16(b.data(),0);wr32(b.data()+4,id);wr32(b.data()+8,rid());
@@ -49,7 +50,7 @@ void Router::ospfShareExternal(const LsaKey& key){
     auto src=database.find(key);if(src==database.end())return;
     std::set<uint32_t> copied{std::get<0>(key)};
     for(auto& [i,line]:ospfPorts){
-        auto a=line.area;if(stubAreas.count(a)||!copied.insert(a).second)continue;
+        auto a=line.area;if(!type5Area(a)||!copied.insert(a).second)continue;
         Key target=key;std::get<0>(target)=a;
         auto it=database.find(target);
         if(it==database.end()&&database.size()>=maxLsas)continue;
@@ -82,7 +83,7 @@ void Router::ospfReceiveUpdate(NeighborKey key,const uint8_t* p,size_t len){
         auto h=p+pos;auto size=rd16(h+18);
         if(size<24||pos+size>len)return;
         pos+=size;
-        if(!validLsa(h,size)||(h[3]==5&&stubAreas.count(area)))continue;
+        if(!validLsa(h,size)||!acceptsLsa(area,h[3]))continue;
         auto k=lsaKey(area,h);
         auto req=nb.requests.find(k);
         if(req!=nb.requests.end()){
@@ -127,7 +128,7 @@ void Router::ospfReceiveUpdate(NeighborKey key,const uint8_t* p,size_t len){
         if(h[3]==5){
             std::set<uint32_t> pushed{area};
             for(auto& [i,link]:ospfPorts)
-                if(!stubAreas.count(link.area)&&pushed.insert(link.area).second)install(link.area);
+                if(type5Area(link.area)&&pushed.insert(link.area).second)install(link.area);
         }
     }
     if(!ack.empty())ospfSend(key.first,5,ack,nb.address);

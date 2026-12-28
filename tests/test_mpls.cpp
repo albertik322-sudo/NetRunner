@@ -64,6 +64,17 @@ static void codec(){
             b[13]=255;EXPECT(!ldp::Message::decode(b.data(),b.size(),messages));
         }
     }
+    std::vector<ldp::Message> notices;
+    m.type=ldp::Notification;m.status=0x80000014;m.relatedId=7123;m.relatedType=ldp::Keepalive;
+    auto warning=m.encode();EXPECT(warning.size()==32&&warning[18]==3&&warning[19]==0);
+    EXPECT(ldp::Message::decode(warning.data(),warning.size(),notices)&&notices.size()==1);
+    EXPECT(notices[0].status==0x80000014&&notices[0].relatedType==ldp::Keepalive&&notices[0].relatedId==7123);
+    m.type=ldp::Withdraw;m.labelPresent=true;m.label=0;
+    auto withdrawal=m.encode();EXPECT(ldp::Message::decode(withdrawal.data(),withdrawal.size(),notices));
+    EXPECT(notices[0].labelPresent&&notices[0].label==0);
+    m.type=ldp::Init;m.maxPdu=128;auto init=m.encode();
+    EXPECT(ldp::Message::decode(init.data(),init.size(),notices)&&notices[0].maxPdu==4096);
+    m.maxPdu=512;init=m.encode();EXPECT(ldp::Message::decode(init.data(),init.size(),notices)&&notices[0].maxPdu==512);
     m.type=ldp::Mapping;m.label=3;EXPECT(m.encode().size()>20);
     m.label=15;EXPECT(m.encode().empty());m.label=100;m.prefix={ip("10.1.1.1"),24};EXPECT(m.encode().empty());
 }
@@ -73,10 +84,14 @@ static void commands(){
     Cli a,b;setupRouterCli(a,first);setupRouterCli(b,restored);
     config(a,"vrf definition Blue\ninterface Gi0/0\nip vrf forwarding Blue\nexit\ninterface Gi0/1\nmpls ip\nexit\n"
         "ip route vrf Blue 10.77.0.0 255.255.0.0 10.0.0.3\nmpls push Blue 10.2.0.0 16 10.0.1.2 101,204\n"
+        "mpls ldp discovery hello interval 2\nmpls ldp discovery hello holdtime 9\nmpls ldp holdtime 60\n"
         "mpls ldp router-id 192.0.2.9\nmpls label 500 deliver Blue\nmpls label 501 pop 10.0.1.2\n"
         "mpls label 502 swap 503 10.0.1.2\nend");
     auto text=routerConfig(first);config(b,text);
     EXPECT(routerConfig(restored)==text);
+    EXPECT(restored.ldpHelloInterval==2&&restored.ldpHelloHold==9&&restored.ldpSessionHold==60);
+    config(a,"no mpls ldp discovery hello interval\nno mpls ldp discovery hello holdtime\nno mpls ldp holdtime\nend");
+    EXPECT(first.ldpHelloInterval==5&&first.ldpHelloHold==15&&first.ldpSessionHold==30);
     EXPECT(first.labels.instances.size()==1&&first.labels.routes.size()==2&&restored.labels.labels.size()==3);
     EXPECT(b.execute("show ip route vrf Blue").find("10.77.0.0/16")!=std::string::npos);
     EXPECT(b.execute("show mpls forwarding-table").find("Swap 503")!=std::string::npos);
@@ -140,6 +155,61 @@ static void tenants(){
         EXPECT(west.labels.labels.at(service).hits==2);EXPECT(east.labels.labels.at(service).hits==2);
     }
     EXPECT(counts[0]==4&&counts[1]==4&&counts[2]==4);
+    // Two customers use the same addresses. Oversized IPv4 traffic must
+    // survive label swaps and PHP without crossing the service label.
+    for(int k=0;k<3;++k)lab.cables[k]->observe={};
+    std::string log; x[0].log=[&](const std::string& msg){log+=msg+"\n";};
+    auto probe=[&](int size,bool df,int hops=128){
+        log.clear();auto id=x[0].nextIdent;
+        x[0].ping(y[0].ip,1,size,df,hops);
+        EXPECT(lab.e.runUntil(lab.e.now()+500*MS,100000));
+        return x[0].pings.at(id);
+    };
+    auto blocked=y[1].ports[0]->rxFrames;
+    EXPECT(probe(1464,true).received==1);
+    auto big=probe(1465,true);EXPECT(big.received==0&&big.reportedMtu==1492);
+    auto sent=west.fragmentsSent;
+    EXPECT(probe(1472,false).received==1&&west.fragmentsSent==sent+2);
+    int parts=0,error=0;
+    lab.cables[1]->observe=[&](const FrameSight& s){
+        auto& f=*s.frame;if(s.dir||rd16(f.data()+12)!=mpls::etherType)return;
+        EXPECT(f.size()<=14+900);
+        auto pkt=mpls::Packet::parse(f.data()+14,f.size()-14);
+        EXPECT(pkt&&pkt->labels.size()==2&&pkt->labels[0].value==102&&pkt->labels[1].value==204);
+        if(!pkt||pkt->payload.size()<28)return;
+        const auto* pl=pkt->payload.data();
+        if(rd16(pl+6)&0x3fff)++parts;
+        if(pl[20]==ICMP_DEST_UNREACH||pl[20]==ICMP_TIME_EXCEEDED){
+            ++error;
+            EXPECT(!ipChecksum(pl+20,rd16(pl+2)-20));
+            auto desc=mpls::quotedLabels(pl+20,rd16(pl+2)-20);
+            EXPECT(desc.find("101 (TTL ")==0&&desc.find("204 (TTL ")!=std::string::npos);
+            auto copy=pkt->payload;copy.back()^=1;
+            EXPECT(mpls::quotedLabels(copy.data()+20,copy.size()-20).empty());
+        }
+    };
+    p.ifaces[1].ipMtu=900;
+    EXPECT(probe(1200,false).received==1&&parts==2&&p.fragmentsSent==2);
+    // The core has no route to either customer network. The ICMP error
+    // must traverse the egress and return in the right VRF.
+    EXPECT(probe(1200,true).reportedMtu==892);
+    EXPECT(log.find("101 (TTL ")!=std::string::npos&&log.find("192.0.2.2")!=std::string::npos);
+    EXPECT(probe(32,false,2).received==0&&error==2);
+    EXPECT(log.find("101 (TTL 1)")!=std::string::npos);
+    EXPECT(probe(32,false,3).received==0&&log.find("102 (TTL 1)")!=std::string::npos);
+    EXPECT(probe(32,false,4).received==0&&log.find("204 (TTL 1)")!=std::string::npos);
+    EXPECT(probe(32,false,5).received==1);
+    EXPECT(blocked==y[1].ports[0]->rxFrames);
+    p.ifaces[1].ipMtu=1500;lab.cables[1]->observe={};
+    // Overlapping IP identifiers on a single link, different VPNs.
+    auto seq0=x[0].nextIdent,seq1=x[1].nextIdent;
+    for(int i=0;i<2;++i){
+        x[i].ipIdCounter=5200;
+        x[i].ping(east.ifaces[0].ip,1,i?1466:1472,false);
+    }
+    EXPECT(lab.e.runUntil(lab.e.now()+500*MS,100000));
+    EXPECT(x[0].pings.at(seq0).received==1&&x[1].pings.at(seq1).received==1);
+    EXPECT(east.labelFragments.completed==2);
     service=204;east.labels.labels.erase(204);
     EXPECT(!lab.reaches(x[0],y[0].ip));EXPECT(east.decision.find("LFIB")!=std::string::npos);
     west.labels.routes.erase({"Blue",{ip("10.2.0.0"),24}});
@@ -168,6 +238,7 @@ static void distribution(){
         if(f.data()[23]==17&&rd16(f.data()+36)==646)++discovery[i];
         if(f.data()[23]==6&&(rd16(f.data()+36)==646||rd16(f.data()+34)==646))++control[i];
     };
+    p.ldpHelloHold=6;p.ldpSessionHold=90;q.ldpSessionHold=120;
     StreamHub t1(l),t2(p),t3(q),t4(r);
     ldp::Service one(l,t1),two(p,t2),three(q,t3),four(r,t4);
     auto wait=[&](int seconds=1){EXPECT(lab.e.runUntil(lab.e.now()+SEC*seconds,100000));};
@@ -183,7 +254,9 @@ static void distribution(){
     EXPECT(!q.labels.learned.count(right));EXPECT(p.labels.learned.count(right));EXPECT(l.labels.learned.count(right));
     EXPECT(lab.reaches(a,b.ip));EXPECT(labels[1]==1&&labels[2]==2&&labels[3]==1);
     EXPECT(lab.reaches(b,a.ip));EXPECT(labels[1]==2&&labels[2]==4&&labels[3]==2);
-    auto packets=control[1];wait(63);EXPECT(control[1]>packets);
+    EXPECT(two.peers.at(q.ifaces[0].ip).keep==90&&three.peers.at(p.ifaces[1].ip).keep==90);
+    EXPECT(two.peers.at(q.ifaces[0].ip).helloHold==6&&three.peers.at(p.ifaces[1].ip).helloHold==6);
+    auto packets=control[1];wait(123);EXPECT(control[1]>packets);
     EXPECT(lab.reaches(a,b.ip));
     if(three.local.count(right)){
         auto n=three.local.at(right);
@@ -192,6 +265,7 @@ static void distribution(){
     }else EXPECT(false);
     lab.cables[4]->signal=false;r.refreshRoutingLinks();wait(2);
     EXPECT(!l.labels.learned.count(right));EXPECT(!p.labels.learned.count(right));EXPECT(!four.local.count(right));
+    EXPECT(four.withdrawn>0&&four.released==four.withdrawn&&three.withdrawn>0&&three.released==three.withdrawn);
     EXPECT(!lab.reaches(a,b.ip));
     lab.cables[4]->signal=true;r.refreshRoutingLinks();wait(2);
     EXPECT(l.labels.learned.count(right));EXPECT(lab.reaches(a,b.ip));
@@ -203,6 +277,23 @@ static void distribution(){
     p.setLabels(1,true,false);wait(19);EXPECT(three.peers.size()==1);EXPECT(l.labels.learned.empty());
     EXPECT(lab.reaches(a,b.ip)); // fallback to ordinary IPv4 on the IGP path
     p.setLabels(1,true,true);wait(4);EXPECT(l.labels.learned.count(right));EXPECT(lab.reaches(b,a.ip));
+    auto hello=q.ldpHello;
+    q.ldpHello=[hello](int i,const Ipv4Hdr& h,const uint8_t* b,size_t n){if(i!=0)hello(i,h,b,n);};
+    wait(8);
+    EXPECT(!three.peers.count(p.ifaces[1].ip)&&!l.labels.learned.count(right));
+    EXPECT(three.lastStatus==0x80000009u&&two.lastStatus==three.lastStatus);
+    q.ldpHello=hello;wait(7);EXPECT(l.labels.learned.count(right));
+    q.ldpSessionHold=6;three.sync();wait(8);
+    EXPECT(two.peers.at(q.ifaces[0].ip).keep==6&&l.labels.learned.count(right));
+    auto output=t3.tcp.output;
+    t3.tcp.output=[output,&p](Ipv4 dst,Ipv4 src,const std::vector<uint8_t>& data,ecn::Code code,[[maybe_unused]] uint8_t dscp){
+        if(dst!=p.ifaces[1].ip)output(dst,src,data,code,dscp);
+    };
+    wait(8);
+    EXPECT(two.lastStatus==0x80000014u&&two.peers.count(q.ifaces[0].ip));
+    EXPECT(!l.labels.learned.count(right));
+    t3.tcp.output=output;wait(25);
+    EXPECT(l.labels.learned.count(right)&&lab.reaches(a,b.ip));
 }
 int main(){
     codec();commands();tenants();distribution();

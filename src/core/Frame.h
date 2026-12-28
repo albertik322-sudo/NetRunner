@@ -36,9 +36,18 @@ constexpr uint8_t PROTO_TCP  = 6;
 constexpr uint8_t PROTO_UDP  = 17;
 
 // Кадр — настоящие байты, как пошли бы по проводу (без преамбулы и FCS:
-// FCS в симуляции считается всегда верным, ошибки линии не моделируем)
+// FCS рассчитывается отдельно, ошибки канала учитывает Link)
 struct Frame {
     std::vector<uint8_t> bytes;
+
+    // Simulator-side observations of the sender. Never serialized or
+    // included in length, packet matching, checksums or exported bytes.
+    struct Resolution {
+        Ns elapsed=0;
+        int learnedFrom=0;
+        bool ndp=false;
+    };
+    Resolution resolution{};
 
     size_t size() const { return bytes.size(); }
     const uint8_t* data() const { return bytes.data(); }
@@ -110,8 +119,7 @@ struct Ipv4Hdr {
     uint8_t  ttl = 64;
     uint8_t  proto = 0;
     Ipv4     src, dst;
-    // флаги/фрагментация для простоты: не фрагментируем на хостах,
-    // но корректно храним поле (DF/fragment offset в 16 битах с флагами)
+    // Флаги и смещение в единицах по 8 байт (RFC 791).
     uint16_t flagsFrag = 0x4000; // DF по умолчанию
 
     static constexpr size_t LEN = 20;

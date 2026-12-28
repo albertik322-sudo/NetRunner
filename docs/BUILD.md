@@ -4,7 +4,7 @@
 
 ## Подготовка Windows x64
 
-Для сборки версии 1.5.0 использовались PowerShell 7, Python 3.12 и следующие компоненты.
+Для сборки версии 1.6.0 использовались PowerShell 7, Python 3.12 и следующие компоненты.
 
 - Qt 6.8.3 для MinGW 64-bit с Qt Quick, Quick Controls, SVG, Network и Concurrent.
 - MinGW 13.1 (64-bit), CMake 3.21 или новее и Ninja. Сценарий использует каталоги стандартной установки Qt.
@@ -20,6 +20,23 @@ rustup target add x86_64-pc-windows-msvc
 
 Сценарий настраивает CMake, собирает проект в `out\Release-tests` и запускает CTest. Для повторного прогона достаточно выполнить ту же команду. Параметр `-CoreOnly` собирает только ядро и его тесты. В этой конфигурации отсутствует часть функций полной версии.
 
+## Поиск по исходникам C++
+
+Для [clangd](https://github.com/clangd/clangd) создайте отдельный каталог сборки в чистой копии репозитория. Пример для PowerShell после установки инструментов из предыдущего раздела.
+
+```powershell
+$qt = 'D:\Qt'
+$env:PATH = "$qt\6.8.3\mingw_64\bin;$qt\Tools\mingw1310_64\bin;$qt\Tools\Ninja;$env:PATH"
+& "$qt\Tools\CMake_64\bin\cmake.exe" -S . -B out/index -G Ninja `
+    "-DCMAKE_CXX_COMPILER=$qt\Tools\mingw1310_64\bin\g++.exe" `
+    "-DCMAKE_PREFIX_PATH=$qt\6.8.3\mingw_64" -DCMAKE_BUILD_TYPE=Release `
+    -DBUILD_TESTING=ON -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+```
+
+Укажите в настройках clangd абсолютный путь к `out/index` через `--compile-commands-dir`. Параметр [`--query-driver`](https://clangd.llvm.org/guides/system-headers#query-driver) разрешает запуск компилятора для определения системных заголовков. Укажите только полный путь к своему `g++.exe`. При изменении списка файлов повторите конфигурацию CMake.
+
+При экспорте [команд компиляции](https://cmake.org/cmake/help/latest/variable/CMAKE_EXPORT_COMPILE_COMMANDS.html) редактор по умолчанию собирается отдельными файлами. Фрагменты `.inc` могут входить внутрь метода или класса. Открывайте и включающий файл. Например, реализация EIGRP входит в `Router.h` через `ControlPlane.inc`. Связь между именем `sim` в QML и классом `Bridge` задаёт `setContextProperty` в `src/ui/main.cpp`.
+
 ## Подготовка поставки
 
 ```powershell
@@ -31,15 +48,15 @@ rustup target add x86_64-pc-windows-msvc
 | Результат в `dist` | Назначение |
 | --- | --- |
 | `NetRunner\NetRunner.exe` | Запуск с библиотеками из той же папки |
-| `NetRunner-1.5.0-Setup-x64.exe` | Установка для текущей учётной записи Windows |
-| `NetRunner-1.5.0-Portable-x64.zip` | Архив всей папки приложения |
+| `NetRunner-1.6.0-Setup-x64.exe` | Установка для текущей учётной записи Windows |
+| `NetRunner-1.6.0-Portable-x64.zip` | Архив всей папки приложения |
 | `SHA256SUMS.txt` | Контрольные суммы обоих файлов |
 
 Проверить содержимое ZIP и установщика по каждому файлу можно без установки. В отдельном окружении Python выполните следующие команды.
 
 ```powershell
 python -m pip install binary-refinery==0.11.3
-python -X utf8 tools\verify_distribution.py 1.5.0
+python -X utf8 tools\verify_distribution.py 1.6.0
 ```
 
 Для независимого разбора кадров см. [проверку протоколов](VALIDATION.md).

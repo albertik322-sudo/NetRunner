@@ -34,7 +34,7 @@ Column {
     Component.onCompleted:reset()
     onKindChanged:if(target)reset()
     Choice {id:mode;objectName:"remoteMode";visible:!client.ftp&&!client.live;width:parent.width;model:["SSH  ·  защищённый вход","Telnet  ·  открытый текст"]}
-    Para {visible:!client.ftp&&!client.live;text:mode.currentIndex?"В журнале пакетов будут видны и команды, и код входа.":"Сверьте отпечаток ключа перед входом. Найти его можно в настройках SSH удалённого узла."}
+    Para {visible:!client.ftp&&!client.live;text:mode.currentIndex?"В журнале пакетов будут видны и команды, и код входа.":"При первом входе сверьте отпечаток в настройках SSH сервера. Пока схема открыта, этот компьютер узнает тот же ключ автоматически."}
     Column {
         visible:!client.live;enabled:!client.working;width:parent.width;spacing:9
         EndpointField {id:target;label:"Удалённый узел";onValueChanged:allow.checked=false}

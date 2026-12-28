@@ -32,7 +32,14 @@
                 auto what=qs(msg.name()),info=what;
                 if(msg.type==ldp::Hello||msg.type==ldp::Init)info+="   ·   "+number(msg.hold)+" с";
                 if(msg.type==ldp::Mapping||msg.type==ldp::Withdraw||msg.type==ldp::Release)info+="    "+qs(msg.prefix.str());
-                if(msg.type==ldp::Mapping)info+=" → "+number(msg.label)+(msg.label==3?" (PHP)":"");
+                if(msg.type==ldp::Notification){
+                    auto code=msg.status&0x3fffffffU;
+                    info+=QString(msg.status&0x80000000U?" · остановка ":" · предупреждение ")+hexNum(code);
+                    if(code==9)info+=" · истёк срок Hello";
+                    if(code==20)info+=" · истёк срок KeepAlive";
+                    if(code==10)info+=" · завершение сеанса";
+                }
+                if(msg.labelPresent)info+=" → "+number(msg.label)+(msg.label==3?" (PHP)":"");
                 if(!msg.addresses.empty())for(auto ip:msg.addresses)info+="   "+ipText(ip);
                 names<<info;
                 if(full&&rows.size()<12)rows<<ipText(msg.router)+":0    #"+number(msg.id)+"\n"+info;

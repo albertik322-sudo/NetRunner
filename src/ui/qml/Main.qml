@@ -66,7 +66,7 @@ ApplicationWindow {
     function revealInspector(){inspector.home()}
     function revealGoal(item){inspector.reveal(item)}
     property string protocolPage:""
-    readonly property var protocolNames:["nat","hsrp","bgp","tunnel","ospf","rip","eigrp","acl","dhcp","firewall","mpls"]
+    readonly property var protocolNames:["nat","hsrp","bgp","tunnel","ospf","rip","eigrp","acl","dhcp","firewall","mpls","ospf6","acl6"]
     function openDictionary(term=""){knowledge.present(term)}
     function showKnowledge(){
         if(fileSave.visible||fileOpen.visible||report.visible)return
@@ -102,7 +102,14 @@ ApplicationWindow {
     property var probeResult:{let t=heartbeat;return hasProbe?sim.probeStatus():({})}
     property var probeFrom:stage.nodes[sourceProbe]||({})
     property var probeTo:stage.nodes[targetProbe]||({})
-    property bool canProbe:!!probeFrom.ip && !!probeTo.ip && !!probeFrom.power && sourceProbe!==targetProbe
+    property string probeInlet:""
+    property string probeOutlet:""
+    property int probeFamily:0
+    readonly property var probeFamilies:{
+        const r=revision
+        return sim.probeFamilies(sourceProbe,targetProbe,probeInlet,probeOutlet)
+    }
+    readonly property bool canProbe:probeFamilies.length>0
     property bool showComparison:false
     property int sourceProbe:1
     property int targetProbe:6
@@ -132,7 +139,9 @@ ApplicationWindow {
         if(pane!=="planner"&&(sim.planning||sim.plans.options))sim.closePlans()
         if(pane!=="reserve"&&reserve!==undefined){sim.cancelExperiment();if(reserve.readings||reserve.error)reserve=({})}
     }
-    function startExperiment(){
+    property var reserveSettings:({})
+    function startExperiment(settings={}){
+        reserveSettings=settings
         reserve=({});returnRoute=false;probeIndex=0
         stream=false;stage.clearPackets()
         pane="reserve";collapsed=false
@@ -149,27 +158,41 @@ ApplicationWindow {
     }
     function runProbe(){
         if(!stream||!sim.running||simulation||(modal&&modal!=="welcome"))return
-        if(!sim.probe(sourceProbe,targetProbe)){stream=false;return}
-        hasProbe=true
+        if(!sim.probe(sourceProbe,targetProbe,probeInlet,probeFamily,probeOutlet)){stream=false;return}
+        hasProbe=true;probeFamily=sim.probeStatus().family||0
     }
     function toggleProbe(a,b){
         if(stream&&a===sourceProbe&&b===targetProbe){stream=false;return}
         stream=false;sourceProbe=a;targetProbe=b;beginSimulation(false);newTrace();stream=true;runProbe()
     }
-    function sendProbe(a,b,stepByStep,portName=""){
+    function sendProbe(a,b,stepByStep,portName="",family=0,outlet=""){
         incident.eventCode("probe",stepByStep?"step":"live",a)
-        stream=false;hasProbe=false
-        sourceProbe=a;targetProbe=b
+        if(family===6&&hasProbe&&sourceProbe===a&&probeResult.family===6&&probeResult.running){
+            message("Дождитесь ответа на предыдущий ping или продолжите симуляцию.");return
+        }
+        stream=false
         beginSimulation(stepByStep)
         filterWire=0;protocol="";packet=0;newTrace()
-        if(!sim.probe(a,b,portName||""))return
+        if(!sim.probe(a,b,portName||"",family,outlet||""))return
+        sourceProbe=a;targetProbe=b
+        probeInlet=portName||"";probeOutlet=outlet||""
+        probeFamily=sim.probeStatus().family||0
         hasProbe=true;showingFlow=true
         cancelTool();clearPick();pane="guide";collapsed=false
         if(stepByStep)singleStep()
     }
+    function repeatProbe(stepByStep,family=probeFamily){
+        sendProbe(sourceProbe,targetProbe,stepByStep,probeInlet,family,probeOutlet)
+    }
+    function openProbe6(){
+        stream=false
+        const uid=sourceProbe
+        const nic=sim.ipv6Info(uid).ports?.find(p=>p.index===probeResult.egress)?.port||probeOutlet
+        gotoIssue({id:uid,section:"ipv6",port:nic,pointer:{id:uid,section:"ipv6",part:"ping",extra:probeResult.ip||"",text:""}})
+    }
     function startProbeTool(){
         if(tool==="probe"){cancelTool();return}
-        let id=selected&&info.primary&&info.power?selected:0
+        let id=selected&&info.power&&(info.primary||stage.nodes[selected]?.ip6&&Theme.hosts.includes(info.type))?selected:0
         changeTool("probe");stream=false;sourceId=id
     }
     function focusPacket(id){
@@ -307,12 +330,12 @@ ApplicationWindow {
     property var pendingNote: ({})
     property string leftTab: "devices"
     property bool editing: activeFocusItem && (activeFocusItem instanceof TextInput || activeFocusItem instanceof TextEdit)
-    property bool freeKeys:!report.visible&&!knowledge.visible&&!finder.visible&&!modal&&!fileOpen.visible&&!fileSave.visible&&!top.menuOpen
+    property bool freeKeys:!report.visible&&!knowledge.visible&&!finder.visible&&!modal&&!fileOpen.visible&&!fileSave.visible&&!top.menuOpen&&!timeline.optionsOpen
     property bool canEdit: !editing && freeKeys
     property var info: {let rev=revision; return sim.info(selected)}
     property alias board: stage
     property alias journal: timeline
-    Settings {id: settings;category: "Interface";property bool dark: false;property bool motion: true;property bool grid: true;property bool snap: true;property bool leftPan:true;property string resultsData:"{}";property bool welcome:true;property bool showCat:true;property bool dictionary:true;property bool advanced:false;property int uiPercent:100;property bool startFullscreen:false;property bool soundOn:true;property int soundLevel:32}
+    Settings {id: settings;category: "Interface";property bool dark: false;property bool motion: true;property bool grid: true;property bool snap: true;property bool leftPan:true;property string resultsData:"{}";property bool welcome:true;property bool showCat:true;property bool dictionary:true;property bool advanced:false;property int uiPercent:100;property bool startFullscreen:false;property bool soundOn:true;property int soundLevel:32;property int traceCapacity:2000}
     TermBubble {id:termHelp}
     TipBubble {id:shortHelp;graph:stage}
     onModalChanged:termHelp.leave(null)
@@ -344,6 +367,7 @@ ApplicationWindow {
         if(persistentSettings)sim.upgradeScores(settings.resultsData)
         if(persistentSettings){showWelcome=settings.welcome;requestedPercent=Math.max(80,Math.min(160,settings.uiPercent))}
         fullPanel=!persistentSettings?false:settings.advanced
+        if(persistentSettings)sim.setTraceLimit(settings.traceCapacity)
         Theme.definitions=!persistentSettings?true:settings.dictionary
         Theme.dark=!persistentSettings?false:settings.dark
         Theme.motion=!persistentSettings?true:settings.motion
@@ -359,6 +383,7 @@ ApplicationWindow {
     }
     function message(msg,error=false){toast=msg;isError=error;toastTimer.interval=error?8500:3600;toastTimer.restart()}
     function openModal(kind){
+        if(!isError&&toast){toastTimer.stop();toast=""}
         if(kind==="help"){knowledge.present();knowledge.manual=true;return}
         if(kind==="library"){sim.checkpointLesson();sim.readProgress()}
         modal=kind;dialog.open()
@@ -374,14 +399,15 @@ ApplicationWindow {
         if(thenContinue)action=null
     }
     function saveFirst(){closeModal();writeProject(true)}
-    readonly property string captureHelp:filterWire>0?
+    readonly property string captureHelp:(sim.overwritten?"Запись частичная. Начало обмена могло выйти за пределы журнала. ":"")+(filterWire>0?
         "Записать в PCAP все протоколы на кабеле "+filterWire+". Чтобы сохранить всю сеть, снимите фильтр кабеля.":
-        "Записать все протоколы на всех линиях. Один пакет может встретиться на нескольких кабелях. Для записи с одной линии выберите кабель и нажмите «Показать трафик»."
+        "Записать все протоколы на всех линиях. Один пакет может встретиться на нескольких кабелях. Для записи с одной линии выберите кабель и нажмите «Показать трафик».")
     function saveAs(kind,copy=false){
         fileAction=kind
-        fileSave.nameFilters=kind==="pcap"?["Захват Wireshark (*.pcap)"]:(kind==="txt"||kind==="console")?["Текст (*.txt)"]:["Схема NetRunner (*.ntt)"]
-        fileSave.defaultSuffix=kind==="pcap"?"pcap":(kind==="txt"||kind==="console")?"txt":"ntt"
-        fileSave.currentFile=fileSave.currentFolder+"/"+(kind==="console"?(info.name+" - консоль"):kind==="txt"?info.name:kind==="task"?sim.title+" (задание)":sim.title).replace(/[\\/:*?"<>|]/g,"_")+(copy?" — копия":"")+(kind==="pcap"&&filterWire>0?" — кабель "+filterWire:"")+"."+fileSave.defaultSuffix
+        const capture=kind==="pcap"||kind==="shown"
+        fileSave.nameFilters=capture?["Захват Wireshark (*.pcap)"]:(kind==="txt"||kind==="console")?["Текст (*.txt)"]:["Схема NetRunner (*.ntt)"]
+        fileSave.defaultSuffix=capture?"pcap":(kind==="txt"||kind==="console")?"txt":"ntt"
+        fileSave.currentFile=fileSave.currentFolder+"/"+(kind==="console"?(info.name+" - консоль"):kind==="txt"?info.name:kind==="task"?sim.title+" (задание)":sim.title).replace(/[\\/:*?"<>|]/g,"_")+(copy?" — копия":"")+(kind==="shown"?" — выборка":"")+(capture&&filterWire>0?" — кабель "+filterWire:"")+"."+fileSave.defaultSuffix
         fileSave.open()
     }
     function save(){writeProject(false)}
@@ -403,6 +429,41 @@ ApplicationWindow {
     function toSample(){
         showingFlow=false;stream=false;cancelTool();clearPick()
     }
+    // A user-triggered paired experiment. The offer follows the live
+    // addresses. Wait for actual received media before starting iPerf3.
+    property var waitingCall:null
+    property var lastAudioTrial:null
+    function phoneTrial(step){
+        const id=step[3],other=step[4],client=step[5],server=step[6]
+        const peer=sim.info(other),files=sim.info(server),call=sim.stationInfo(id).call||{}
+        if(call.active){message("Разговор ещё идёт. Дождитесь его окончания или завершите вызов.");select(id,"equipment");return}
+        if(!peer.power||!peer.ip||!files.power||!files.ip||!sim.info(client).power||!sim.speedInfo(server).enabled){
+            message("Проверьте питание, IPv4 телефонов и компьютеров и службу iPerf3 на сервере.",true);return
+        }
+        if(sim.speedInfo(client).active||sim.speedInfo(server).active){
+            message("Сейчас идёт передача. Дождитесь завершения замера.");return
+        }
+        if(!sim.configure(id,{op:"station",action:"call",target:peer.ip,seconds:6,buffer:60,adaptive:!!step[7]}))return
+        if(simulation)beginSimulation(false)
+        if(!sim.running)sim.play(true,1)
+        const q=call.quality
+        lastAudioTrial=call.received?{id:id,gaps:q.gaps,late:q.late,buffer:q.buffer,auto:q.adaptive}:null
+        waitingCall={phone:id,peer:peer.ip,client:client,server:server,destination:files.ip}
+        gotoIssue({id:id,section:"equipment",pointer:{id:id,section:"equipment",part:"phone",extra:peer.ip,trial:true,text:""}})
+    }
+    function runTransfer(){
+        const job=waitingCall
+        const phone=sim.stationInfo(job.phone).call
+        if(!phone?.active||phone.target!==job.peer){waitingCall=null;return}
+        if(!phone.talk||phone.received<30)return
+        waitingCall=null
+        const files=sim.info(job.server)
+        if(!files.power||files.ip!==job.destination||!sim.speedInfo(job.server).enabled||
+           sim.speedInfo(job.client).active||sim.speedInfo(job.server).active){
+            message("Звонок идёт, но получатель загрузки изменился или занят. Проверьте сервер.",true);return
+        }
+        sim.configure(job.client,{op:"iperf",action:"start",target:files.ip,udp:true,seconds:3,rate:2000000,dscp:8})
+    }
     function trySample(step){
         if(step.unavailable){message(step.unavailable);return}
         let kind=step[2],id=step[3],data=step[4]
@@ -416,8 +477,15 @@ ApplicationWindow {
         if(kind==="shadow"){stage.pinShadow(id,data);return}
         let d=sim.info(id)
         if(!d.id){message("Объект удалён из этой копии. Кнопка «Сначала» откроет исходную сеть.");return}
+        // Keep the selected device visible on large editable examples.
+        if(d.type&&kind!=="ping"&&kind!=="meter"&&stage.nodes[id]){
+            let spot=Qt.point(stage.panX+d.x*stage.zoom,stage.panY+d.y*stage.zoom)
+            if(stage.overview||!stage.contains(spot))stage.centerDevice(d)
+        }
         if(kind==="cut"){
-            select(id);startExperiment();sim.experiment(id,data,step[5],45);return
+            const setup=Object.assign({from:data,to:step[5],seconds:45,family:0,interval:500},step[6]||{})
+            select(id);startExperiment(setup)
+            sim.experiment(id,setup.from,setup.to,setup.seconds,setup.family,setup.interval);return
         }
         if(kind==="ping"){sendProbe(id,data,false);return}
         if((kind==="services"||kind==="tools"||kind==="snmp")&&data){
@@ -428,16 +496,37 @@ ApplicationWindow {
             gotoIssue({id:id,section:"ipv6",port:step[5]||"",pointer:{id:id,section:"ipv6",part:data||"address",text:""}})
             return
         }
-        if((kind==="ospf"||kind==="bgp"||kind==="tunnel")&&data){
-            gotoIssue({id:id,section:"protocols",protocol:kind,pointer:{id:id,section:"protocols",part:data,text:""}})
+        if(kind==="acl"&&data){
+            gotoIssue({id:id,section:"protocols",protocol:"acl",port:step[5]||"",acl:step[6]||"",pointer:{id:id,section:"protocols",part:data,text:""}})
+            return
+        }
+        if(kind==="acl6"){
+            gotoIssue({id:id,section:"protocols",protocol:"acl6",port:step[5]||"",pointer:{id:id,section:"protocols",part:data||"rules",text:""}})
+            return
+        }
+        if(kind==="ospf6"){
+            gotoIssue({id:id,section:"protocols",protocol:"ospf6",port:step[5]||"",pointer:{id:id,section:"protocols",part:data||"neighbors",text:""}})
+            return
+        }
+        if((kind==="ospf"||kind==="rip"||kind==="eigrp"||kind==="bgp"||kind==="tunnel")&&data){
+            gotoIssue({id:id,section:"protocols",protocol:kind,pointer:{id:id,section:"protocols",part:data,text:"",extra:step[5]||""}})
             return
         }
         if(kind==="mpls"){
             gotoIssue({id:id,section:"protocols",protocol:"mpls",pointer:{id:id,section:"protocols",part:data||"vrf",text:""}})
             return
         }
+        if(kind==="nat"&&data){
+            gotoIssue({id:id,section:"protocols",protocol:"nat",pointer:{id:id,section:"protocols",part:data,text:""}})
+            return
+        }
         if(kind==="firewall"){
             gotoIssue({id:id,section:"protocols",protocol:"firewall",pointer:{id:id,section:"protocols",part:data||"zones",text:""}})
+            return
+        }
+        if(kind==="callLoad"){phoneTrial(step);return}
+        if(kind==="wire"&&(data==="qos"||data==="transit")){
+            gotoIssue({id:id,section:"wire",pointer:{id:id,section:"wire",part:data,text:""}})
             return
         }
         if(kind==="equipment"){
@@ -462,7 +551,10 @@ ApplicationWindow {
             if(!sim.running)sim.play(true,1)
             sim.browse(id,data)
         }
-        if(kind==="cli"&&data)sim.execute(id,"enable\n"+data)
+        if(kind==="cli"&&data){
+            let ios=d.type==="switch"||Theme.routing(d.type)
+            sim.execute(id,(ios&&sim.prompt(id).trim().endsWith(">")?"enable\n":"")+data)
+        }
         if(kind==="radio")stage.showCoverage=true
     }
     function showPeripherals(){showPalette(true);leftTab="devices";Qt.callLater(palettePanel.showMore)}
@@ -494,17 +586,11 @@ ApplicationWindow {
             }
             if(!sourceId){sourceId=id;sourcePort=anchorPort;return}
             if(sourceId===id){sourceId=0;return}
-            let origin=stage.nodes[sourceId]
-            if(!d.ip||!origin.ip){
-                if(!d.ip6||!origin.ip6){message("На обоих устройствах должна быть включена одна версия IP.",true);return}
-                let sender=sourceId
-                cancelTool()
-                gotoIssue({id:sender,section:"ipv6",pointer:{id:sender,section:"ipv6",part:"ping",extra:d.ip6,text:""}})
-                sim.configure(sender,{op:"ipv6",action:"ping",index:origin.nic6||0,target:d.ip6})
-                if(simulation)message("Пакет готов. Нажмите «Шаг» или запустите симуляцию.")
-                return
+            const origin=stage.nodes[sourceId]
+            if(!origin||(!(d.ip&&origin.ip)&&!(d.ip6&&origin.ip6))){
+                message("На обоих устройствах должна быть включена одна версия IP.",true);return
             }
-            sendProbe(sourceId,id,simulation,anchorPort);return
+            sendProbe(sourceId,id,simulation,anchorPort,0,sourcePort);return
         }
         if(tool==="cable"){
             if(!sourceId){sourceId=id;sourcePort=anchorPort;return}
@@ -566,6 +652,7 @@ ApplicationWindow {
     }
     function beginSimulation(on){
         if(on)stream=false
+        sim.setTraceMask({})
         simulation=on;sim.paced=on;sim.play(!on,1)
         pinned=0;stage.clearPackets()
         if(!on){packet=0;filterWire=0;protocol=""}
@@ -584,6 +671,7 @@ ApplicationWindow {
         if(!simulation)beginSimulation(true)
         focusPacket(id);sim.inspectPacket(id);packet=id;openModal("packet")
     }
+    function followPacket(id,wire){timeline.follow(id,wire)}
     function switchPacket(id){if(id&&sim.hop(id).serial){focusPacket(id);sim.inspectPacket(id);packet=id}}
     function diagnose(){incident.eventCode("diagnose","network",0);study.pointer={};problems=sim.diagnose();pane="issues";collapsed=false;cancelTool()}
     function advanceLab(){
@@ -612,6 +700,7 @@ ApplicationWindow {
         if(d && (stage.sparse||!stage.contains(Qt.point(stage.panX+d.x*stage.zoom,stage.panY+d.y*stage.zoom))))stage.centerDevice(d)
     }
     function toggleTheme(){Theme.dark=!Theme.dark;if(persistentSettings)settings.dark=Theme.dark}
+    function rememberTrace(){if(persistentSettings)settings.traceCapacity=sim.traceLimit}
     function remember(){if(persistentSettings){settings.advanced=fullPanel;settings.grid=stage.grid;settings.snap=stage.snap;settings.leftPan=stage.leftPan;settings.dictionary=Theme.definitions;settings.motion=Theme.motion}}
     function quit(){allowClose=true;sim.discardRecovery();win.close()}
     onClosing: function(event){if(!allowClose&&report.visible){event.accepted=false;report.requestClose();return}if(!allowClose&&persistentSettings&&!sim.safeToLeave()){event.accepted=false;action=()=>quit();openModal("confirm")}else if(persistentSettings)sim.discardRecovery()}
@@ -626,14 +715,20 @@ ApplicationWindow {
             if(win.pane!=="reserve")return
             win.reserve=data;win.returnRoute=false
             let i=(data.readings||[]).findIndex(r=>r.phase===1&&r.ok)
-            win.probeIndex=i<0?6:i
+            const before=data.stats?.[0]?.sent||0,setup=win.reserveSettings
+            const focus=before+Math.round((setup.focusMs||0)/(data.sampleMs||500))
+            if(setup.focusMs&&setup.from===data.from&&setup.to===data.to&&data.readings?.[focus]?.phase===1)i=focus
+            win.probeIndex=i<0?before:i
         }
         function onEdited(){if(win.pane==="reserve")win.reserve=({});win.results=[];if(win.pane==="issues")win.problems=sim.diagnose()}
-        function onTick(){win.heartbeat++}
+        function onTick(){win.heartbeat++;if(win.waitingCall)win.runTransfer()}
         function onFrame(wire,dir,proto,serial){stage.fly(wire,dir,proto,serial)}
         function onPlayback(){if(sim.running&&win.pinned){win.pinned=0;stage.clearPackets()}}
         function onTraffic(){if(!sim.count)win.newTrace()}
         function onReset(){
+            toastTimer.stop();win.toast=""
+            win.probeInlet="";win.probeOutlet="";win.probeFamily=0
+            win.waitingCall=null;win.lastAudioTrial=null
             if(win.modal==="success")win.closeModal()
             win.practiceStep=0;win.practiceTopic=""
             tutor.reset();win.cancelTool();win.clearPick();win.results=[];win.problems=[];win.packet=0;win.filterWire=0;win.protocol=""
@@ -655,6 +750,7 @@ ApplicationWindow {
         onAccepted: {
             if(win.fileAction==="console")sim.exportOutput(selectedFile,win.selected)
             else if(win.fileAction==="task")sim.exportTask(selectedFile)
+            else if(win.fileAction==="shown")sim.exportShown(selectedFile)
             else if(win.fileAction==="pcap"||win.fileAction==="txt")sim.exportFile(selectedFile,win.fileAction==="txt"?win.selected:0,win.filterWire)
             else if(sim.save(selectedFile)){
                 if(win.fileAction==="before")win.proceed()
@@ -752,8 +848,20 @@ ApplicationWindow {
                 Txt {small:true;muted:true;text:"Кадров: "+sim.count}
                 Glyph {symbol:"clock";size:16;ink:Theme.sub}
                 Txt {Layout.leftMargin:-10;text:sim.seconds.toFixed(2)+" с";small:true;mono:true;Layout.minimumWidth:76}
-                Rectangle {width:8;height:8;radius:4;color:sim.running?Theme.green:Theme.amber}
-                Txt {Layout.leftMargin:-10;small:true;color:sim.running?Theme.green:Theme.amber;text:sim.running?(win.simulation?"Воспроизведение":"Реальное время"):"На паузе";strong:true}
+                Rectangle {width:8;height:8;radius:4;color:clockState.color}
+                Txt {
+                    id:clockState
+                    Layout.leftMargin:-10;small:true;strong:true
+                    color:sim.running&&!sim.catchingUp?Theme.green:Theme.amber
+                    text:!sim.running?"На паузе":win.simulation?"Воспроизведение":sim.catchingUp?"Пик нагрузки":"Реальное время"
+                    readonly property bool hovered:clockHover.hovered
+                    readonly property string help:sim.catchingUp
+                        ?"Много пакетов одновременно. Время на схеме идёт медленнее. Порядок событий и задержки в сети сохраняются."
+                        :"Часы показывают время на схеме. Можно изменить скорость, поставить на паузу или разобрать передачу по шагам."
+                    onHoveredChanged:Theme.explainHover(clockState,help)
+                    onHelpChanged:if(hovered)Theme.explainHover(clockState,help)
+                    HoverHandler {id:clockHover;blocking:false}
+                }
             }
         }
         Item {
@@ -766,10 +874,13 @@ ApplicationWindow {
     Dialogs {id:dialog;app:win}
     Timer {id:toastTimer;onTriggered:win.toast=""}
     Rectangle {
-        parent:Overlay.overlay;z:10001
+        parent:Overlay.overlay;z:10001;objectName:"workspaceNotice"
+        readonly property bool onBoard:!win.modal&&!knowledge.visible&&!report.visible&&stage.width>340&&stage.height>200
+        readonly property real room:onBoard?stage.width*workspace.scale:parent.width
         visible:win.toast!=="";color:win.isError?"#902c22":Theme.navy;radius:6
-        anchors.horizontalCenter:parent.horizontalCenter;anchors.bottom:parent.bottom;anchors.bottomMargin:44
-        width:Math.min(620,toastLabel.implicitWidth+78);height:Math.max(46,toastLabel.height+24)
+        x:Math.round((onBoard?stage.x*workspace.scale:0)+(room-width)/2)
+        y:Math.round(Math.max(8,(onBoard?(stage.y+stage.height-64)*workspace.scale:parent.height-44)-height))
+        width:Math.max(90,Math.min(620,room-24,toastLabel.implicitWidth+78));height:Math.max(46,toastLabel.height+24)
         Glyph {symbol:win.isError?"warning":"info";ink:"white";anchors.left:parent.left;anchors.leftMargin:12;anchors.verticalCenter:parent.verticalCenter}
         Txt {id:toastLabel;color:"white";font.pixelSize:13;text:win.toast;wrapMode:Text.Wrap;anchors.left:parent.left;anchors.leftMargin:40;anchors.right:parent.right;anchors.rightMargin:36;anchors.verticalCenter:parent.verticalCenter}
         Btn {compact:true;inverse:true;symbol:"x";help:"Закрыть";anchors.right:parent.right;anchors.verticalCenter:parent.verticalCenter;onClicked:win.toast=""}

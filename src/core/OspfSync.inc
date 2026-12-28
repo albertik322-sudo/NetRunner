@@ -36,11 +36,11 @@ void Router::ospfSummary(NeighborKey key){
 }
 void Router::ospfDescription(NeighborKey key,bool initial){
     auto& nb=neighbors.at(key);int i=key.first;
-    Bytes b(8);wr16(b.data(),1500);b[2]=stubAreas.count(ospfPorts.at(i).area)?0:2;
+    Bytes b(8);wr16(b.data(),uint16_t(ipMtu(i)));b[2]=ospfOptions(ospfPorts.at(i).area);
     wr32(b.data()+4,nb.sequence);
     if(initial)b[3]=7;
     else{
-        while(nb.cursor<nb.summary.size()&&b.size()+20<=bodyLimit){
+        while(nb.cursor<nb.summary.size()&&b.size()+20<=ipMtu(i)-44){
             auto& header=nb.summary[nb.cursor++];
             b.insert(b.end(),header.begin(),header.end());
         }
@@ -52,11 +52,18 @@ void Router::ospfDescription(NeighborKey key,bool initial){
 }
 void Router::ospfReceiveDd(NeighborKey key,const Bytes& b){
     auto& nb=neighbors.at(key);int i=key.first;
-    if(b.size()<8||(b.size()-8)%20||rd16(b.data())>1500||(b[3]&~7)||!nb.twoWay())return;
+    if(b.size()<8||(b.size()-8)%20||(b[3]&~7)||!nb.twoWay())return;
+    nb.peerMtu=rd16(b.data());
+    if(nb.peerMtu>ipMtu(i)){ // RFC 2328, 10.6
+        ++ospfStats.mtuRejects;
+        decision="OSPF · сосед "+nb.address.str()+" указал MTU "+std::to_string(nb.peerMtu)+
+            ". На порту "+ports[i]->name+" допустимо "+std::to_string(ipMtu(i))+" байт. Согласуйте MTU у обоих соседей.";
+        return;
+    }
     if(nb.state==State::TwoWay)ospfAdjacencies(i);
     if(nb.state<State::ExStart)return;
     const auto area=ospfPorts.at(i).area;
-    if(bool(b[2]&2)==bool(stubAreas.count(area)))return;
+    if(bool(b[2]&2)!=type5Area(area))return;
     if(nb.receivedDd==b){
         if(!nb.master&&!nb.lastDd.empty())ospfSend(i,2,nb.lastDd,nb.address);
         return;
@@ -75,7 +82,7 @@ void Router::ospfReceiveDd(NeighborKey key,const Bytes& b){
     nb.receivedDd=b;
     for(size_t off=8;off<b.size();off+=20){
         auto h=b.data()+off;
-        if(!supported(h[3])||(stubAreas.count(area)&&h[3]==5)||!rd32(h+8)||rd16(h+18)<24||rd16(h+18)>bodyLimit-4){
+        if(!acceptsLsa(area,h[3])||!rd32(h+8)||rd16(h+18)<24||rd16(h+18)>bodyLimit-4){
             ospfTransition(key,State::ExStart);return;
         }
         auto k=lsaKey(area,h);auto local=database.find(k);
@@ -98,7 +105,7 @@ void Router::ospfRequests(NeighborKey key){
     if(nb.requests.empty()){ospfTransition(key,State::Full);return;}
     Bytes b;
     for(auto& [k,_]:nb.requests){
-        auto pos=b.size();if(pos+12>bodyLimit)break;
+        auto pos=b.size();if(pos+12>ipMtu(key.first)-44)break;
         b.resize(pos+12);auto p=b.data()+pos;
         wr32(p,std::get<1>(k));wr32(p+4,std::get<3>(k));wr32(p+8,std::get<2>(k));
     }

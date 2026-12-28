@@ -7,6 +7,7 @@
 #include "Frame.h"
 #include "Udp.h"
 #include "Engine.h"
+#include "LinkPhysics.h"
 #include <map>
 #include <vector>
 #include <optional>
@@ -24,6 +25,71 @@ constexpr uint8_t DHCP_ACK      = 5;
 constexpr uint8_t DHCP_NAK      = 6;
 constexpr uint8_t DHCP_RELEASE  = 7;
 constexpr uint8_t DHCP_INFORM   = 8;
+
+// RFC 3442. A route is sent as prefix length, significant destination
+// octets, then a four-octet next hop. The default route has no destination
+// octets. A zero next hop means ARP for the destination on this link.
+struct DhcpRoute {
+    Ipv4 network;
+    int bits=0;
+    Ipv4 gateway;
+    bool operator==(const DhcpRoute& rhs)const{
+        return network==rhs.network&&bits==rhs.bits&&gateway==rhs.gateway;
+    }
+    bool matches(Ipv4 dst)const{return (dst.v&maskBits(bits))==network.v;}
+    bool reachable(Ipv4 client,Ipv4 mask)const{
+        return !gateway.v||(gateway!=client&&gateway.v<0xe0000000U&&gateway.octet(0)!=127&&gateway.octet(0)&&
+            ((client.v^gateway.v)&mask.v)==0&&(gateway.v&~mask.v)&&((gateway.v|mask.v)!=0xffffffffu));
+    }
+    std::string str()const{return network.str()+"/"+std::to_string(bits)+" "+gateway.str();}
+    using List=std::vector<DhcpRoute>;
+    static constexpr size_t limit=64;
+    static std::vector<uint8_t> encode(const List& routes){
+        std::vector<uint8_t> data;
+        if(routes.size()>limit)return {};
+        for(auto& row:routes){
+            if(row.bits<0||row.bits>32||(row.network.v&~maskBits(row.bits)))return {};
+            data.push_back(uint8_t(row.bits));
+            for(int j=0;j<(row.bits+7)/8;++j)data.push_back(row.network.octet(j));
+            for(int j=0;j<4;++j)data.push_back(row.gateway.octet(j));
+        }
+        return data;
+    }
+    static std::string hex(const List& rows){
+        std::string output;
+        const char* digits="0123456789abcdef";
+        for(uint8_t b:encode(rows)){output+=digits[b>>4];output+=digits[b&15];}
+        return output;
+    }
+    static std::optional<List> unhex(const std::string& input){
+        if(input.size()>limit*27)return {};
+        std::vector<uint8_t> data;
+        int half=-1;
+        for(char c:input){
+            if(c=='.'&&half==-1)continue;
+            int n=(c>='0'&&c<='9')?c-'0':(c>='a'&&c<='f')?c-'a'+10:(c>='A'&&c<='F')?c-'A'+10:-1;
+            if(n<0)return {};
+            if(half<0)half=n;
+            else{data.push_back(uint8_t((half<<4)|n));half=-1;}
+        }
+        if(half!=-1)return {};
+        return decode(data);
+    }
+    static std::optional<List> decode(const std::vector<uint8_t>& data){
+        if(data.empty()||data.size()>limit*9)return {};
+        List list;
+        for(size_t i=0;i<data.size();){
+            int bits=data[i++];
+            size_t n=(bits+7)/8;
+            if(bits>32||data.size()-i<n+4||list.size()>=limit)return {};
+            uint32_t dst=0;
+            for(size_t j=0;j<n;++j)dst|=uint32_t(data[i++])<<(24-8*j);
+            list.push_back({Ipv4(dst&maskBits(bits)),bits,Ipv4(rd32(data.data()+i))});
+            i+=4;
+        }
+        return list;
+    }
+};
 
 // фиксированная часть BOOTP/DHCP-пакета — 236 байт + magic cookie + опции
 struct DhcpPkt {
@@ -45,15 +111,53 @@ struct DhcpPkt {
     static constexpr size_t FIXED_LEN = 236;
     static constexpr uint8_t MAGIC[4] = {99, 130, 83, 99}; // RFC 1497 cookie
 
+    const std::vector<uint8_t>* option(uint8_t code)const{
+        for(auto& item:options)if(item.first==code)return &item.second;
+        return nullptr;
+    }
+    // RFC 3396: a descriptor may cross the 255-octet boundary. Join
+    // all occurrences before decoding, including nonadjacent ones.
+    std::optional<DhcpRoute::List> routes()const{
+        std::vector<uint8_t> data;
+        for(auto& [code,part]:options)if(code==121){
+            if(data.size()+part.size()>DhcpRoute::limit*9)return {};
+            data.insert(data.end(),part.begin(),part.end());
+        }
+        return DhcpRoute::decode(data);
+    }
+    void addRoutes(const std::vector<uint8_t>& data){
+        for(size_t i=0;i<data.size();i+=255)
+            addOpt(121,{data.begin()+i,data.begin()+std::min(data.size(),i+255)});
+    }
+    bool asksFor(uint8_t code)const{
+        for(auto& [item,requested]:options)if(item==55&&
+            std::find(requested.begin(),requested.end(),code)!=requested.end())return true;
+        return false;
+    }
+    void removeOption(uint8_t code){
+        options.erase(std::remove_if(options.begin(),options.end(),[&](const auto& o){return o.first==code;}),options.end());
+    }
+    std::vector<uint8_t> ethernetId()const{
+        std::vector<uint8_t> id(7);id[0]=1;
+        std::copy(chaddr.b.begin(),chaddr.b.end(),id.begin()+1);return id;
+    }
+    static bool validRelay(const uint8_t* p,size_t n){
+        if(!n)return false;
+        while(n){
+            if(n<2||p[1]>n-2)return false;
+            auto size=2+p[1];p+=size;n-=size;
+        }
+        return true;
+    }
     std::optional<std::vector<uint8_t>> opt(uint8_t code) const {
         for (auto& [c, d] : options) if (c == code && (code == 53 || d.size()>=4)) return d;
         return std::nullopt;
     }
     uint8_t msgType() const {
         auto o = opt(53);
-        return o && !o->empty() ? (*o)[0] : 0;
+        return o&&o->size()==1?(*o)[0]:0;
     }
-    void addOpt(uint8_t code, std::vector<uint8_t> data) { options.push_back({code, data}); }
+    void addOpt(uint8_t code, std::vector<uint8_t> data) { options.emplace_back(code,std::move(data)); }
     std::optional<uint32_t> number(uint8_t code) const {
         for(auto& [key,bytes]:options)
             if(key==code&&bytes.size()==4)return rd32(bytes.data());
@@ -83,6 +187,7 @@ struct DhcpPkt {
         std::copy_n(chaddr.b.begin(), 6, &out[28]);
         std::copy_n(MAGIC, 4, &out[FIXED_LEN]);
         for (auto& [code, data] : options) {
+            if(data.size()>255||!code||code==255){out.clear();return;}
             out.push_back(code);
             out.push_back(uint8_t(data.size()));
             out.insert(out.end(), data.begin(), data.end());
@@ -95,7 +200,7 @@ struct DhcpPkt {
     }
 
     static std::optional<DhcpPkt> parse(const uint8_t* p, size_t len) {
-        if (len < FIXED_LEN + 4||p[1]!=1||p[2]!=6) return std::nullopt;
+        if (!p||len < FIXED_LEN + 4||(p[0]!=1&&p[0]!=2)||p[1]!=1||p[2]!=6) return std::nullopt;
         DhcpPkt d;
         d.op = p[0]; d.htype = p[1]; d.hlen = p[2]; d.hops = p[3];
         d.xid = rd32(p + 4);
@@ -110,15 +215,27 @@ struct DhcpPkt {
         size_t i = FIXED_LEN + 4;
         while (i < len) {
             uint8_t code = p[i++];
-            if (code == 255) break;
+            if (code == 255) return d.msgType()?std::optional<DhcpPkt>(std::move(d)):std::nullopt;
             if (code == 0) continue;
             if (i >= len) return std::nullopt;
             uint8_t ln = p[i++];
             if (i + ln > len) return std::nullopt;
+            if(d.options.size()>=256)return {};
+            // This Ethernet profile handles fixed-size critical options once.
+            // Avoid interpreting a short or repeated identifier as "missing".
+            switch(code){
+            case 53:if(ln!=1||d.option(code))return {};break;
+            case 1:case 50:case 51:case 54:case 58:case 59:
+                if(ln!=4||d.option(code))return {};
+                break;
+            case 3:case 6:if(!ln||ln%4)return {};break;
+            case 61:if(ln<2||d.option(code))return {};break;
+            case 82:if(d.option(code)||!validRelay(p+i,ln))return {};break;
+            }
             d.options.push_back({code, {p + i, p + i + ln}});
             i += ln;
         }
-        return d;
+        return {}; // END is required even if there is no BOOTP padding.
     }
 };
 
@@ -128,7 +245,9 @@ struct DhcpServer {
     Ipv4 poolStart, poolEnd;
     std::vector<std::pair<Ipv4,Ipv4>> excluded;
     Ipv4 serverIp, mask, gateway, dns;
+    DhcpRoute::List routes;
     int prefixLen = 24;
+    bool trustCircuit=false;
     Ns leaseTime = 24 * 3600 * SEC;  // сутки по умолчанию
     struct Lease {
         Ipv4 ip;
@@ -159,6 +278,7 @@ struct DhcpServer {
         std::vector<Range> reserved=excluded,available;
         auto reserve=[&](Ipv4 ip){if(ip.v)reserved.emplace_back(ip,ip);};
         reserve(serverIp);reserve(gateway);
+        for(const auto& r:routes)reserve(r.gateway);
         if(!reservationsOnly){
             for(auto& item:leases)if(item.second.expiresAt>now)reserve(item.second.ip);
             for(auto& [ip,end]:conflicts)if(end>now)reserve(Ipv4(ip));
@@ -181,13 +301,16 @@ struct DhcpServer {
     }
     bool reserved(Ipv4 ip)const{
         if(!ip.v||ip<poolStart||poolEnd<ip||ip==serverIp||ip==gateway||conflicts.count(ip.v))return true;
+        for(const auto& r:routes)if(ip==r.gateway)return true;
         for(auto range:excluded)if(!(ip<range.first)&&!(range.second<ip))return true;
         return false;
     }
-    std::optional<DhcpPkt> handle(const DhcpPkt& req,Ns now){
+    std::optional<DhcpPkt> handle(const DhcpPkt& req,Ns now,bool trustedInterface=false){
         if(req.op!=1||req.htype!=1||req.hlen!=6||req.chaddr.isZero()||req.chaddr.isMulticast()||
            !serverIp.v||!poolStart.v||poolEnd<poolStart)return {};
         uint8_t mt=req.msgType();
+        if(auto id=req.option(61);id&&*id!=req.ethernetId())return {};
+        if(req.option(82)&&!req.giaddr.v&&!trustedInterface&&!trustCircuit)return {};
         if(mt!=DHCP_DISCOVER&&mt!=DHCP_REQUEST&&mt!=DHCP_DECLINE&&mt!=DHCP_RELEASE&&mt!=DHCP_INFORM)return {};
         expire(now);
         auto it=leases.find(req.chaddr);
@@ -254,6 +377,8 @@ struct DhcpServer {
         r.flags = req.flags;
         r.addOpt(53, {type});
         r.addOptIp(54, serverIp);   // server identifier
+        if(auto id=req.option(61))r.addOpt(61,*id); // RFC 6842
+        if(type==DHCP_NAK&&req.giaddr.v)r.flags|=0x8000;
         if (type == DHCP_OFFER || type == DHCP_ACK) {
             if(req.msgType()!=DHCP_INFORM){
                 uint32_t seconds=uint32_t(leaseTime/SEC);
@@ -264,171 +389,234 @@ struct DhcpServer {
                 }
             }
             r.addOptIp(1, mask);      // subnet mask
-            if (!gateway.isZero()) r.addOptIp(3, gateway);  // router
+            // With a classless list the default, if desired, belongs in
+            // that list. Legacy clients still receive the Router option.
+            if(!routes.empty()&&req.asksFor(121))r.addRoutes(DhcpRoute::encode(routes));
+            else if(!gateway.isZero())r.addOptIp(3,gateway);
             if (!dns.isZero()) r.addOptIp(6, dns);          // dns
         }
+        if(auto relay=req.option(82))r.addOpt(82,*relay); // RFC 3046: echo the entire opaque value last.
         return r;
     }
 };
 
 // ---------------- DHCP-клиент (для хоста) ----------------
-// автомат: init-reboot -> selecting -> requesting -> bound -> renewing
+// SELECTING starts immediately when the user requests an address. Only
+// simulated time drives retry jitter, DAD, and the lifetime of the lease.
 struct DhcpClient {
-    enum class State { Idle, Selecting, Requesting, Probing, Bound, Renewing, Rebinding, Declined };
-    State state = State::Idle;
-    uint32_t xid = 0;
-    Ipv4 offered, serverId;
-    Ns leaseExpiry = 0, t1 = 0, t2 = 0;
-    Ns startedAt = 0, retryAt=0;
-    int attempts = 0;
-    int probes = 0;
+    enum class State { Idle, Selecting, Requesting, Probing, Bound, Renewing, Rebinding, Declined, Rebooting };
+    State state=State::Idle;
+    uint32_t xid=0;
+    Ipv4 offered,serverId,remembered;
+    Ns leaseExpiry=0,t1=0,t2=0,rememberUntil=0,defendUntil=0;
+    Ns startedAt=0,retryAt=0,requestedAt=0;
+    uint16_t discoverySecs=0;
+    int attempts=0,probes=0;
     Ipv4 pendingMask,pendingGateway,pendingDns;
-    std::function<void(Ipv4)> probe;
-    std::function<void(Ipv4)> conflict;
-    // коллбэки в хост
-    std::function<void(const DhcpPkt&)> send;             // отправить broadcast
-    std::function<void(Ipv4 ip, Ipv4 mask, int prefix, Ipv4 gw, Ipv4 dns)> applyConfig;
+    DhcpRoute::List routes;
+    std::function<bool(Ipv4,int)> acceptable;
+    std::function<void(Ipv4)> probe,conflict;
+    std::function<void(Ipv4,bool)> announce;
+    std::function<void(const DhcpPkt&)> send;
+    std::function<void(Ipv4 ip,Ipv4 mask,int prefix,Ipv4 gw,Ipv4 dns)> applyConfig;
     std::function<Ns()> now;
-    std::function<void(Ns delay)> reschedule;             // перепланировать тик
-    int prefixLen = 24;
-    Mac chaddr;                 // MAC клиента — обязателен в каждом пакете (RFC 2131)
+    std::function<void(Ns delay)> reschedule;
+    int prefixLen=24;
+    Mac chaddr;
 
-    void start() {
-        state = State::Selecting;
-        xid=uint32_t((now?now():1)^0x12345678)^(xid+1);
-        for(auto octet:chaddr.b)xid=(xid^octet)*16777619u;
-        leaseExpiry=t1=t2=0;
-        offered=serverId=Ipv4();
-        attempts = 0;
-        sendDiscover();
+    Ns time()const{return now?now():0;}
+    bool usable()const{
+        return (state==State::Bound||state==State::Renewing||state==State::Rebinding)&&leaseExpiry>time();
     }
-
-    void sendDiscover() {
-        DhcpPkt d;
-        d.op = 1; d.xid = xid;
-        d.chaddr = chaddr;
-        d.flags = 0x8000; // broadcast — мы ещё без адреса
-        d.addOpt(53, {DHCP_DISCOVER});
-        d.addOpt(55, {1, 3, 6, 51, 58, 59}); // parameter request list: mask, router, dns, lease
-        if(attempts<16)++attempts;
-        if (send) send(d);
-        // Keep retrying after classic STP forwarding delay or a late DHCP
-        // server startup. Short initial cadence, then back off to 64 seconds.
-        scheduleRetry((4LL << std::clamp(attempts-8,0,4)) * SEC);
+    void scheduleRetry(Ns delay){
+        auto t=time();
+        if(leaseExpiry>t)delay=std::min(delay,leaseExpiry-t);
+        delay=std::max(Ns(1),delay);
+        retryAt=t+delay;
+        if(reschedule)reschedule(delay);
     }
-
-    void handle(const DhcpPkt& pkt, Mac myMac) {
-        if(pkt.op!=2||pkt.chaddr!=myMac||pkt.xid!=xid)return;
-        uint8_t mt = pkt.msgType();
-        Ns t = now ? now() : 0;
-        if (mt == DHCP_OFFER && state == State::Selecting) {
-            auto identifier=pkt.opt(54);if(!identifier||pkt.yiaddr.isZero()||!rd32(identifier->data())||pkt.yiaddr.v>=0xe0000000u)return;
-            offered=pkt.yiaddr;serverId=Ipv4(rd32(identifier->data()));
-            state = State::Requesting;
-            DhcpPkt r;
-            r.op = 1; r.xid = xid;
-            r.chaddr = chaddr;
-            r.flags = 0x8000;
-            r.addOpt(53, {DHCP_REQUEST});
-            r.addOptIp(50, offered);
-            r.addOptIp(54, serverId);
-            if (send) send(r);
-            scheduleRetry(4 * SEC);
-        } else if (mt == DHCP_ACK && (state == State::Requesting || state==State::Renewing || state==State::Rebinding)) {
-            auto id=pkt.opt(54);if(!id||pkt.yiaddr.isZero()||pkt.yiaddr!=offered)return;
-            if(state!=State::Rebinding&&rd32(id->data())!=serverId.v)return;
-            serverId=Ipv4(rd32(id->data()));
-            // извлекаем параметры
-            Ipv4 mask(0xffffff00), gw, dns;
-            int prefix = 24;
-            Ns lease = 24 * 3600 * SEC;
-            if (auto o = pkt.opt(1)) {
-                mask = Ipv4(rd32(o->data()));
-                prefix = 0; uint32_t m = mask.v;
-                while (m & 0x80000000u) { prefix++; m <<= 1; }
-            }
-            if (auto o = pkt.opt(3)) gw = Ipv4(rd32(o->data()));
-            if (auto o = pkt.opt(6)) dns = Ipv4(rd32(o->data()));
-            if (auto o = pkt.opt(51)) lease = Ns(rd32(o->data())) * SEC;
-            if(lease<SEC||prefix==0||prefix>30||mask.v!=maskBits(prefix)||
-               (pkt.yiaddr.v&~mask.v)==0||isDirectedBroadcast(pkt.yiaddr,pkt.yiaddr,prefix))return;
-            leaseExpiry=t+lease;
-            auto renew=Ns(pkt.number(58).value_or(0))*SEC;
-            auto rebind=Ns(pkt.number(59).value_or(0))*SEC;
-            if(!renew)renew=lease/2;
-            if(!rebind)rebind=lease/8*7;
-            if(renew>=rebind||rebind>=lease){renew=lease/2;rebind=lease/8*7;}
-            t1=t+renew;t2=t+rebind;
-            prefixLen=prefix;pendingMask=mask;pendingGateway=gw;pendingDns=dns;
-            if(state==State::Requesting&&probe){
-                // Time-compressed ARP probes for the virtual LAN. Never use
-                // the address as a source until the probe window closes.
-                state=State::Probing;probes=1;probe(offered);scheduleRetry(20*MS);
-            }else bindLease();
-        }else if(mt==DHCP_NAK&&(state==State::Renewing||state==State::Rebinding||state==State::Requesting)){
-            if(auto id=pkt.opt(54);id&&state!=State::Rebinding&&rd32(id->data())!=serverId.v)return;
-            if(applyConfig)applyConfig(Ipv4(),Ipv4(),0,Ipv4(),Ipv4());
-            start();
+    void transaction(){
+        startedAt=time();attempts=0;
+        uint64_t seed=startedAt^(uint64_t(xid)<<16);
+        for(auto octet:chaddr.b)seed=(seed^octet)*16777619u;
+        xid=uint32_t(phy::mix(seed));
+    }
+    Ns jitter(int round,Ns range)const{
+        return phy::mix((uint64_t(xid)<<32)^(uint64_t(state)<<24)^uint32_t(round))%(range+1);
+    }
+    uint16_t elapsed()const{
+        return uint16_t(std::min<Ns>(65535,(time()-startedAt)/SEC));
+    }
+    DhcpPkt message(uint8_t kind)const{
+        DhcpPkt pkt;pkt.xid=xid;pkt.chaddr=chaddr;
+        pkt.addOpt(53,{kind});pkt.addOpt(61,pkt.ethernetId());
+        if(kind==DHCP_DISCOVER||kind==DHCP_REQUEST){
+            pkt.addOpt(55,{1,121,3,6,51,58,59}); // RFC 3442 requires 121 before 3
+            pkt.addOpt(57,{5,220});              // maximum message size 1500
         }
+        return pkt;
     }
-
-    void bindLease(){
+    void disconnect(){
+        if(usable()){remembered=offered;rememberUntil=leaseExpiry;}
+        state=State::Idle;leaseExpiry=t1=t2=retryAt=0;
+    }
+    void start(bool reconnect=false){
+        state=State::Selecting;
+        transaction();
+        leaseExpiry=t1=t2=defendUntil=0;
+        offered=serverId=Ipv4();probes=0;routes.clear();
+        if(reconnect&&remembered.v&&rememberUntil>time()){
+            state=State::Rebooting;offered=remembered;
+        }
+        remembered={};rememberUntil=0;
+        solicit();
+    }
+    void solicit(){
+        bool discover=state==State::Selecting;
+        auto d=message(discover?DHCP_DISCOVER:DHCP_REQUEST);
+        d.flags=0x8000;
+        if(discover)discoverySecs=elapsed();
+        d.secs=state==State::Rebooting?elapsed():discoverySecs;
+        if(!discover){
+            d.addOptIp(50,offered);
+            if(state==State::Requesting)d.addOptIp(54,serverId);
+            if(!attempts)requestedAt=time();
+        }
+        if(attempts<65535)++attempts;
+        // RFC 2131 §4.1. Retransmit REQUEST with the same xid, even if
+        // an ACK is lost. After four tries return to a fresh discovery.
+        auto interval=(4*SEC)<<std::min(4,attempts-1);
+        scheduleRetry(interval-SEC+jitter(attempts,2*SEC));
+        if(send)send(d);
+    }
+    void handle(const DhcpPkt& pkt,Mac myMac){
+        if(pkt.op!=2||pkt.chaddr!=myMac||pkt.xid!=xid||pkt.option(82))return;
+        if(auto id=pkt.option(61);id&&*id!=pkt.ethernetId())return;
+        auto server=pkt.number(54);
+        if(!server||!*server||*server>=0xe0000000u)return;
+        auto mt=pkt.msgType();
+        if(mt==DHCP_OFFER&&state==State::Selecting){
+            if(!pkt.yiaddr.v||pkt.yiaddr.v>=0xe0000000u)return;
+            offered=pkt.yiaddr;serverId=Ipv4(*server);
+            state=State::Requesting;attempts=0;solicit();return;
+        }
+        bool newLease=state==State::Requesting||state==State::Rebooting;
+        if(!newLease&&state!=State::Renewing&&state!=State::Rebinding)return;
+        if(state!=State::Rebinding&&state!=State::Rebooting&&*server!=serverId.v)return;
+        if(mt==DHCP_NAK){
+            if(!newLease&&applyConfig)applyConfig({},{},0,{},{});
+            start();return;
+        }
+        if(mt!=DHCP_ACK||pkt.yiaddr!=offered||!offered.v)return;
+        auto seconds=pkt.number(51);
+        if(!seconds||!*seconds)return;
+        Ns lease=Ns(*seconds)*SEC;
+        if(requestedAt+lease<=time())return;
+        Ipv4 mask(pkt.number(1).value_or(newLease?0xffffff00u:pendingMask.v)),gw,dns;
+        int prefix=0;
+        for(auto m=mask.v;m&0x80000000u;m<<=1)++prefix;
+        if(!prefix||prefix>30||mask.v!=maskBits(prefix)||!(pkt.yiaddr.v&~mask.v)||
+           isDirectedBroadcast(pkt.yiaddr,pkt.yiaddr,prefix))return;
+        auto address=[&](uint8_t code){
+            auto opt=pkt.option(code);
+            return opt&&opt->size()>=4?Ipv4(rd32(opt->data())):Ipv4();
+        };
+        if(acceptable&&!acceptable(offered,prefix))return;
+        DhcpRoute::List supplied;
+        if(pkt.option(121)){
+            auto decoded=pkt.routes();
+            if(!decoded)return; // never partially replace a usable routing table
+            bool hasDefault=false;
+            for(const auto& row:*decoded)if(row.reachable(offered,mask)){
+                if(!row.bits&&!hasDefault){gw=row.gateway;hasDefault=true;}
+                supplied.push_back(row);
+            }
+        }else gw=address(3);
+        dns=address(6);
+        routes=std::move(supplied);
+        serverId=Ipv4(*server);
+        // Lease time starts when the client sent the request, not at ACK
+        // arrival or after the address-conflict detection window.
+        leaseExpiry=requestedAt+lease;
+        auto renew=Ns(pkt.number(58).value_or(0))*SEC;
+        auto rebind=Ns(pkt.number(59).value_or(0))*SEC;
+        if(!renew)renew=lease/2;
+        if(!rebind)rebind=lease/8*7;
+        if(renew>=rebind||rebind>=lease){renew=lease/2;rebind=lease/8*7;}
+        t1=requestedAt+renew;t2=requestedAt+rebind;
+        prefixLen=prefix;pendingMask=mask;pendingGateway=gw;pendingDns=dns;
+        if(newLease&&probe){
+            state=State::Probing;probes=0;
+            scheduleRetry(jitter(0,SEC));
+        }else bindLease(false);
+    }
+    void bindLease(bool first){
+        // Another interface may have finished its own probes in the meantime.
+        if(first&&acceptable&&!acceptable(offered,prefixLen)){start();return;}
         state=State::Bound;
         if(applyConfig)applyConfig(offered,pendingMask,prefixLen,pendingGateway,pendingDns);
-        auto current=now?now():0;
+        if(first&&announce)announce(offered,true);
+        auto current=time();
         scheduleRetry(t1>current?t1-current:1);
     }
+    void defend(){
+        if(!usable())return;
+        if(time()<defendUntil){decline();return;}
+        defendUntil=time()+10*SEC;
+        if(announce)announce(offered,false);
+    }
     void decline(){
-        if(state!=State::Probing)return;
+        if(state!=State::Probing&&!usable())return;
         state=State::Declined;
-        DhcpPkt msg;msg.xid=xid;msg.chaddr=chaddr;
-        msg.addOpt(53,{DHCP_DECLINE});msg.addOptIp(50,offered);msg.addOptIp(54,serverId);
+        auto msg=message(DHCP_DECLINE);
+        msg.addOptIp(50,offered);msg.addOptIp(54,serverId);
         if(send)send(msg);
         if(conflict)conflict(offered);
         leaseExpiry=t1=t2=0;
         scheduleRetry(10*SEC);
     }
     void release(){
-        if(offered.v&&serverId.v&&leaseExpiry){
-            DhcpPkt msg;msg.xid=++xid;msg.chaddr=chaddr;msg.ciaddr=offered;
-            msg.addOpt(53,{DHCP_RELEASE});msg.addOptIp(54,serverId);
+        if(offered.v&&serverId.v&&usable()){
+            transaction();
+            auto msg=message(DHCP_RELEASE);msg.ciaddr=offered;msg.addOptIp(54,serverId);
             if(send)send(msg);
         }
         state=State::Idle;
-        leaseExpiry=t1=t2=retryAt=0;offered=serverId=Ipv4();
+        leaseExpiry=t1=t2=retryAt=rememberUntil=0;offered=serverId=remembered=Ipv4();
     }
-    void scheduleRetry(Ns delay) {
-        retryAt = (now ? now() : 0) + delay;
-        if (reschedule) reschedule(delay);
+    void renew(){
+        if(!usable())return;
+        if(state==State::Bound)transaction();
+        auto t=time();
+        state=t>=t2?State::Rebinding:State::Renewing;
+        auto r=message(DHCP_REQUEST);r.ciaddr=offered;r.secs=elapsed();
+        r.flags=state==State::Rebinding?0x8000:0;
+        requestedAt=t;
+        if(attempts<65535)++attempts;
+        auto remain=(state==State::Rebinding?leaseExpiry:t2)-t;
+        scheduleRetry(std::min(remain,std::max(60*SEC,remain/2)));
+        if(send)send(r);
     }
-
-    // тик: повторы и продление аренды
-    void tick() {
-        if (!now) return;
-        Ns t = now();
-        if(state==State::Idle)return;
-        if(state==State::Probing&&t>=retryAt&&t<leaseExpiry){
-            if(probes<3){++probes;probe(offered);scheduleRetry(20*MS);}
-            else bindLease();
-        }else if(state==State::Declined&&t>=retryAt)start();
-        else if (leaseExpiry && t>=leaseExpiry) {
-            leaseExpiry=0;
-            if(applyConfig) applyConfig(Ipv4(),Ipv4(),0,Ipv4(),Ipv4());
-            start();
-        } else if ((state==State::Bound&&t>=t1)||
-                   ((state==State::Renewing||state==State::Rebinding)&&t>=retryAt)){
-            if(state==State::Bound){attempts=0;++xid;}
-            state=t>=t2?State::Rebinding:State::Renewing;
-            DhcpPkt r;r.xid=xid;r.chaddr=chaddr;r.ciaddr=offered;
-            r.flags=state==State::Rebinding?0x8000:0;
-            r.addOpt(53,{DHCP_REQUEST});
-            if(send)send(r);
-            auto remain=(state==State::Rebinding?leaseExpiry:t2)-t;
-            scheduleRetry(std::min(remain,std::max(SEC,remain/2)));
-        } else if ((state==State::Selecting||state==State::Requesting) && t>=retryAt) {
-            state=State::Selecting;
-            sendDiscover();
+    void tick(){
+        if(!now||state==State::Idle)return;
+        auto t=time();
+        if(leaseExpiry&&t>=leaseExpiry){
+            if(state!=State::Probing&&applyConfig)applyConfig({},{},0,{},{});
+            start();return;
         }
+        if(t<retryAt)return;
+        if(state==State::Probing){
+            if(probes<3){
+                ++probes;
+                // RFC 5227 §2.1: wait 1..2 s between probes, then 2 s
+                // before making the address visible and announcing it.
+                scheduleRetry(probes<3?SEC+jitter(probes,SEC):2*SEC);
+                if(probe)probe(offered);
+            }else bindLease(true);
+        }else if(state==State::Declined)start();
+        else if(usable())renew();
+        else if((state==State::Requesting&&attempts>=4)||(state==State::Rebooting&&attempts>=2))start();
+        else if(state==State::Selecting||state==State::Requesting||state==State::Rebooting)solicit();
     }
 };
 

@@ -13,7 +13,7 @@ Column {
         let t=pane.panel.app.revision
         if(!visible||!pane.setup.name)return {}
         return sim.accessInfo(pane.panel.uid,pane.setup.name,{mode:"probe",source:sender.value,destination:receiver.value,
-            protocol:sample[1],icmp:sample[2],sport:sport.value,dport:dport.value,ack:reply.checked})
+            protocol:sample[1],icmp:sample[2],sport:sport.value,dport:dport.value,dscp:dscp.value,ack:reply.checked})
     }
     spacing:9
     Component.onCompleted:{
@@ -43,6 +43,7 @@ Column {
         ConfigField {id:dport;Layout.fillWidth:true;label:"В порт";value:"80"}
     }
     Check {id:reply;visible:form.sample[1]==="tcp";text:"Установлен флаг ACK";help:"При снятой отметке проверяется начало соединения с флагом SYN."}
+    ConfigField {id:dscp;visible:!!form.pane.setup.extended;label:"DSCP пакета";placeholder:"0";hint:"Например, EF или 46 для голосового трафика. При пустом поле используется 0."}
     Rectangle {
         objectName:"aclResult";width:parent.width;height:verdict.implicitHeight+20;radius:5
         readonly property string label:form.answer.error?"Проверьте поля":form.answer.permit?"Пройдёт":"Будет отклонён"

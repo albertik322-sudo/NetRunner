@@ -17,6 +17,7 @@ Column {
     property int format:setup.available?1:0
     property string protocol:["gre","wireguard","awg2","ipsec"][format]
     property bool creating:chosen===0
+    readonly property bool numbered:format===0&&routeMode.checked
     property int extra:format===3?(mapped.value.trim()?62:54):format===0?(Number(pair.value)?28:24):60+(format===2?(Number(pad.value)||0):0)
     property string advice:""
     spacing:11
@@ -26,6 +27,9 @@ Column {
     }
     function begin(t){
         format=t.protocol?["gre","wireguard","awg2","ipsec"].indexOf(t.protocol):setup.available?1:0
+        routeMode.checked=!!t.routed
+        miss.value=String(t.checks??3)
+        ds.value=t.outerDscp==="inherit"?"":(t.outerDscp||"")
         mapped.value=t.publicIp||""
         src.value=t.source||"";dst.value=t.endpoint||"";lan.value=t.local||"";remote.value=t.remote||""
         pair.value=String(t.pair??1);listen.value=String(t.listen??51820);port.value=String(t.port??51820)
@@ -35,11 +39,12 @@ Column {
         remoteChoice.currentIndex=0;mirror.checked=false;editing=true;advanced=false;advice=""
     }
     function suggest(){
-        let m=sim.tunnelSuggestion(panel.uid,peer.id)
+        let m=sim.tunnelSuggestion(panel.uid,peer.id,numbered)
         if(m.reason){advice=m.reason;return}
         if(m.publicIp&&format===0){advice="У провайдера есть NAT. Для этой линии выберите IPsec или WireGuard.";return}
         src.value=m.source;dst.value=m.endpoint;lan.value=m.local;remote.value=m.remote
         mapped.value=m.publicIp||""
+        if(numbered)pair.value=String(m.pair)
         if(m.publicIp){
             advanced=true
             if(format===3&&Number(limit.value)>1438)limit.value="1438"
@@ -50,7 +55,8 @@ Column {
         let id=chosen||setup.free
         let config={id:id,protocol:protocol,publicIp:format===0?"":mapped.value,source:src.value,endpoint:dst.value,local:lan.value,remote:remote.value,
             pair:pair.value,listen:listen.value,port:port.value,padding:pad.value,mtu:limit.value,
-            keepalive:keep.value,enabled:enable.checked,clamp:clamp.checked,mirror:mirror.checked&&creating&&!!peer.id,peerId:peer.id||0}
+            routed:numbered,checks:miss.value,outerDscp:format===0||format===3?ds.value:"",
+            keepalive:format===0&&!numbered?0:keep.value,enabled:enable.checked,clamp:clamp.checked,mirror:mirror.checked&&creating&&!!peer.id,peerId:peer.id||0}
         if(panel.apply("tunnel",config))open(id)
     }
     function inspect(proto,part=""){
@@ -60,12 +66,14 @@ Column {
         const packet=sim.events(proto,0).find(e=>{
             if(part&&!e.summary.startsWith(part))return false
             const hop=sim.hop(e.serial)
+            if(proto==="GRE"&&hop.greKey!==undefined&&Number(hop.greKey)!==Number(entry.pair))return false
             return (hop.a===panel.uid||hop.b===panel.uid)&&(
                 (hop.source===entry.source&&hop.destination===entry.endpoint)||
                 (hop.destination===entry.source&&hop.source===entry.endpoint))
         })
         if(!packet){
             panel.app.message(proto==="NAT-T"?"Оставьте туннель без трафика на 20 секунд.":
+                proto==="GRE"?"Журнал пока пуст. Запустите проверку GRE или выполните ping через Tunnel"+chosen+".":
                 proto==="ESP"?"Для появления ESP отправьте ping между компьютерами площадок.":
                 "В журнале нет этого этапа. Запустите согласование IKEv2 на первом конце.",true)
             return
@@ -75,14 +83,28 @@ Column {
         panel.app.showPacket(packet.serial)
     }
     function label(t){
-        if(!t.enabled)return "Выключен"
+        if(!t.enabled||(t.routed&&!t.admin))return "Выключен"
+        if(t.holdLeft)return "Маршрут зациклился"
         if(!t.path)return "Нет внешнего маршрута"
+        if(t.routed&&!t.line)return "Линия недоступна"
         if(t.issue)return "Потери"
+        if(t.routed&&t.line)return t.ready?"Линия работает":"Линия включена"
         if(t.protocol==="ipsec"&&t.phase&&t.phase!=="ESP"&&t.phase!=="Нет сеанса")return t.phase
         if(t.ready)return t.protocol==="gre"?"Принимает пакеты":"Сеанс установлен"
         return t.transmitted?"Ждём ответ":"Готов к проверке"
     }
     function explainState(t){
+        if(t.routed){
+            if(!t.enabled)return "Профиль выключен. Для включения откройте «Изменить», затем «Параметры»."
+            if(!t.admin)return "Включите Tunnel"+t.id+" в разделе портов или введите no shutdown."
+            if(t.holdLeft)return "Маршрут к "+t.endpoint+" указывает на туннель. Задайте путь /32 через провайдера. Повтор через "+t.holdLeft+" с."
+            if(t.issue)return t.issue
+            if(!t.path)return "Проверьте внешний адрес "+t.source+" и путь к "+t.endpoint+" через провайдера."
+            if(!t.line)return "Запустите время, чтобы проверить внешний маршрут."
+            if(t.ospfPeer)return "OSPF   ·   "+t.ospfPeer+"   ·   Стоимость "+t.ospfCost
+            if(!t.ready)return "Пакетов от соседа пока нет. Проверьте связь командой ping "+String(t.remote).split("/")[0]+"."
+            return "Сосед "+String(t.remote).split("/")[0]+" доступен. Для связи офисов проверьте маршруты на обоих концах."
+        }
         if(!t.enabled)return "Связь между площадками приостановлена. Трафик этих сетей не уйдёт через обычный маршрут."
         if(!t.path)return "Проверьте внешний адрес "+t.source+" и маршрут до "+t.endpoint+"."
         if(t.issue)return t.issue
@@ -126,6 +148,9 @@ Column {
             Txt {text:pane.label(pane.entry);strong:true;Layout.fillWidth:true}
         }
         Para {text:pane.explainState(pane.entry);color:pane.entry.issue?Theme.red:Theme.sub}
+        Para {visible:!!pane.entry.routed&&!!pane.entry.keepalive;small:true
+            text:"Интервал "+(pane.entry.keepalive||0)+" с   ·   Ответов "+(pane.entry.returned||0)+" из "+(pane.entry.probes||0)+
+              (pane.entry.missed?"   ·   В ожидании "+pane.entry.missed:"")}
         TabStrip {
             objectName:"ikeSteps";width:parent.width;height:34;visible:pane.entry.protocol==="ipsec"
             Btn {
@@ -152,7 +177,8 @@ Column {
             Column {
                 id:routeInfo;x:11;y:10;width:parent.width-22;spacing:7
                 Repeater {
-                    model:[["Здесь",pane.entry.local,pane.entry.source],["На другом конце",pane.entry.remote,pane.entry.endpoint]]
+                    model:[[pane.entry.routed?"Здесь    ·    GRE и внешний IP":"Здесь",pane.entry.local,pane.entry.source],
+                           [pane.entry.routed?"У соседа    ·    GRE и внешний IP":"На другом конце",pane.entry.remote,pane.entry.endpoint]]
                     delegate:Column {
                         required property var modelData
                         width:parent.width;spacing:3
@@ -178,6 +204,13 @@ Column {
                 }
             }
         }
+        RowLayout {
+            visible:pane.entry.protocol==="gre";width:parent.width
+            Btn {objectName:"greInspect";outline:true;compact:true;text:"Пакет GRE";Layout.fillWidth:true
+                help:"Открыть последнее сообщение на внешней линии этого туннеля.";onClicked:pane.inspect("GRE")}
+            Btn {objectName:"greOspf";visible:!!pane.entry.routed;outline:true;compact:true;text:"К OSPF";Layout.fillWidth:true
+                help:"Соседи и настройки маршрутизации для этой линии.";onClicked:{panel.app.desiredPort="Tunnel"+pane.chosen;panel.app.protocolPage="ospf"}}
+        }
         Btn {
             objectName:"startIke";visible:pane.entry.protocol==="ipsec"&&!!pane.entry.enabled
             text:pane.entry.ready?"Согласовать заново":"Согласовать IKEv2";width:parent.width;outline:true
@@ -190,10 +223,21 @@ Column {
                 }
             }
         }
-        Btn {objectName:"tunnelDetail";compact:true;text:"Параметры сеанса";symbol:pane.detail?"caret-down":"caret-right";onClicked:pane.detail=!pane.detail}
+        Btn {objectName:"tunnelDetail";compact:true;text:pane.entry.protocol==="gre"?"Параметры и счётчики":"Параметры сеанса";symbol:pane.detail?"caret-down":"caret-right";onClicked:pane.detail=!pane.detail}
         Column {
             width:parent.width;visible:pane.detail;spacing:6
-            Para {text:"MTU "+(pane.entry.pathMtu||0)+" Б   /   заголовки "+(pane.entry.overhead||0)+(pane.entry.protocol==="ipsec"?"–"+(pane.entry.overhead+3):"")+" Б\nTCP MSS ограничен в "+(pane.entry.clamped||0)+" пакетах"}
+            Para {small:true;visible:pane.entry.protocol==="gre"||pane.entry.protocol==="ipsec"
+                text:"Внешний DSCP   "+(pane.entry.outerDscp==="inherit"?"как у исходного пакета":pane.entry.outerDscp||"")+
+                    (pane.entry.protocol==="gre"?"    ·    Ключ GRE   "+(pane.entry.pair||0):"")}
+            Para {small:true;visible:!!pane.entry.routed
+                text:"Обрывов по таймеру   "+(pane.entry.outages||0)+"    ·    Проверок соседа   "+(pane.entry.reflected||0)+
+                     "\nIPv6   ↑ "+(pane.entry.tx6||0)+"   ↓ "+(pane.entry.rx6||0)+"    ·    Разбиений IPv4   "+(pane.entry.outerSplits||0)}
+            Para {text:"Внешний путь   "+(pane.entry.outerMtu||1500)+" Б\nMTU туннеля   "+(pane.entry.pathMtu||0)+" Б   /   заголовки "+(pane.entry.overhead||0)+(pane.entry.protocol==="ipsec"?"–"+(pane.entry.overhead+3):"")+" Б\nTCP MSS ограничен в "+(pane.entry.clamped||0)+" пакетах"}
+            Para {
+                visible:!!(pane.entry.fragments||pane.entry.mtuUpdates||pane.entry.dfDrops)
+                small:true
+                text:"Фрагментов до упаковки   "+(pane.entry.fragments||0)+"\nОтброшено из-за DF   "+(pane.entry.dfDrops||0)+"\nИзменений MTU пути   "+(pane.entry.mtuUpdates||0)
+            }
             Column {
                 spacing:6;width:parent.width;visible:pane.entry.protocol==="ipsec"
                 Para {text:"IKEv2 с общим учебным ключом. Данные защищены ESP в режиме AES-256-GCM.";small:true}
@@ -234,6 +278,11 @@ Column {
                 help:"Открыть однобайтовый пакет, который обновляет время записи NAT у провайдера."
                 onClicked:pane.inspect("NAT-T")
             }
+            Para {
+                small:true;visible:pane.entry.ecnOuter>0||pane.entry.ecnRelayed>0||pane.entry.ecnRejected>0
+                text:"ECN в туннеле  ·  отправлено "+(pane.entry.ecnOuter||0)+"  ·  перенесено меток CE "+(pane.entry.ecnRelayed||0)+
+                     (pane.entry.ecnRejected?"  ·  отброшено "+pane.entry.ecnRejected:"")
+            }
             Para {small:true;visible:pane.entry.renewals>0||pane.entry.replayDrops>0
                 text:"Обновлений SA "+pane.entry.renewals+"   ·   Повторных пакетов отброшено "+pane.entry.replayDrops}
             Para {visible:!!pane.entry.tag;mono:true;small:true;text:"Начало открытых ключей\n"+pane.entry.tag+"  ↔  "+pane.entry.otherTag}
@@ -247,12 +296,13 @@ Column {
     Column {
         width:parent.width;visible:pane.editing;spacing:9
         Txt {text:pane.creating?"Связь двух площадок":"Изменить Tunnel"+pane.chosen;strong:true}
-        Para {visible:pane.creating;text:"Выберите второй маршрутизатор или укажите оба адреса вручную. Внутренние сети площадок должны различаться."}
+        Para {visible:pane.creating;text:"Выберите второй маршрутизатор или укажите адреса вручную."}
         SectionTabs {
             names:pane.setup.available?["GRE","WireGuard","AWG 2","IPsec"]:["GRE"]
             hints:["Открытый туннель без шифрования","Защищённый туннель между двумя площадками","Учебная модель дополнительных заголовков AmneziaWG 2.0","Согласование IKEv2 и пакеты ESP между двумя сетями"]
             activeIndex:pane.format
             onPicked:i=>{
+                if(i!==0&&routeMode.checked){routeMode.checked=false;lan.value="";remote.value="";pane.advice=""}
                 pane.format=i;limit.value=String(i===0?1472:i===1?1420:i===3?(mapped.value.trim()?1438:1446):Math.min(1380,1440-Number(pad.value)))
                 if(i!==3&&listen.value==="500"&&port.value==="500"){listen.value="51820";port.value="51820"}
             }
@@ -261,6 +311,14 @@ Column {
                 "Учебные ключи WireGuard создаются в памяти и не записываются в проект.":
                 pane.format===3?"IKEv2 согласует защиту через UDP 500. Дальше ESP скрывает исходный пакет. Номер пары выбирает общий учебный ключ.":
                 "Модель AmneziaWG 2.0. Обмен WireGuard с учебным заголовком для исследования MTU. Формат не совместим с реальной сетью."}
+        Check {
+            id:routeMode;objectName:"greRouted";width:parent.width;visible:pane.format===0
+            text:"Создать интерфейс для маршрутизации"
+            help:"Для OSPF, BGP, EIGRP, RIP и IPv6 через GRE. Без этой опции туннель связывает две заданные подсети."
+            onClicked:{lan.value="";remote.value="";pane.advice=""}
+        }
+        Para {visible:pane.numbered;small:true
+            text:"Укажите два адреса одной свободной сети. После создания выберите Tunnel"+(pane.chosen||pane.setup.free)+" в настройках маршрутизации."}
         Choice {
             id:remoteChoice;width:parent.width;visible:pane.creating
             objectName:"tunnelDestination"
@@ -271,7 +329,7 @@ Column {
         Btn {
             width:parent.width;outline:true;symbol:"arrows-merge";text:"Подобрать адреса"
             visible:pane.creating&&!!pane.peer.id;objectName:"suggestSite"
-            help:"Найти внешние порты и по одной внутренней сети с рабочим шлюзом для каждой площадки. Перед сохранением проверьте результат."
+            help:pane.numbered?"Найти пару внешних адресов и свободную сеть /30 для интерфейсов. Маршруты к офисам настраиваются отдельно.":"Найти внешние порты и по одной внутренней сети с рабочим шлюзом для каждой площадки. Перед сохранением проверьте результат."
             onClicked:pane.suggest()
         }
         Para {visible:!!pane.advice;small:true;text:pane.advice}
@@ -282,8 +340,8 @@ Column {
         }
         RowLayout {
             width:parent.width
-            ConfigField {id:lan;Layout.fillWidth:true;Layout.preferredWidth:140;label:"Своя сеть";placeholder:"10.38.1.0/24";hint:"Адрес внутренней сети и префикс через косую черту."}
-            ConfigField {id:remote;Layout.fillWidth:true;Layout.preferredWidth:140;label:"Удалённая сеть";placeholder:"10.38.2.0/24";hint:"В эту сеть пойдут пакеты через туннель. От неё разрешено принимать ответы."}
+            ConfigField {id:lan;Layout.fillWidth:true;Layout.preferredWidth:140;label:pane.numbered?"Свой адрес GRE":"Своя сеть";placeholder:pane.numbered?"10.77.0.1/30":"10.38.1.0/24";hint:pane.numbered?"Этот адрес получит ваш интерфейс Tunnel.":"Адрес внутренней сети и префикс через косую черту."}
+            ConfigField {id:remote;Layout.fillWidth:true;Layout.preferredWidth:140;label:pane.numbered?"Адрес соседа GRE":"Удалённая сеть";placeholder:pane.numbered?"10.77.0.2/30":"10.38.2.0/24";hint:pane.numbered?"Адрес второго конца из той же сети. Через него пойдут маршруты к соседу.":"В эту сеть пойдут пакеты через туннель. От неё разрешено принимать ответы."}
         }
         Btn {compact:true;text:"Параметры";objectName:"tunnelAdvanced";symbol:pane.advanced?"caret-down":"caret-right";onClicked:pane.advanced=!pane.advanced}
         Column {
@@ -307,7 +365,16 @@ Column {
                 text:pane.format===3?"Начните обмен здесь. При обнаружении NAT шлюзы перейдут на UDP 4500. Раз в 20 секунд простоя шлюз напомнит о себе провайдеру.":
                     "Начните обмен с этой стороны. Для поддержания записи NAT попробуйте Keepalive 20 секунд."
             }
-            ConfigField {id:keep;visible:pane.format!==0;label:pane.format===3?"Интервал DPD, с":"Keepalive, с";hint:pane.format===3?"Ноль отключает периодические проверки IKEv2. Для начала попробуйте 15 секунд.":"Интервал поддержания соединения. Ноль отключает периодические пакеты."}
+            RowLayout {
+                width:parent.width;visible:pane.format!==0||pane.numbered
+                ConfigField {id:keep;objectName:"greKeep";Layout.fillWidth:true;Layout.preferredWidth:140
+                    label:pane.numbered?"Проверка, с":pane.format===3?"Интервал DPD, с":"Keepalive, с"
+                    hint:pane.numbered?"Посылать проверку через GRE раз в заданное число секунд. Ноль отключает таймер.":pane.format===3?"Ноль отключает периодические проверки IKEv2. Для начала попробуйте 15 секунд.":"Интервал поддержания соединения. Ноль отключает периодические пакеты."}
+                ConfigField {id:miss;objectName:"greTries";visible:pane.numbered;enabled:Number(keep.value)>0;Layout.fillWidth:true;Layout.preferredWidth:140
+                    label:"Пропусков подряд";hint:"При таком числе пропущенных ответов линия отключится. Первый ответ вернёт её в работу."}
+            }
+            ConfigField {id:ds;objectName:"greDscp";visible:pane.format===0||pane.format===3;label:"Внешний DSCP";placeholder:"Как в исходном пакете"
+                hint:"Оставьте пустым для копирования. Задайте 0 для обычной очереди, EF для голосовой или другой класс от 0 до 63. Исходная метка сохранится внутри."}
             ConfigField {id:pad;visible:pane.format===2;label:"Учебный заголовок, байт";hint:"От 8 до 192 байт. При увеличении значения уменьшите MTU."}
             Para {text:"Внешние заголовки занимают "+(pane.format===3?pane.extra+"–"+(pane.extra+3):pane.extra)+" Б. Для внутреннего пакета осталось "+(1500-pane.extra)+" Б.";small:true;color:Number(limit.value)>1500-pane.extra?Theme.red:Theme.sub}
             Check {id:clamp;text:"Ограничивать TCP MSS";width:parent.width;objectName:"clampTunnel";help:"Подобрать размер сегмента по MTU при установке соединения. Полезно, если короткий ping проходит, но HTTP не работает."}

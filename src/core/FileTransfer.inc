@@ -2,7 +2,10 @@
 // operation. There is deliberately no filesystem path beyond VirtualFiles.
 struct ApplicationServices::FtpControl {
     std::weak_ptr<Stream> socket,data;
-    bool accepted=false,reading=false,sending=false,started=false;
+    bool accepted=false,reading=false,sending=false,started=false,binary=false,epsvOnly=false;
+    unsigned passiveEpoch=0;
+    std::optional<size_t> marker;
+    size_t offset=0;
     uint16_t port=0;
     String user,verb,file;
 };
@@ -11,8 +14,29 @@ struct ApplicationServices::FtpAgent {
     std::weak_ptr<Stream> socket,data;
     String user,pin,buffer,verb,file;
     bool received=false,confirmed=false;
+    std::optional<size_t> expected;
     int step=0;
 };
+namespace {
+// FTP TYPE A uses NVT CR LF and CR NUL. Keep the virtual text files in LF form.
+String ftpText(const String& text,bool encode){
+    String out;out.reserve(text.size());
+    for(size_t i=0;i<text.size();++i){
+        auto c=text[i];
+        if(c=='\r'){
+            if(i+1<text.size()&&text[i+1]=='\n'){++i;out+=encode?"\r\n":"\n";}
+            else{out+='\r';if(encode)out+='\0';else if(i+1<text.size()&&!text[i+1])++i;}
+        }else if(c=='\n'&&encode)out+="\r\n";
+        else out+=c;
+    }
+    return out;
+}
+bool ftpNumber(const String& value,size_t& n){
+    if(value.empty())return false;
+    auto parsed=std::from_chars(value.data(),value.data()+value.size(),n);
+    return parsed.ec==std::errc{}&&parsed.ptr==value.data()+value.size()&&n<=VirtualFiles::maxSize;
+}
+}
 void ApplicationServices::sendFile(const std::shared_ptr<FtpControl>& state){
     auto session=state->socket.lock(),data=state->data.lock();
     if(!session||session->finished||!data||data->finished||state->verb.empty()||state->started)return;
@@ -22,10 +46,16 @@ void ApplicationServices::sendFile(const std::shared_ptr<FtpControl>& state){
        (state->verb=="RETR"&&!files.files.count(name))||(state->verb=="STOR"&&!settings.writable))){
         session->write("550 File unavailable or write disabled\r\n");data->close();return;
     }
+    if(state->offset&&(!state->binary||!files.files.count(name)||files.files.at(name).size()<state->offset)){
+        session->write("551 Invalid restart position\r\n");data->close();return;
+    }
     session->write("150 Opening data connection\r\n");
     if(state->verb=="STOR"){state->reading=true;return;}
     String payload;
-    if(state->verb=="RETR")payload=files.files.at(name);
+    if(state->verb=="RETR"){
+        payload=files.files.at(name).substr(state->offset);
+        if(!state->binary)payload=ftpText(payload,true);
+    }
     else for(auto& [key,body]:files.files){
         if(state->verb=="LIST")payload+="-rw-r--r-- 1 student users "+std::to_string(body.size())+" Jan 01 00:00 ";
         payload+=key+"\r\n";
@@ -33,9 +63,8 @@ void ApplicationServices::sendFile(const std::shared_ptr<FtpControl>& state){
     if(!payload.empty()&&!data->write(payload)){
         data->close(true);session->write("426 Connection closed\r\n");return;
     }
-    data->close();
-    if(state->verb=="RETR")++filesSent;
-    session->write("226 Transfer complete\r\n");
+    state->sending=true;
+    data->finishSending();
 }
 void ApplicationServices::ftpSession(Stream& s,Stream::Event e){
     if(e==Stream::Ready){
@@ -46,7 +75,9 @@ void ApplicationServices::ftpSession(Stream& s,Stream::Event e){
     if(!s.tag)return;
     auto c=std::static_pointer_cast<FtpControl>(s.tag);
     auto stop=[&]{
+        ++c->passiveEpoch;
         if(c->port){io.stop(c->port);c->port=0;}
+        c->reading=c->sending=c->started=false;c->verb.clear();
         if(auto data=c->data.lock();data&&!data->finished)data->close(true);
     };
     if(e!=Stream::Data||s.input.size()>8192){stop();s.close();return;}
@@ -54,18 +85,47 @@ void ApplicationServices::ftpSession(Stream& s,Stream::Event e){
         auto pos=s.input.find('\n');if(pos==String::npos)return;
         auto line=trimLines(s.input.substr(0,pos));s.input.erase(0,pos+1);
         auto sep=line.find(' ');auto verb=line.substr(0,sep),arg=sep==String::npos?"":line.substr(sep+1);
+        for(auto& ch:verb)if(ch>='a'&&ch<='z')ch=char(ch-32);
+        if(!c->reading&&!c->sending&&c->verb.empty())c->offset=(verb=="RETR"||verb=="STOR")?c->marker.value_or(0):0;
+        c->marker.reset();
         if(verb=="QUIT"){stop();s.write("221 Goodbye\r\n");s.close();return;}
-        if(verb=="USER"){c->user=arg;c->accepted=false;s.write("331 Password required\r\n");}
+        if(verb=="ABOR"&&c->accepted){
+            if(c->reading||c->sending)s.write("426 Transfer aborted\r\n");
+            stop();c->data.reset();s.write("226 Abort successful\r\n");continue;
+        }
+        if(verb=="NOOP"){s.write("200 OK\r\n");continue;}
+        if(verb=="FEAT"){s.write("211-Features\r\n EPSV\r\n SIZE\r\n REST STREAM\r\n UTF8\r\n211 End\r\n");continue;}
+        if(c->reading||c->sending||(!c->verb.empty()&&!c->started)){
+            s.write("503 Transfer in progress\r\n");continue;
+        }
+        if(verb=="USER"){stop();c->data.reset();c->user=arg;c->accepted=false;s.write("331 Password required\r\n");}
         else if(verb=="PASS"){
             c->accepted=c->user==settings.username&&arg==settings.pin;
             if(!c->accepted){stop();s.write("530 Login incorrect\r\n");s.close();return;}
             s.write("230 Logged in\r\n");
         }else if(!c->accepted)s.write("530 Login required\r\n");
         else if(verb=="SYST")s.write("215 UNIX Type: L8\r\n");
-        else if(verb=="TYPE"&&(arg=="I"||arg=="A"))s.write("200 Type set\r\n");
+        else if(verb=="OPTS"&&arg=="UTF8 ON")s.write("200 UTF8 enabled\r\n");
+        else if(verb=="TYPE"){
+            if(arg=="I"||arg=="A"||arg=="A N"){c->binary=arg=="I";s.write("200 Type set\r\n");}
+            else s.write("504 Unsupported type\r\n");
+        }else if(verb=="SIZE"){
+            if(!VirtualFiles::valid(arg)||!files.files.count(arg))s.write("550 File unavailable\r\n");
+            else{
+                auto& file=files.files.at(arg);
+                s.write("213 "+std::to_string(c->binary?file.size():ftpText(file,true).size())+"\r\n");
+            }
+        }else if(verb=="REST"){
+            size_t n=0;
+            if(!c->binary||!ftpNumber(arg,n))s.write("501 Use TYPE I and a byte offset\r\n");
+            else{c->marker=n;s.write("350 Restart position accepted\r\n");}
+        }
         else if(verb=="PWD")s.write("257 \"/\"\r\n");
         else if(verb=="EPSV"||verb=="PASV"){
-            stop();c->reading=c->started=false;c->verb.clear();c->data.reset();
+            if(verb=="EPSV"&&arg=="ALL"){c->epsvOnly=true;s.write("200 EPSV ALL\r\n");continue;}
+            if(verb=="PASV"&&c->epsvOnly){s.write("501 Use EPSV\r\n");continue;}
+            if(verb=="EPSV"&&!arg.empty()&&arg!="1"){s.write("522 Network protocol not supported, use (1)\r\n");continue;}
+            stop();c->data.reset();
             for(int step=0;step<128;++step){
                 uint16_t port=passivePort;
                 passivePort=uint16_t(port>=32127?32000:port+1);
@@ -80,13 +140,31 @@ void ApplicationServices::ftpSession(Stream& s,Stream::Event e){
                     }
                     if(state->data.lock().get()!=&data){data.close(true);return;}
                     if(event==Stream::Eof&&state->reading){
-                        if(settings.writable&&files.write(state->file,data.input)){++filesReceived;ctrl->write("226 Transfer complete\r\n");}
+                        auto received=state->binary?std::move(data.input):ftpText(data.input,false);
+                        if(state->offset&&files.files.count(state->file))received=files.files.at(state->file).substr(0,state->offset)+received;
+                        if(settings.writable&&files.write(state->file,received)){++filesReceived;ctrl->write("226 Transfer complete\r\n");}
                         else ctrl->write("552 Not enough storage\r\n");
                         state->reading=false;
-                    }else if(event==Stream::Timeout||event==Stream::Failed||data.input.size()>VirtualFiles::maxSize){
-                        state->reading=false;ctrl->write("426 Data connection failed\r\n");data.close(true);
+                    }else if(event==Stream::Eof&&state->sending){
+                        if(state->verb=="RETR")++filesSent;
+                        state->sending=false;ctrl->write("226 Transfer complete\r\n");
+                    }else if(event==Stream::Timeout||event==Stream::Failed||event==Stream::Eof||
+                               data.input.size()>(state->binary?1:2)*VirtualFiles::maxSize||
+                               (event==Stream::Data&&!state->reading)){
+                        state->reading=state->sending=false;ctrl->write("426 Data connection failed\r\n");data.close(true);
                     }
-                })){c->port=port;break;}
+                })){
+                    c->port=port;
+                    io.clock.scheduleFor(&io,30*SEC,[this,weak=std::weak_ptr<FtpControl>(c),port,epoch=c->passiveEpoch]{
+                        auto state=weak.lock();
+                        if(!state||state->port!=port||state->passiveEpoch!=epoch)return;
+                        io.stop(port);state->port=0;
+                        if(auto ctrl=state->socket.lock();ctrl&&!ctrl->finished&&!state->verb.empty()){
+                            ctrl->write("425 Data connection timed out\r\n");state->verb.clear();
+                        }
+                    });
+                    break;
+                }
             }
             if(!c->port)s.write("425 Cannot open data connection\r\n");
             else if(verb=="EPSV")s.write("229 Entering Extended Passive Mode (|||"+std::to_string(c->port)+"|)\r\n");
@@ -95,7 +173,7 @@ void ApplicationServices::ftpSession(Stream& s,Stream::Event e){
                 s.write("227 Entering Passive Mode ("+local+","+std::to_string(c->port>>8)+","+std::to_string(c->port&255)+")\r\n");
             }
         }else if(verb=="LIST"||verb=="NLST"||verb=="RETR"||verb=="STOR"){
-            if((!c->port&&c->data.expired())||c->started){s.write("425 Use EPSV first\r\n");continue;}
+            if((!c->port&&(c->data.expired()||c->data.lock()->finished))||c->started){s.write("425 Use EPSV first\r\n");continue;}
             c->verb=verb;c->file=arg;sendFile(c);
         }else s.write("502 Command not implemented\r\n");
     }
@@ -137,7 +215,19 @@ void ApplicationServices::transferEvents(Stream& s,Stream::Event e,const std::sh
         if(code=="220"&&req->step==0){s.write("USER "+req->user+"\r\n");req->step=1;}
         else if(code=="331"&&req->step==1){s.write("PASS "+req->pin+"\r\n");req->pin.clear();req->step=2;}
         else if(code=="230"&&req->step==2){s.write("TYPE I\r\n");req->step=3;}
-        else if(code=="200"&&req->step==3){s.write("EPSV\r\n");req->step=4;}
+        else if(code=="200"&&req->step==3){
+            if(req->verb=="RETR"){s.write("SIZE "+req->file+"\r\n");req->step=7;}
+            else{s.write("EPSV\r\n");req->step=4;}
+        }else if(req->step==7&&(code=="213"||code=="500"||code=="502")){
+            if(code=="213"){
+                size_t size=0;
+                if(line.size()<5||line[3]!=' '||!ftpNumber(line.substr(4),size)){
+                    finish(false,"FTP · неверный размер файла.");return;
+                }
+                req->expected=size;
+            }
+            s.write("EPSV\r\n");req->step=4;
+        }
         else if(code=="229"&&req->step==4){
             size_t start=line.find("(|||"),end=line.rfind("|)");
             if(start==String::npos||end==String::npos||end<=start+4){finish(false,"Некорректный ответ EPSV.");return;}
@@ -158,6 +248,7 @@ void ApplicationServices::transferEvents(Stream& s,Stream::Event e,const std::sh
         }
     }
     if(!req->received||!req->confirmed)return;
+    if(req->expected&&req->buffer.size()!=*req->expected){finish(false,"FTP · размер отличается от ответа SIZE. Файл сохранён без изменений.");return;}
     if(req->verb=="RETR"&&!files.write(req->file,req->buffer)){finish(false,"На локальном диске нет места.");return;}
     if(req->verb=="NLST"){
         transfer.names.clear();

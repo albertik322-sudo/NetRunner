@@ -32,7 +32,7 @@ Column {
         width:parent.width
         Field {
             id:url;objectName:"webUrl";Layout.fillWidth:true;Layout.minimumWidth:90
-            help:"Для защищённого сайта введите полный адрес, например https://portal.test. По умолчанию используется HTTP."
+            help:"Например, https://portal.test или http://[2001:db8::53]/. Для имени проверяются доступные адреса IPv6 и IPv4."
             placeholderText:"Адрес в виртуальной сети"
             Component.onCompleted:{
                 let t=app.study.pointer
@@ -60,6 +60,21 @@ Column {
         }
     }
     Column {
+        visible:!!browse.flow.headers&&!app.study.focusForm;width:parent.width;spacing:5
+        Btn {
+            id:showHeaders;objectName:"showHttpHeaders";compact:true;checkable:true;outline:true
+            symbol:checked?"caret-down":"caret-right"
+            text:browse.flow.cached?"Страница из кэша":"Заголовки ответа"
+            help:"Посмотреть, сколько байтов передал сайт, и сравнить ETag при повторном запросе."
+        }
+        Column {
+            visible:showHeaders.checked;width:parent.width;spacing:5
+            Para {small:true;text:(browse.flow.reused?"Повторное соединение TCP. ":"")+(browse.flow.cached?"Сервер подтвердил, что страница не менялась. В ответе только заголовки.":"Переданы заголовки и содержимое страницы.")}
+            Para {small:true;text:"Ответ HTTP  "+(browse.flow.networkBytes||0)+" Б   ·   Содержимое  "+(browse.flow.bodyBytes||0)+" Б"}
+            Para {small:true;mono:true;define:false;text:browse.flow.headers||""}
+        }
+    }
+    Column {
         visible:!!browse.flow.tls&&!!browse.cert.name;width:parent.width;spacing:7
         Btn {
             id:showCert;objectName:"showCertificate";symbol:checked?"caret-down":"lock";compact:true;checkable:true;outline:true
@@ -81,7 +96,7 @@ Column {
             textFormat:browse.flow.status?Text.StyledText:Text.PlainText
             text:{
                 let t=app.heartbeat
-                let raw=sim.webPage(browse.uid)||"Введите имя сайта или IPv4 сервера и нажмите Enter."
+                let raw=sim.webPage(browse.uid)||"Введите имя сайта, IPv4 или IPv6 в квадратных скобках и нажмите Enter."
                 return raw.replace(/<(?!\/?(?:h[1-6]|p|b|strong|i|u|br|ol|ul|li)\s*>)[^>]*>/gi,"")
             }
         }

@@ -26,10 +26,13 @@ for(auto& [key,seg]:connected.segments){
             else if(ids.count(b->rid()))
                 add(ids.at(b->rid()).first,"OSPF · повторяется Router ID","Адрес "+ipText(Ipv4(b->rid()))+" встречается и на "+where+". В дополнительных параметрах порта задайте уникальный Router ID.",
                     "protocols",qs(get(ids.at(b->rid()).first)->router()->ports[ids.at(b->rid()).second]->name),2,"ports","","ospf");
-            else if(a->stubAreas.count(area)!=b->stubAreas.count(other))
-                issue("разные типы области","Сверьте отметку «Тупиковая область». На "+where+" она "+(b->stubAreas.count(other)?"включена.":"снята."));
+            else if(a->ospfOptions(area)!=b->ospfOptions(other))
+                issue("разные типы области","На вкладке «Порты» выберите одинаковый тип области. На "+where+" сейчас "+
+                      (b->nssaAreas.count(other)?"NSSA.":b->stubAreas.count(other)?"тупиковая область.":"обычная область."));
             else if(local.helloInterval!=remote.helloInterval||local.deadInterval!=remote.deadInterval)
                 issue("разные таймеры","На "+where+" заданы Hello "+QString::number(remote.helloInterval)+" с и Dead "+QString::number(remote.deadInterval)+" с. В дополнительных параметрах укажите те же интервалы.");
+            else if(a->ipMtu(i)!=b->ipMtu(j))
+                issue("разный MTU","Соседи видят Hello, но обмен базами останавливается. Здесь MTU "+QString::number(a->ipMtu(i))+" байт, на "+where+" — "+QString::number(b->ipMtu(j))+". Установите одинаковый MTU в дополнительных параметрах обоих портов.");
             else if(a->pointToPoint(i)!=b->pointToPoint(j))
                 issue("разный тип сети","Сверьте «Тип сети» на обоих портах. На "+where+" выбран режим «"+(b->pointToPoint(j)?"Точка — точка":"Общая сеть")+"».");
             ids.emplace(b->rid(),Endpoint{id,j});

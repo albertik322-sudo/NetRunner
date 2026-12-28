@@ -4,19 +4,16 @@ struct ApplicationServices::Remote {
     std::unique_ptr<secure::Pipe> cipher;
     String text,user,pin,login;
     bool auth=false;
-    int stage=0,iac=0;
+    TelnetNvt telnet;
+    int stage=0;
     unsigned version=0;
     Command exec;
-    void receive(const String& bytes){
-        for(uint8_t c:bytes){
-            if(iac==1){if(c==255)text+=char(c);iac=(c>=251&&c<=254)?2:0;}
-            else if(iac==2)iac=0;
-            else if(c==255)iac=1;
-            else if(c!=0)text+=char(c);
-        }
+    void receive(Stream& s){
+        auto response=telnet.read(drain(s),text);
+        if(!response.empty())s.write(response);
     }
     bool write(Stream& s,const String& v){
-        if(!cipher)return s.write(v);
+        if(!cipher)return s.write(TelnetNvt::encode(v));
         return cipher->step(2,v)==1&&writeBytes(s,*cipher);
     }
     void close(Stream& s){
@@ -32,7 +29,7 @@ void ApplicationServices::handleRemote(Stream& s,Stream::Event e){
         if(ssh){
             state->cipher=std::make_unique<secure::Pipe>(shellKeys.get(),22,settings.username,settings.pin,io.clock.now());
             if(!writeBytes(s,*state->cipher))s.close(true);
-        }else s.write("\xff\xfb\x01\xff\xfb\x03NetRunner\r\nlogin: ");
+        }else s.write(state->telnet.start(true)+"NetRunner\r\nlogin: ");
         return;
     }
     if(!s.tag||e!=Stream::Data)return;
@@ -49,7 +46,7 @@ void ApplicationServices::handleRemote(Stream& s,Stream::Event e){
         if(state!=1)return;
         if(!r->auth)welcome();
         r->text+=p.take(1);
-    }else r->receive(drain(s));
+    }else r->receive(s);
     if(r->text.size()>16384){s.close(true);return;}
     while(!s.finished){
         auto pos=r->text.find('\n');if(pos==String::npos)return;
@@ -61,6 +58,7 @@ void ApplicationServices::handleRemote(Stream& s,Stream::Event e){
             }
             welcome();continue;
         }
+        if(!ssh&&r->telnet.echoHere())r->write(s,line+"\r\n");
         if(line=="exit"||line=="logout"||line=="quit"){
             r->write(s,"Сеанс завершён.\r\n");r->close(s);return;
         }
@@ -90,7 +88,7 @@ void ApplicationServices::client(Stream& s,Stream::Event e,const std::shared_ptr
     if(e==Stream::Ready){
         s.timeout=300*SEC;
         if(r->cipher)writeBytes(s,*r->cipher);
-        else s.write("\xff\xfd\x01\xff\xfd\x03");
+        else s.write(r->telnet.start(false));
         status(r->cipher?"SSH · проверка ключа узла":"Telnet · ожидание приглашения");
         return;
     }
@@ -100,16 +98,29 @@ void ApplicationServices::client(Stream& s,Stream::Event e,const std::shared_ptr
         int state=pipe.step(1,drain(s));writeBytes(s,pipe);
         terminal.proof=pipe.take(3);terminal.algorithm=pipe.take(2);
         if(state==3){
-            terminal.ask=true;status("Сверьте отпечаток ключа с настройками сервера.");return;
+            terminal.ask=true;
+            auto entry=knownHosts.find(terminal.peer.v);
+            if(entry==knownHosts.end())status("Сверьте отпечаток ключа с настройками сервера.");
+            else if(entry->second==terminal.proof&&!terminal.proof.empty()){
+                terminal.verified=true;verifyHost(true);
+            }else{
+                terminal.previous=entry->second;
+                status("SSH · ключ узла изменился. До сверки нового отпечатка вход приостановлен.");
+            }
+            return;
         }
         if(state<0){terminate(pipe.error());s.close();return;}
         display(pipe.take(1));
         if(state==2){terminate("Сеанс SSH завершён.");s.close();return;}
         if(state==1&&!terminal.ready){
-            terminal.ready=true;status("SSH · защищённое соединение");
+            if(!terminal.proof.empty()){
+                if(knownHosts.size()>=256&&!knownHosts.count(terminal.peer.v))knownHosts.erase(knownHosts.begin());
+                knownHosts[terminal.peer.v]=terminal.proof;
+            }
+            terminal.ready=true;status(terminal.verified?"SSH · знакомый ключ узла":"SSH · защищённое соединение");
         }
     }else{
-        r->receive(drain(s));
+        r->receive(s);
         if(r->text.size()>131072){s.close(true);terminate("Ответ Telnet слишком велик.");return;}
         if(!r->stage&&r->text.find("login: ")!=String::npos){
             r->text.clear();r->stage=1;s.write(r->user+"\r\n");return;
@@ -154,7 +165,7 @@ bool ApplicationServices::line(const String& text){
     if(!s||!terminal.ready||!s->tag||text.empty()||text.size()>2048||text.find_first_of("\n\r")!=String::npos)return false;
     auto r=std::static_pointer_cast<Remote>(s->tag);
     if(!r->write(*s,text+"\r\n"))return false;
-    display(text+"\n");
+    if(r->cipher||!r->telnet.echoThere())display(text+"\n");
     if(terminal.commands.empty()||terminal.commands.back()!=text)terminal.commands.push_back(text);
     if(terminal.commands.size()>100)terminal.commands.erase(terminal.commands.begin());
     return true;

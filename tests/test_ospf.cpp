@@ -312,11 +312,12 @@ static void largeDatabase(){
     a.ospfNetworks.push_back({ip("10.2.0.0"),ip("0.0.0.255"),20});c.ospfNetworks[0].area=20;
     l.pc(x,"172.16.0.2","172.16.0.1");l.wire(a,2,x,0);l.wire(a,0,b,0);l.wire(a,1,c,0);
     a.ospfStatic=true;
+    a.ifaces[0].ipMtu=b.ifaces[0].ipMtu=576;
     for(int i=0;i<164;++i)a.addStaticRoute(Ipv4(0xc6120000u+(i<<8)),24,x.ip);
     l.start({&a,&b,&c});l.run(8*SEC);
     EXPECT(full(b,a)&&full(c,a)&&full(a,b)&&full(a,c,1));
     EXPECT(countType(b,5)==164&&countType(c,5,20)==164);
-    EXPECT(a.ospfStats.sent[2]>=8&&b.ospfStats.sent[3]>=2);
+    EXPECT(a.ospfStats.sent[2]>=8&&b.ospfStats.sent[3]>=4);
     for(auto& [key,lsa]:a.database){
         auto [area,type,adv,id]=key;
         if(!area&&type==5)EXPECT(a.database.at({20,5,adv,id}).raw==lsa.raw);
@@ -349,6 +350,56 @@ static void aggregate(){
     abr.ospfRanges.clear();abr.updateIgp('O');l.run();
     EXPECT(edge.lookup(host.ip,out)&&out.prefixLen()==24&&abr.ospfDiscard.empty());
 }
+static void mtuAndBandwidth(){
+    Lab l;Router a,b;Host x;
+    l.router(a,{"10.1.1.1","10.3.0.1"});l.router(b,{"10.1.1.2"});
+    l.pc(x,"10.3.0.2","10.3.0.1");l.wire(a,0,b,0);l.wire(a,1,x,0);
+    a.ifaces[0].ipMtu=576;
+    l.start({&a,&b});l.run(10*SEC);
+    const auto& nb=a.neighbors.at({0,b.rid()});
+    EXPECT(!full(a,b)&&!full(b,a)&&nb.peerMtu==1500&&nb.state==State::ExStart);
+    EXPECT(a.ospfStats.mtuRejects>1&&b.ospfStats.mtuRejects==0);
+    Route out;EXPECT(!b.lookup(x.ip,out));
+    Cli cli;setupRouterCli(cli,b);cli.execute("enable");
+    EXPECT(cli.execute("show ip ospf neighbor").find("1500 / 576")!=std::string::npos);
+    cli.execute("conf t");cli.execute("int Gi0/0");cli.execute("ip mtu 576");cli.execute("end");
+    l.run(6*SEC);EXPECT(full(a,b)&&full(b,a));
+    EXPECT(b.lookup(x.ip,out)&&out.metric==2);
+    l.cables[0]->profile.speedMbps=10;l.run();
+    EXPECT(b.lookup(x.ip,out)&&out.metric==11&&full(b,a));
+    cli.execute("conf t");cli.execute("router ospf 2");
+    EXPECT(cli.execute("auto-cost reference-bandwidth 4294968").find('%')==0);
+    cli.execute("auto-cost reference-bandwidth 1000");cli.execute("end");l.run();
+    EXPECT(b.ospfCost(0)==100&&b.lookup(x.ip,out)&&out.metric==101);
+    cli.execute("conf t");cli.execute("int Gi0/0");cli.execute("ip ospf cost 1");cli.execute("end");l.run();
+    EXPECT(b.ospfCost(0)==1&&routerConfig(b).find("ip ospf cost 1\n")!=std::string::npos);
+    EXPECT(b.lookup(x.ip,out)&&out.metric==2);
+    cli.execute("conf t");cli.execute("int Gi0/0");cli.execute("no ip ospf cost");cli.execute("end");l.run();
+    EXPECT(b.ospfCost(0)==100&&b.lookup(x.ip,out)&&out.metric==101);
+    b.ifaces[0].bandwidth=128;EXPECT(b.ospfCost(0)==7812);
+    b.ifaces[0].bandwidth=1;EXPECT(b.ospfCost(0)==65535);
+    cli.execute("conf t");cli.execute("router ospf 2");cli.execute("no auto-cost reference-bandwidth");cli.execute("end");
+    EXPECT(b.ospfReference==100);
+}
+static void largeRouterLsa(){
+    Lab l;Router a,b;
+    l.router(a,{"10.1.1.1"});l.router(b,{"10.1.1.2"});l.wire(a,0,b,0);
+    a.ifaces[0].ipMtu=b.ifaces[0].ipMtu=576;
+    std::vector<std::unique_ptr<Host>> machines;
+    for(int i=1;i<=128;++i){
+        auto h=std::make_unique<Host>();h->eng=&l.e;l.assign(*h);
+        auto p=a.addIface("Gi1/"+std::to_string(i));p->mac=Mac{{2,1,1,0,9,uint8_t(i)}};
+        a.setIp(i,Ipv4(0x0a020001u+(i<<8)),24);a.passiveOspf.insert(i);
+        l.wire(a,i,*h,0);machines.push_back(std::move(h));
+    }
+    l.start({&a,&b});l.run(6*SEC);
+    EXPECT(full(b,a)&&a.fragmentsSent>=3);
+    auto& lsa=b.database.at({0,1,a.rid(),a.rid()}).raw;
+    EXPECT(lsa.size()>1500&&rd16(lsa.data()+22)==130);
+    Route route;
+    for(int i=1;i<=128;++i)EXPECT(b.lookup(Ipv4(0x0a020002u+(i<<8)),route)&&route.origin=='O'&&route.metric==2);
+    l.quiet(a);l.quiet(b);
+}
 static void commands(){
     Lab l;Router a,b;l.router(a,{"10.0.0.1","10.2.0.1"});
     l.router(b,{"10.0.0.2","10.3.0.1"});l.wire(a,0,b,0);
@@ -365,7 +416,7 @@ static void commands(){
     };
     config(cli,"int Gi0/0\nip ospf network point-to-point\nip ospf priority 45\nip ospf cost 22\nexit\n"
         "int Gi0/1\nip ospf dead-interval 240\nip ospf hello-interval 60\nip ospf retransmit-interval 15\nexit\n"
-        "router ospf 2\nnetwork 10.0.0.0 0.255.255.255 area 0\nnetwork 10.2.0.0 0.0.0.255 area 0.0.0.1\n"
+        "router ospf 2\nauto-cost reference-bandwidth 1000\nnetwork 10.0.0.0 0.255.255.255 area 0\nnetwork 10.2.0.0 0.0.0.255 area 0.0.0.1\n"
         "passive-interface Gi0/1\narea 1 stub\narea 1 range 10.2.0.0 255.255.0.0\n"
         "area 255.255.255.255 range 10.4.0.0 255.255.0.0 not-advertise\nmaximum-paths 8\n"
         "redistribute static subnets\nredistribute connected subnets\ndefault-information originate always\ndefault-metric 14 metric-type 1\n");
@@ -391,7 +442,48 @@ static void commands(){
     cli.execute("no ip ospf network");cli.execute("no ip ospf cost");cli.execute("exit");cli.execute("no router ospf 2");
     EXPECT(!a.ospfId&&!a.ospfStatic&&!a.ospfDefault&&a.stubAreas.empty()&&a.ospfRanges.empty()&&!a.ifaces[0].ospfMode&&a.ifaces[0].cost==1);
 }
+static void loopbackFailover(){
+    Lab l;Router a,b,c;Host pc;
+    l.router(a,{"10.12.0.1","10.13.0.1","10.1.0.1"});
+    l.router(b,{"10.12.0.2","10.23.0.2"});
+    l.router(c,{"10.13.0.3","10.23.0.3"});
+    l.pc(pc,"10.1.0.99","10.1.0.1");
+    l.wire(a,0,b,0);l.wire(a,1,c,0);l.wire(b,1,c,1);l.wire(a,2,pc,0);
+    b.routerId={};
+    Cli cli;setupRouterCli(cli,b);
+    auto cmd=[&](const std::string& line){EXPECT(cli.execute(line).find('%')!=0);};
+    for(auto line:{"enable","configure terminal","interface Loopback 0","ip address 10.0.0.2 255.255.255.255",
+                   "no shutdown","exit","int lo0","exit","int Loopback0"})cmd(line);
+    if(b.ifaces.size()!=3){EXPECT(false);return;}
+    auto dst=ip("10.0.0.2");
+    EXPECT(b.online(2)&&!b.wirePort(2)&&b.rid()==dst.v&&b.bgpRid()==dst);
+    for(auto line:{"ip address 10.0.0.2 255.255.255.0","mpls ip","standby 1 ip 10.0.0.3","ip helper-address 10.1.1.1","ip nat inside"})
+        EXPECT(cli.execute(line).find('%')==0);
+    cmd("exit");
+    for(auto line:{"int Loopback0.12","int lo65536","int loopback -2"})EXPECT(cli.execute(line).find('%')==0);
+    cmd("end");EXPECT(b.ifaces.size()==3);
+    EXPECT(routerConfig(b).find("interface Loopback0\n ip address 10.0.0.2 255.255.255.255")!=std::string::npos);
+    l.start({&a,&b,&c});l.run(8*SEC);
+    EXPECT(b.ospfSilent(2)&&b.ospfCost(2)==0);
+    EXPECT(cli.execute("show ip ospf interface").find("LOOPBACK")!=std::string::npos);
+    Route best;
+    EXPECT(a.lookup(dst,best)&&best.metric==1&&best.prefixLen()==32&&best.nextHop==ip("10.12.0.2"));
+    EXPECT(l.reaches(pc,dst));
+    auto n=b.nextPingIdent;b.ping(dst,1);l.run(100*MS);
+    EXPECT(b.pingJobs.at(n).received==1&&b.ifaces[2].arp.empty()&&b.ports[2]->txFrames==0&&b.ports[2]->txDrops==0);
+    l.cut(0,true);l.run(8*SEC);
+    EXPECT(b.online(2)&&a.lookup(dst,best)&&best.metric==2&&best.nextHop==ip("10.13.0.3"));
+    EXPECT(l.reaches(pc,dst));
+    cmd("conf t");cmd("int Lo0");cmd("shutdown");l.run(7*SEC);
+    EXPECT(!b.online(2)&&!a.lookup(dst,best)&&!l.reaches(pc,dst));
+    cmd("no shutdown");l.run(7*SEC);
+    EXPECT(b.online(2)&&l.reaches(pc,dst));
+    l.cut(2,true);l.run();
+    EXPECT(b.online(2)&&b.ports[2]->txFrames==0&&b.ports[2]->txDrops==0);
+}
+#include "NssaChecks.inc"
 int main(){
-    direct();lost();shared();areas();equalCost();changingConfig();largeDatabase();aggregate();commands();
+    nssa();loopbackFailover();
+    direct();lost();shared();areas();equalCost();changingConfig();largeDatabase();aggregate();mtuAndBandwidth();largeRouterLsa();commands();
     std::cout<<checks<<" OSPF checks, "<<failures<<" failures\n";return failures?1:0;
 }

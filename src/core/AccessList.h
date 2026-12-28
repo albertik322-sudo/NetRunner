@@ -1,6 +1,7 @@
 #pragma once
 #include "Frame.h"
 #include "Tcp.h"
+#include "Dscp.h"
 #include <algorithm>
 #include <limits>
 #include <string>
@@ -24,6 +25,7 @@ struct AclEntry {
     bool log=false;
     uint64_t hits=0;
     Ns logged=0;
+    int dscp=-1,precedence=-1;
 };
 struct AclFlow {
     Ipv4 src,dst;
@@ -31,6 +33,7 @@ struct AclFlow {
     uint16_t sport=0,dport=0;
     uint8_t flags=0;
     int icmpType=-1,icmpCode=-1;
+    int dscp=0;
 };
 struct AclVerdict {
     bool permit=false;
@@ -90,6 +93,7 @@ struct Acl {
     }
     static bool matches(const AclEntry& e,const AclFlow& f){
         return e.remark.empty()&&(!e.proto||e.proto==f.proto)&&
+            (e.dscp<0||e.dscp==f.dscp)&&(e.precedence<0||e.precedence==(f.dscp>>3))&&
             matchIp(f.src,e.src,e.srcWild)&&matchIp(f.dst,e.dst,e.dstWild)&&
             matchPort(f.sport,e.srcPortOp,e.srcPort,e.srcPort2)&&
             matchPort(f.dport,e.dstPortOp,e.dstPort,e.dstPort2)&&
@@ -115,8 +119,8 @@ struct Acl {
         return verdict;
     }
     bool permits(Ipv4 src,Ipv4 dst,uint8_t proto,uint16_t sport,uint16_t dport,
-                 uint8_t tcpFlags=0,int icmpType=-1,int icmpCode=-1)const{
-        auto result=check({src,dst,proto,sport,dport,tcpFlags,icmpType,icmpCode});
+                 uint8_t tcpFlags=0,int icmpType=-1,int icmpCode=-1,int dscp=0)const{
+        auto result=check({src,dst,proto,sport,dport,tcpFlags,icmpType,icmpCode,dscp});
         return !result.empty&&result.permit; // a NAT selector requires a positive entry
     }
 
@@ -124,6 +128,8 @@ struct Acl {
     // wildcards and closed port intervals, without enumerating addresses.
     static bool covers(const AclEntry& a,const AclEntry& b){
         if(!a.remark.empty()||!b.remark.empty()||(a.proto&&a.proto!=b.proto)||
+           (a.dscp>=0&&a.dscp!=b.dscp)||
+           (a.precedence>=0&&a.precedence!=(b.dscp>=0?b.dscp>>3:b.precedence))||
            (a.established&&!b.established)||(a.icmpType>=0&&a.icmpType!=b.icmpType)||
            (a.icmpCode>=0&&a.icmpCode!=b.icmpCode))return false;
         auto addresses=[](Ipv4 outer,Ipv4 wild,Ipv4 inner,Ipv4 sub){

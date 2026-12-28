@@ -91,27 +91,108 @@ static void conflict(){
     EXPECT(text.find("lease 0 0 1")!=std::string::npos);
     Router copy;copy.addIface("Gi0/0");Cli restored;setupRouterCli(restored,copy);
     configure(restored,text.c_str());EXPECT(routerConfig(copy)==text);
-    pc.dhcpStart();EXPECT(e.runUntil(500*MS,2000));
+    pc.dhcpStart();EXPECT(e.runUntil(2*SEC,2000));
     EXPECT(pc.dhcpClient.state==DhcpClient::State::Declined&&!pc.ip.v);
     EXPECT(pool.conflicts.count(printer.ip.v)&&pool.leases.empty());
     EXPECT(c.execute("show ip dhcp conflict").find("10.4.0.2")!=std::string::npos);
-    EXPECT(e.runUntil(11*SEC,2000));EXPECT(pc.ip==ip("10.4.0.3"));
+    EXPECT(e.runUntil(19*SEC,2000));EXPECT(pc.ip==ip("10.4.0.3"));
     EXPECT(pc.dhcpClient.state==DhcpClient::State::Bound);
     EXPECT(pool.availableCount(e.now())==251);
     EXPECT(c.execute("show ip dhcp pool").find("251")!=std::string::npos);
     EXPECT(c.execute("show ip dhcp binding").find("BOUND")!=std::string::npos);
     EXPECT(!hostCommand(pc,"ipconfig /release").empty());EXPECT(!pc.ip.v);
-    EXPECT(e.runUntil(12*SEC,2000));EXPECT(pool.leases.empty());
+    EXPECT(e.runUntil(20*SEC,2000));EXPECT(pool.leases.empty());
     EXPECT(e.runUntil(80*SEC,2000));EXPECT(pc.dhcpClient.state==DhcpClient::State::Idle);
     EXPECT(c.execute("clear ip dhcp conflict 10.4.0.2").empty());EXPECT(pool.conflicts.empty());
     configure(c,"ip dhcp excluded-address 10.4.0.2 10.4.0.9\nip dhcp pool SALES\nno lease\nend");
-    EXPECT(pool.leaseTime==86400*SEC);hostCommand(pc,"ipconfig /renew");EXPECT(e.runUntil(81*SEC,2000));
+    EXPECT(pool.leaseTime==86400*SEC);hostCommand(pc,"ipconfig /renew");EXPECT(e.runUntil(88*SEC,2000));
     EXPECT(pc.ip==ip("10.4.0.10"));EXPECT(pool.availableCount(e.now())==244);
     configure(c,"ip dhcp pool SALES\nnetwork 10.4.0.0 255.255.255.0");
     EXPECT(pool.leases.size()==1);
     EXPECT(!c.execute("lease 0").empty());EXPECT(!c.execute("lease 1 24").empty());
     EXPECT(!c.execute("lease 0 0 67").empty());
     configure(c,"ip dhcp pool B");EXPECT(!c.execute("network 10.4.0.0 255.255.255.128").empty());
+}
+static void retransmissions(){
+    Ns time=0;
+    DhcpClient d;
+    DhcpServer server;server.serverIp=ip("10.2.0.1");server.mask=Ipv4(maskBits(24));
+    server.poolStart=ip("10.2.0.100");server.poolEnd=ip("10.2.0.150");
+    server.leaseTime=900*SEC;
+    std::vector<DhcpPkt> tx;
+    d.now=[&](){return time;};d.chaddr=mac(1);
+    d.send=[&](const DhcpPkt& pkt){tx.push_back(pkt);};
+    std::vector<Ns> probes;
+    d.probe=[&](Ipv4 addr){EXPECT(addr==server.poolStart);probes.push_back(time);};
+    int announce=0,defend=0;
+    d.announce=[&](Ipv4 addr,bool first){EXPECT(addr==server.poolStart);++(first?announce:defend);};
+    d.start();
+    auto xid=d.xid;
+    for(Ns delay:{4,8,16,32,64,64,64}){
+        EXPECT(tx.back().xid==xid&&tx.back().msgType()==DHCP_DISCOVER);
+        EXPECT(tx.back().secs==time/SEC);
+        EXPECT(d.retryAt>=time+(delay-1)*SEC&&d.retryAt<=time+(delay+1)*SEC);
+        time=d.retryAt;d.tick();
+    }
+    auto discovery=tx.back();
+    auto offer=server.handle(discovery,time);EXPECT(offer&&offer->option(61));
+    if(!offer)return;
+    d.handle(*offer,d.chaddr);auto req=tx.back();
+    EXPECT(req.xid==xid&&req.secs==discovery.secs&&req.msgType()==DHCP_REQUEST);
+    EXPECT(req.opt(61)==discovery.opt(61)&&req.opt(55)==discovery.opt(55));
+    auto requestTime=time;
+    auto firstAck=server.handle(req,time);EXPECT(firstAck);
+    // Drop the first reply. A wrong identifier and a malformed lease must not
+    // configure the address in the meantime.
+    auto bad=*firstAck;bad.removeOption(61);bad.addOpt(61,{1,123});d.handle(bad,d.chaddr);
+    bad=*firstAck;bad.removeOption(51);d.handle(bad,d.chaddr);
+    bad=*firstAck;bad.options.front().second[0]=DHCP_NAK;bad.removeOption(54);d.handle(bad,d.chaddr);
+    EXPECT(d.state==DhcpClient::State::Requesting);
+    time=d.retryAt;d.tick();
+    EXPECT(tx.back().options==req.options&&tx.back().xid==xid&&tx.back().secs==req.secs);
+    auto secondAck=server.handle(tx.back(),time);EXPECT(secondAck);
+    auto ackTime=time;d.handle(*secondAck,d.chaddr);
+    EXPECT(d.state==DhcpClient::State::Probing&&!d.usable()&&d.probes==0);
+    for(int count=1;count<=3;++count){
+        time=d.retryAt;d.tick();
+        EXPECT(d.probes==count&&!d.usable()&&probes.size()==size_t(count));
+        EXPECT(time>=ackTime+(count==1?0:SEC)&&time<=ackTime+(count==1?SEC:2*SEC));
+        ackTime=time;
+    }
+    EXPECT(probes[1]-probes[0]>=SEC&&probes[1]-probes[0]<=2*SEC);
+    EXPECT(probes[2]-probes[1]>=SEC&&probes[2]-probes[1]<=2*SEC);
+    EXPECT(d.retryAt==time+2*SEC);
+    time=d.retryAt;d.tick();
+    EXPECT(d.usable()&&announce==1&&d.leaseExpiry==requestTime+900*SEC);
+    time=d.t1;d.tick();EXPECT(d.usable()&&d.state==DhcpClient::State::Renewing);
+    EXPECT(!tx.back().flags&&tx.back().ciaddr==server.poolStart&&!tx.back().option(54));
+    EXPECT(d.retryAt-time==(d.t2-time)/2);
+    time=d.t2;d.tick();EXPECT(d.usable()&&d.state==DhcpClient::State::Rebinding);
+    EXPECT(tx.back().flags==0x8000&&tx.back().ciaddr==server.poolStart&&!tx.back().option(54));
+    d.disconnect();d.start(true);EXPECT(d.state==DhcpClient::State::Rebooting);
+    EXPECT(tx.back().msgType()==DHCP_REQUEST&&tx.back().number(50)==server.poolStart.v&&!tx.back().option(54));
+    auto ret=server.handle(tx.back(),time);EXPECT(ret&&ret->msgType()==DHCP_ACK);
+    if(!ret)return;
+    d.handle(*ret,d.chaddr);for(int i=0;i<4;i++){time=d.retryAt;d.tick();}
+    EXPECT(d.usable()&&announce==2);
+    d.defend();EXPECT(d.usable()&&defend==1);
+    time+=11*SEC;d.defend();EXPECT(d.usable()&&defend==2);
+    ++time;d.defend();EXPECT(!d.usable()&&d.state==DhcpClient::State::Declined);
+    EXPECT(tx.back().msgType()==DHCP_DECLINE&&d.retryAt==time+10*SEC);
+    d.disconnect();d.start(true);EXPECT(d.state==DhcpClient::State::Selecting);
+}
+static void validateOptions(){
+    std::vector<uint8_t> bytes;
+    for(auto option:std::vector<std::pair<int,std::vector<uint8_t>>>{
+        {1,{255,255,255}},{3,{1}},{6,{}},{51,{1,2,3,4,5}},{53,{1}},{54,{}},{61,{1}},{82,{1,2,3}}
+    }){
+        auto bad=request(1,2,DHCP_DISCOVER);bad.addOpt(uint8_t(option.first),option.second);
+        bad.write(bytes);EXPECT(!DhcpPkt::parse(bytes.data(),bytes.size()));
+    }
+    auto bad=request(1,2,DHCP_DISCOVER);bad.addOpt(61,std::vector<uint8_t>(256,1));bad.write(bytes);EXPECT(bytes.empty());
+    EXPECT(!DhcpPkt::parse(nullptr,512));
+    auto good=request(1,2,DHCP_DISCOVER);good.write(bytes);bytes[243]=0;
+    EXPECT(!DhcpPkt::parse(bytes.data(),bytes.size()));
 }
 static void relay(){
     Engine e;Router gateway,server;Host pc;Cli c;pc.eng=gateway.eng=server.eng=&e;
@@ -123,14 +204,56 @@ static void relay(){
     auto a=connect(p,gateway.ports[0].get());auto b=connect(gateway.ports[1].get(),server.ports[0].get());
     setupRouterCli(c,server);
     configure(c,"ip route 10.0.0.0 255.255.255.0 10.1.0.1\nip dhcp pool CLIENTS\nnetwork 10.0.0.0 255.255.255.0\ndefault-router 10.0.0.1\nlease 0 0 1\nend");
-    pc.dhcpStart();EXPECT(e.runUntil(SEC,10000));EXPECT(pc.ip==ip("10.0.0.2"));
+    Cli gc;setupRouterCli(gc,gateway);
+    configure(gc,"ip dhcp relay information option\nend");
+    EXPECT(routerConfig(gateway).find("ip dhcp relay information option")!=std::string::npos);
+    std::vector<Ns> probes,announcements;
+    int requests=0,replies=0,direct=0,delivered=0;
+    auto inspect=[&](const FrameSight& s,bool access){
+        auto p=s.frame->data()+14;auto n=s.frame->size()-14;
+        if(rd16(p-2)==ETH_ARP){
+            auto arp=ArpPkt::parse(p,n);if(!arp||!access||s.dir||arp->op!=1)return;
+            if(!arp->spa.v)probes.push_back(s.time);
+            if(arp->spa==arp->tpa&&arp->spa.v)announcements.push_back(s.time);
+            return;
+        }
+        auto h=Ipv4Hdr::parse(p,n);if(!h||h->proto!=PROTO_UDP||n<28)return;
+        auto d=DhcpPkt::parse(p+28,n-28);EXPECT(d);if(!d)return;
+        EXPECT(d->option(61)&&*d->option(61)==d->ethernetId());
+        if(access){
+            EXPECT(!d->option(82));if(s.dir)++delivered;
+        }else if(d->giaddr.v){
+            EXPECT(d->giaddr==gateway.ifaces[0].ip&&rd16(p+20)==67&&rd16(p+22)==67);
+            EXPECT(d->option(82)&&*d->option(82)==gateway.relayOption(0));
+            if(d->op==1){EXPECT(d->hops==1);++requests;}else ++replies;
+        }else{
+            EXPECT(!d->option(82)&&d->ciaddr.v);++direct;
+        }
+    };
+    a->observe=[&](const FrameSight& s){inspect(s,true);};
+    b->observe=[&](const FrameSight& s){inspect(s,false);};
+    pc.dhcpStart();EXPECT(e.runUntil(2*SEC,10000));EXPECT(!pc.ip.v);
+    EXPECT(hostCommand(pc,"ipconfig").find("ARP")!=std::string::npos);
+    auto xid=pc.dhcpClient.xid;
+    hostCommand(pc,"ipconfig /renew");EXPECT(pc.dhcpClient.xid==xid);
+    EXPECT(e.runUntil(10*SEC,10000));EXPECT(pc.ip==ip("10.0.0.2"));
+    EXPECT(probes.size()==3&&announcements.size()==2);
+    if(announcements.size()==2)EXPECT(announcements[1]-announcements[0]==2*SEC);
+    EXPECT(requests==2&&replies==2&&delivered==2&&!direct);
     auto first=pc.dhcpClient.leaseExpiry;
     EXPECT(first>60*SEC);EXPECT(e.runUntil(32*SEC,10000));
     EXPECT(pc.dhcpClient.leaseExpiry>first&&pc.dhcpClient.state==DhcpClient::State::Bound);
+    EXPECT(direct==2);
+    hostCommand(pc,"ipconfig /renew");
+    EXPECT(pc.ip==ip("10.0.0.2")&&pc.dhcpClient.usable());EXPECT(e.runUntil(32500*MS,10000));
+    EXPECT(direct==4&&delivered==4&&requests==2&&replies==2);
     EXPECT(pc.dhcpRelease());EXPECT(e.runUntil(33*SEC,10000));
     EXPECT(server.pools.at("CLIENTS").leases.empty());
 }
+#include "DhcpWan.inc"
 int main(){
+    classlessOptions();wanLease(false);wanLease(true);
+    classlessHostRouting();wanConflicts();dualLeaseRelay();
     auto packet=request(7,42,DHCP_DISCOVER);
     std::vector<uint8_t> bytes;packet.write(bytes);
     EXPECT(bytes.size()==300&&bytes[243]==255);
@@ -143,6 +266,6 @@ int main(){
     EXPECT(bytes.size()==321&&bytes.back()==255);
     auto longPacket=DhcpPkt::parse(bytes.data(),bytes.size());
     EXPECT(longPacket&&longPacket->options==packet.options);
-    allocation();clientTimers();conflict();relay();
+    allocation();clientTimers();retransmissions();validateOptions();conflict();relay();
     std::cout<<checks<<" checks, "<<failures<<" failures\n";return failures!=0;
 }

@@ -43,6 +43,16 @@ struct AccessEditor {
         int proto=aclProtocolNumber(lower(str(v,"protocol").toStdString()));
         if(proto<0)return "Выберите протокол или введите его номер от 1 до 255.";
         e.proto=uint8_t(proto);
+        auto tag=lower(str(v,"dscp").simplified().toStdString());
+        if(!tag.empty()){
+            if(tag.rfind("precedence ",0)==0){
+                e.precedence=ds::precedence(tag.substr(11));
+                if(e.precedence<0)return "Укажите precedence от 0 до 7.";
+            }else{
+                e.dscp=ds::parse(tag);
+                if(e.dscp<0)return "Введите DSCP от 0 до 63, обозначение EF, AF41 или precedence 5.";
+            }
+        }
         if(proto==PROTO_ICMP&&!str(v,"icmp").isEmpty()){
             e.icmpType=aclIcmpNumber(lower(str(v,"icmp").toStdString()));
             if(e.icmpType<0)return "Проверьте тип ICMP.";
@@ -72,6 +82,8 @@ struct AccessEditor {
         int proto=aclProtocolNumber(lower(str(v,"protocol").toStdString()));
         if(!f.src.v||!f.dst.v||proto<=0)return {{"error","Для пробы нужны IPv4 отправителя и получателя и конкретный протокол."}};
         f.proto=uint8_t(proto);
+        auto tag=str(v,"dscp");
+        if(!tag.isEmpty()&&(f.dscp=ds::parse(tag.toStdString()))<0)return {{"error","Укажите DSCP от 0 до 63 или обозначение, например EF."}};
         if(proto==PROTO_TCP||proto==PROTO_UDP){
             int sport=num(v,"sport",-1),dport=num(v,"dport",-1);
             if(sport<0||sport>65535||dport<0||dport>65535)return {{"error","Проверьте номера обоих портов."}};
@@ -134,6 +146,7 @@ struct AccessEditor {
                          {"source",scope(e.src,e.srcWild)},{"destination",scope(e.dst,e.dstWild)},
                          {"sportOp",e.srcPortOp},{"sport",e.srcPort},{"sportEnd",e.srcPort2},
                          {"dportOp",e.dstPortOp},{"dport",e.dstPort},{"dportEnd",e.dstPort2},
+                         {"dscp",e.precedence>=0?"precedence "+QString::number(e.precedence):e.dscp>=0?qs(ds::name(e.dscp)):QString()},
                          {"established",e.established},{"log",e.log},{"remark",qs(e.remark)},
                          {"icmp",e.icmpType>=0?qs(aclIcmp(e.icmpType)):QString()},
                          {"code",e.icmpCode>=0?QString::number(e.icmpCode):QString()},

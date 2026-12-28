@@ -1,3 +1,4 @@
+#include "NatSourceAdvice.h"
 namespace {
 Map natState(Router& r){
     auto& n=r.nat;
@@ -12,19 +13,72 @@ Map natState(Router& r){
         auto& range=n.pools.at(n.pool);
         dynamic=QString(n.patEnabled?"PAT":"SNAT")+"  ·  "+ipText(range.first)+" – "+ipText(range.last)+"  ·  ACL "+qs(r.natList);
     }
-    List active;
+    const auto now=r.eng?r.eng->now():0;
+    Map timers;
+    for(const auto& item:n.timers())timers[QString::fromLatin1(item.name)]=int(item.value/SEC);
+    List active,services;
+    for(auto& [key,seconds]:n.serviceTimeouts)services<<Map{{"proto",key.first},{"port",key.second},{"seconds",int(seconds/SEC)}};
     for(auto& entry:n.table){
         if(active.size()>=48)break;
         auto pair=[&](Ipv4 ip,uint16_t p){return ipText(ip)+(entry.proto?":"+QString::number(p):QString());};
-        active<<Map{{"source",pair(entry.insideLocal,entry.ilPort)},{"global",pair(entry.insideGlobal,entry.igPort)},
+        List peers;
+        for(auto& [remote,f]:entry.peers){
+            if(peers.size()>=8)break;
+            peers<<Map{{"server",ipText(remote.first)+(remote.second?":"+QString::number(remote.second):QString())},
+                       {"state",QString::fromUtf8(f.text())},{"seconds",n.remaining(n.deadline(entry,remote.second,f),now)},
+                       {"tx",qulonglong(f.sent)},{"rx",qulonglong(f.received)}};
+        }
+        active<<Map{{"peers",peers},{"count",int(entry.peers.size())},{"seconds",n.remaining(n.lastDeadline(entry),now)},
+                    {"source",pair(entry.insideLocal,entry.ilPort)},{"global",pair(entry.insideGlobal,entry.igPort)},
                     {"protocol",entry.proto==6?"TCP":entry.proto==17?"UDP":entry.proto==1?"ICMP":"IP"}};
     }
-    return {{"rules",rules},{"dynamic",dynamic},{"table",active},{"count",int(n.table.size())},
+    return {{"filter",int(n.filtering)},{"preserve",n.preservePort},{"parity",n.parity},{"paired",n.paired},
+            {"maximum",n.maxEntries},{"timers",timers},{"services",services},{"flows",int(n.flowCount())},
+            {"filtered",qulonglong(n.rejected)},{"orphaned",qulonglong(n.orphaned)},{"expired",qulonglong(n.expired)},{"ended",qulonglong(n.ended)},
+            {"created",qulonglong(n.created)},{"rules",rules},{"hairpin",n.hairpin},{"reflected",qulonglong(n.reflected)},{"dynamic",dynamic},{"advice",patAdvice(r)},{"table",active},{"count",int(n.table.size())},
             {"in",qulonglong(n.incoming)},{"out",qulonglong(n.outgoing)},{"dropped",qulonglong(n.exhausted)}};
 }
 QString configureNat(Router& r,const Map& v){
     QString mode=str(v,"mode");
     auto& n=r.nat;
+    if(mode=="service"){
+        int seconds=flag(v,"remove")?0:num(v,"seconds",-1);
+        auto now=r.eng?r.eng->now():0;n.age(now);
+        if((!flag(v,"remove")&&seconds<1)||!n.setService(num(v,"proto"),num(v,"port"),seconds))
+            return "Для TCP или UDP укажите порт от 1 до 65535 и время от 1 до 604800 секунд. Допустимо до 256 настроек.";
+        n.age(now);return {};
+    }
+    if(mode=="policy"){
+        int maximum=v.contains("maximum")?num(v,"maximum",-1):int(n.maxEntries);
+        int filter=v.contains("filter")?num(v,"filter",-1):int(n.filtering);
+        if(maximum<1||maximum>8192)return "Укажите лимит от 1 до 8192 динамических записей.";
+        if(filter<0||filter>2)return "Выберите режим фильтрации PAT.";
+        auto timers=v.value("timers").toMap();
+        if(v.contains("timers")&&v.value("timers").typeId()!=QMetaType::QVariantMap)return "Проверьте таймеры NAT.";
+        Nat validate;
+        for(const auto& key:timers.keys()){
+            int seconds=num(timers,key,-1);
+            if(seconds<1||!validate.setTimer(key.toStdString(),seconds))
+                return "Проверьте таймеры NAT. Для каждого укажите целое число от 1 до 604800 секунд.";
+        }
+        auto now=r.eng?r.eng->now():0;n.age(now);
+        n.filtering=Nat::Filter(filter);n.maxEntries=unsigned(maximum);
+        if(v.contains("preserve"))n.preservePort=flag(v,"preserve");
+        if(v.contains("parity"))n.parity=flag(v,"parity");
+        if(v.contains("paired"))n.paired=flag(v,"paired");
+        for(const auto& key:timers.keys())n.setTimer(key.toStdString(),num(timers,key));
+        n.age(now);return {};
+    }
+    if(mode=="hairpin"){n.hairpin=flag(v,"enabled");return {};}
+    const bool reassign=mode=="reassign";
+    if(reassign){
+        const auto hint=patAdvice(r);
+        if(hint.isEmpty()||str(v,"guard")!=str(hint,"guard")||str(v,"inside")!=str(hint,"inside")||
+           str(v,"outside")!=str(hint,"outside")||flag(v,"routed")||flag(v,"remove"))
+            return "Порты или правило изменились. Проверьте предложение заново.";
+        if(!n.table.empty())return "В таблице остались действующие трансляции. Дождитесь их завершения.";
+        mode="pat";
+    }
     const bool dynamic=mode=="pat"||mode=="pool";
     auto local=address(str(v,"local")),global=address(str(v,"global"));
     int proto=mode=="tcp"?6:mode=="udp"?17:0;
@@ -37,8 +91,9 @@ QString configureNat(Router& r,const Map& v){
     int inside=portIndex(r,str(v,"inside").toStdString()),outside=portIndex(r,str(v,"outside").toStdString());
     if(inside<0||outside<0||inside==outside)return "Выберите два разных порта для внутренней и внешней сети.";
     auto& lan=r.ifaces[inside];auto& wan=r.ifaces[outside];
+    if(lan.loopback||wan.loopback)return "Для NAT выберите два порта с линиями связи.";
     if(!lan.vrf.empty()||!wan.vrf.empty())return "Для NAT выберите два порта общей таблицы.";
-    if(!lan.ip.v||!wan.ip.v)return "Сначала укажите адреса внутреннего и внешнего портов на вкладке «Порты».";
+    if(!lan.ip.v||(!wan.ip.v&&!(mode=="pat"&&r.wan.count(outside))))return "Сначала укажите адреса внутреннего и внешнего портов на вкладке «Порты».";
     if(r.natInside.count(outside)||r.natOutside.count(inside))return "Порты уже используются в обратном направлении. Проверьте их роль на вкладке «Порты».";
     auto conflict=[&](Ipv4 lo,Ipv4 hi){
         for(const auto& in:r.ifaces)if(in.ip.v>=lo.v&&in.ip.v<=hi.v)return true;
@@ -46,7 +101,7 @@ QString configureNat(Router& r,const Map& v){
         return false;
     };
     if(dynamic){
-        if(n.dynamic()||r.natPort>=0)return "Уже действует правило исходящей трансляции. Сначала удалите его или измените через CLI.";
+        if(!reassign&&(n.dynamic()||r.natPort>=0))return "Уже действует правило исходящей трансляции. Сначала удалите его или измените через CLI.";
         auto source=Ipv4(lan.ip.v&lan.mask.v),wild=Ipv4(~lan.mask.v);
         if(flag(v,"routed")){
             auto requested=Ipv4::parse(str(v,"sourceNetwork").toStdString());
@@ -81,7 +136,8 @@ QString configureNat(Router& r,const Map& v){
             int i=0;do{acl="lan"+std::to_string(++i);}while(r.findAcl(acl)>=0);
             Acl list;list.name=acl;list.entries.push_back(rule);r.acls.push_back(list);
         }
-        n.clearDynamic();r.natList=acl;
+        if(!reassign)n.clearDynamic();
+        r.natList=acl;
         if(mode=="pat"){r.natPort=outside;n.insideGlobal=wan.ip;}
         else{r.natPort=-1;n.pools[poolName]=pool;n.pool=poolName;n.patEnabled=flag(v,"overload");}
     }else{

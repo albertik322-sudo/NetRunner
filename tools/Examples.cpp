@@ -46,7 +46,12 @@ int main(int argc,char** argv){
     if(!b.exportTask(file)||!b.open(file)||b.practiceId()!=33||!b.grade().contains(false))return 8;
     b.example(37);
     b.execute(3,"enable\nconf t\nrouter bgp 65001\nneighbor 192.0.2.2 remote-as 64550\nnetwork 10.37.1.0 mask 255.255.255.0\nend");
-    if(b.grade().contains(false)||!write("07-cities","Нижний Новгород и Казань через BGP"))return 9;
+    if(b.grade().contains(false))return 9;
+    auto circuit=[&](int line,int km,int forward,int back){
+        return b.configure(line,{{"op","physical"},{"checkReach",false},{"queueLimit",128},{"speedMbps",0},{"berExponent",0},
+                            {"transit",Map{{"fiberKm",km},{"delayAB",forward},{"delayBA",back}}}});
+    };
+    if(!circuit(7,204,1,2)||!circuit(8,306,3,1)||!write("07-cities","Нижний Новгород и Казань через BGP"))return 9;
     b.example(38);
     auto policy=b.tunnelSuggestion(3,5);
     policy.insert({{"op","protocol"},{"kind","tunnel"},{"protocol",vpn::wireAvailable?"wireguard":"gre"},{"id",1},{"mirror",true},{"peerId",5}});
@@ -260,7 +265,9 @@ int main(int argc,char** argv){
         b.browse(1,"10.22.2.10");b.advance(SEC);
         if(!b.webPage(1).contains("собран")||b.events("ESP",0).isEmpty())return 24;
         if(translated){
-            b.advance(22*SEC);
+            // The HTTP connection is reusable for 5 seconds. Its FIN
+            // restarts the NAT timer. Look for an actual keepalive.
+            for(int i=0;i<32&&b.events("NAT-T",0).isEmpty();++i)b.advance(SEC);
             if(b.events("NAT-T",0).isEmpty()||!write("25-natt","Офис за NAT"))return 26;
         }else if(!write("22-ipsec","Что видит провайдер"))return 24;
     }

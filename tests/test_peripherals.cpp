@@ -1,6 +1,7 @@
 #include "Bridge.h"
 #include <QCoreApplication>
 #include <QTemporaryDir>
+#include <QJsonDocument>
 #include <iostream>
 
 int main(int argc,char** argv){
@@ -36,12 +37,18 @@ int main(int argc,char** argv){
     EXPECT(action(1,"print",2,"Курсовая работа"));b.advance(100*MS);
     EXPECT(jobs().size()==1&&!flag(jobs().value(0).toMap(),"done"));
     b.advance(SEC);EXPECT(events("IPP"));EXPECT(num(get(1),"received")==1);
+    EXPECT(action(1,"job",2));b.advance(SEC);EXPECT(num(get(1)["print"].toMap(),"state")==5);
+    b.advance(SEC);EXPECT(action(1,"job",2));b.advance(SEC);EXPECT(num(get(1)["print"].toMap(),"state")==9);
+    EXPECT(action(1,"printer",2));b.advance(SEC);EXPECT(num(get(1)["print"].toMap(),"ppm")==20);
     EXPECT(str(jobs().value(0).toMap(),"body")=="Курсовая работа"&&num(get(2),"received")==1);
     QString large=QString(3000,QString("б")[0]);EXPECT(action(7,"print",2,large));b.advance(3*SEC);
     EXPECT(str(jobs().value(0).toMap(),"body")==large);
     EXPECT(set(2,{{"enabled",false}}));EXPECT(action(1,"print",2,"test"));b.advance(SEC);
     EXPECT(jobs().size()==2&&str(get(1),"result").contains("ответа"));
-    EXPECT(set(2,{{"enabled",true}}));EXPECT(action(2,"clear"));EXPECT(jobs().isEmpty());
+    EXPECT(!set(2,{{"enabled",true},{"ppm",0}}));
+    EXPECT(set(2,{{"enabled",true},{"ppm",60}}));
+    EXPECT(action(7,"cancelJob",2));b.advance(SEC);EXPECT(num(jobs().value(0).toMap(),"state")==7);
+    EXPECT(action(2,"clear"));EXPECT(jobs().isEmpty());
     EXPECT(action(1,"watch",4));b.advance(SEC);
     EXPECT(events("RTSP")&&events("RTP"));auto v=video(1);
     EXPECT(flag(v,"active")&&num(v,"frames")==5&&num(v,"received")==25);
@@ -49,6 +56,9 @@ int main(int argc,char** argv){
     EXPECT(action(7,"watch",4));b.advance(SEC);
     EXPECT(!flag(video(7),"active")&&str(get(7),"result").contains("453"));
     EXPECT(str(v,"image")!=str(video(1),"image"));
+    EXPECT(action(1,"pause"));b.advance(SEC);EXPECT(flag(video(1),"paused")&&flag(video(4),"paused"));
+    int paused=num(video(4),"sent");b.advance(3*SEC);EXPECT(num(video(4),"sent")==paused);
+    EXPECT(action(1,"resume"));b.advance(SEC);EXPECT(num(video(4),"sent")>paused&&events("RTCP"));
     EXPECT(action(1,"stop"));b.advance(SEC);
     EXPECT(!flag(video(1),"active")&&!flag(video(4),"active"));
     auto sent=num(video(4),"sent");b.advance(SEC);EXPECT(num(video(4),"sent")==sent);
@@ -63,6 +73,13 @@ int main(int argc,char** argv){
     EXPECT(action(1,"measure",5));b.advance(SEC);EXPECT(str(get(1),"response").isEmpty());
     EXPECT(b.configure(sensorWire,{{"op","line"},{"enabled",true}}));b.advance(80*SEC);
     EXPECT(str(get(1),"response")=="-3.2");
+    EXPECT(action(1,"observe",5));b.advance(SEC);
+    EXPECT(num(get(5),"observers")==1&&flag(get(1)["coap"].toMap(),"active"));
+    EXPECT(set(5,{{"enabled",true},{"temperature",271},{"lamp",true}}));b.advance(SEC);
+    EXPECT(str(get(1)["coap"].toMap(),"reading")=="27.1"&&num(get(1)["coap"].toMap(),"changes")==2);
+    EXPECT(action(1,"unobserve"));b.advance(SEC);EXPECT(!num(get(5),"observers"));
+    EXPECT(set(5,{{"enabled",true},{"temperature",-32},{"lamp",true}}));b.advance(SEC);
+    EXPECT(str(get(1),"response")=="27.1");
     EXPECT(action(3,"call",6));b.advance(2*SEC);
     EXPECT(events("SIP")&&flag(call(3),"talk")&&flag(call(6),"talk"));
     EXPECT(num(call(6),"received")>50&&num(call(3),"received")>50);
@@ -72,10 +89,26 @@ int main(int argc,char** argv){
     EXPECT(flag(call(6),"incoming")&&!flag(call(3),"talk"));
     EXPECT(action(6,"accept"));b.advance(SEC);EXPECT(flag(call(3),"talk"));
     b.advance(9*SEC);EXPECT(!flag(call(6),"active")&&num(call(3),"received")==400);
+    EXPECT(num(call(6)["quality"].toMap(),"reports")>0&&num(call(3)["quality"].toMap(),"lost")==0);
+    auto sound=[&](int id){return call(id)["quality"].toMap();};
+    EXPECT(num(sound(3),"played")==400&&!num(sound(3),"gaps")&&str(sound(3),"sound")==QString(50,'1'));
+    EXPECT(flag(sound(6),"remoteXr")&&num(sound(6),"remoteBuffer")==60);
+    bool extended=false;
+    for(const auto& item:b.events("RTCP",0)){
+        auto entry=b.details(num(item.toMap(),"serial"));
+        extended|=QJsonDocument::fromVariant(entry).toJson().contains("RTCP XR");
+    }
+    EXPECT(extended);
+    EXPECT(b.configure(3,{{"op","station"},{"action","call"},{"target",ip(6)},{"seconds",5},{"adaptive",true}}));
+    b.advance(SEC);EXPECT(action(6,"accept"));b.advance(7*SEC);
+    EXPECT(flag(sound(3),"adaptive")&&num(sound(3),"buffer")==20&&num(sound(3),"peak")==60);
+    EXPECT(flag(sound(6),"remoteAuto")&&num(sound(6),"remoteBuffer")<=60&&num(sound(6),"remoteBuffer")>=20);
+    EXPECT(!b.configure(3,{{"op","station"},{"action","call"},{"target",ip(6)},{"seconds",61}}));
     EXPECT(!action(6,"accept"));EXPECT(!action(1,"call",1));
     EXPECT(action(3,"call",6));b.advance(SEC);EXPECT(action(6,"end"));b.advance(SEC);EXPECT(!flag(call(3),"active"));
     QTemporaryDir tmp;auto url=QUrl::fromLocalFile(tmp.filePath("devices.ntt"));
     auto saved=b.snapshot();EXPECT(b.save(url));EXPECT(b.open(url));b.advance(40*SEC);EXPECT(b.snapshot()==saved);
+    EXPECT(num(get(2),"ppm")==60);
     EXPECT(!flag(get(6),"answer")&&flag(get(5),"lamp")&&num(get(5),"temperature")==-32);
     EXPECT(action(1,"lamp",5,"0"));b.advance(SEC);EXPECT(!flag(get(5),"lamp"));
     EXPECT(action(1,"watch",4));b.advance(SEC);EXPECT(b.configure(4,{{"op","power"}}));

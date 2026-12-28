@@ -21,10 +21,19 @@ Map Bridge::lessonExchange(bool retry) {
     if(retry){
         if(dhcp)h->dhcpStart();
         else{
-            if(full)h->dns.cache.erase(site.toStdString()+"|1");
+            // Explicit replay asks for a full TCP handshake and an uncached
+            // page. Other browser sessions remain intact.
+            auto host=site.toStdString();
+            if(full){h->dns.cache.erase(host+"|1");h->dns.cache.erase(host+"|0");}
+            auto key="http "+host+" "+peer->ip.str()+":80/";
+            h->browser.cache.erase(key);
+            auto conn=h->sourceFor(peer->ip).str()+" "+peer->ip.str()+" "+host;
+            if(auto it=h->browser.idle.find(conn);it!=h->browser.idle.end()){
+                h->tcp.callbacks.erase(it->second.id);h->tcp.closeConn(it->second.id);h->browser.idle.erase(it);
+            }
             browse(1,site);
         }
-        advance(600*MS);
+        advance(dhcp?8*SEC:600*MS);
     }
     const auto serverIp=peer->adapter(0).ip;
     List pending,complete;
@@ -36,7 +45,8 @@ Map Bridge::lessonExchange(bool retry) {
         if(pending.empty())wire=r.wire;
         pending<<Map{{"kind",kind},{"serial",r.serial},{"forward",r.a==1},{"proto",r.protocol},{"summary",r.summary}};
     };
-    for(const auto& r:records){
+    for(auto item:captureOrder){
+        const auto& r=*item;
         if(r.serial<=since||!r.received||(r.a!=1&&r.b!=1))continue;
         if(!pending.empty()&&r.wire!=wire)pending.clear();
         bool out=r.a==1;
@@ -78,16 +88,20 @@ Map Bridge::lessonExchange(bool retry) {
         }
         if(dhcp||ip->proto!=PROTO_TCP||(out?ip->dst:ip->src)!=serverIp||(out?ip->src:ip->dst)!=local.ip)continue;
         auto t=TcpHdr::parse(p,size);if(!t||(out?t->dport:t->sport)!=80)continue;
+        if(tcpChecksum(ip->src,ip->dst,p,size))continue;
+        // ECE and CWR on SYN negotiate ECN. They do not form additional
+        // steps. Keep the DNS pair if a previous connect was refused.
         const int offset=full?2:0;
-        if(out&&t->flags==TCP_SYN){
-            if(full&&pending.size()!=2)continue;
-            if(!full)pending.clear();
+        const auto control=t->flags&~TCP_ECN;
+        if(out&&control==TCP_SYN&&size==t->headerLen()){
+            if(pending.size()<offset)continue;
+            pending=pending.mid(0,offset);
             clientPort=t->sport;clientSeq=t->seq+1;add(r,"syn");continue;
         }
         if((out?t->sport:t->dport)!=clientPort)continue;
         const auto n=pending.size()-offset;
-        if(!out&&n==1&&t->flags==(TCP_SYN|TCP_ACK)&&t->ack==clientSeq){serverSeq=t->seq+1;add(r,"synAck");}
-        if(out&&n==2&&t->flags==TCP_ACK&&t->seq==clientSeq&&t->ack==serverSeq)add(r,"ack");
+        if(!out&&n==1&&control==(TCP_SYN|TCP_ACK)&&t->ack==clientSeq&&size==t->headerLen()){serverSeq=t->seq+1;add(r,"synAck");}
+        if(out&&n==2&&control==TCP_ACK&&t->seq==clientSeq&&t->ack==serverSeq&&size==t->headerLen())add(r,"ack");
         if(r.protocol!="HTTP")continue;
         auto header=TcpHdr::LEN+t->options.size();
         if(header>=size)continue;
@@ -101,6 +115,8 @@ Map Bridge::lessonExchange(bool retry) {
         }
     }
     if(complete.empty()){
+        if(dhcp&&local.dhcpClient.state==DhcpClient::State::Probing)
+            return error("Сервер подтвердил аренду. ПК проверяет адрес через ARP. Дождитесь трёх проб и откройте разбор ещё раз.");
         if(dhcp)return error("Пока нет подтверждённой выдачи адреса. Дождитесь адреса на ПК1 или запросите его повторно.",true);
         return error(full?"Для разбора нужен полный обмен от первого запроса имени до ответа сайта. Запросите страницу ещё раз. ПК1 заново запросит адрес сайта.":
                      "В журнале пока нет ответа сайта. Включите «Сайт HTTP» на Сервере2, затем откройте сайт по имени на ПК1.",true);

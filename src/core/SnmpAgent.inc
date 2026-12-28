@@ -24,18 +24,31 @@ String bare(const Oid& name){
         case 9:return "ifLastChange";
         case 10:return "ifInOctets";
         case 11:return "ifInUcastPkts";
+        case 14:return "ifInErrors";
         case 16:return "ifOutOctets";
         case 17:return "ifOutUcastPkts";
+        case 19:return "ifOutDiscards";
+        case 20:return "ifOutErrors";
         }
     }
     if(name.size()==12&&name==ext(name[10],name[11])){
         switch(name[10]){
         case 1:return "ifName";
+        case 2:return "ifInMulticastPkts";
+        case 3:return "ifInBroadcastPkts";
+        case 4:return "ifOutMulticastPkts";
+        case 5:return "ifOutBroadcastPkts";
         case 6:return "ifHCInOctets";
         case 7:return "ifHCInUcastPkts";
+        case 8:return "ifHCInMulticastPkts";
+        case 9:return "ifHCInBroadcastPkts";
         case 10:return "ifHCOutOctets";
         case 11:return "ifHCOutUcastPkts";
+        case 12:return "ifHCOutMulticastPkts";
+        case 13:return "ifHCOutBroadcastPkts";
+        case 14:return "ifLinkUpDownTrapEnable";
         case 15:return "ifHighSpeed";
+        case 19:return "ifCounterDiscontinuityTime";
         }
     }
     return {};
@@ -73,15 +86,24 @@ std::map<Oid,Value> Service::snapshot()const{
         auto at=[&](int oid,Value v){values.emplace(iface(oid,i),std::move(v));};
         auto extra=[&](int oid,Value v){values.emplace(ext(oid,i),std::move(v));};
         at(1,Value(Integer,i));at(2,Value(p.name));at(3,Value(Integer,p.radio?71:6));
-        at(4,Value(Integer,1500));at(5,Value(Gauge,std::min<uint64_t>(p.speed,UINT32_MAX)));
+        at(4,Value(Integer,mtuOf?mtuOf(i-1):1500));at(5,Value(Gauge,std::min<uint64_t>(p.negotiated(),UINT32_MAX)));
         at(6,Value(String(reinterpret_cast<const char*>(p.mac.b.data()),6)));
         at(7,Value(Integer,p.up?1:2));at(8,Value(Integer,node.carrier(p)?1:2));
         auto last=links.find(i);at(9,Value(TimeTicks,last==links.end()?0:time(last->second.second)));
         at(10,Value(Counter,uint32_t(p.rxBytes)));at(11,Value(Counter,uint32_t(p.rxUnicast)));
+        at(14,Value(Counter,uint32_t(p.rxErrors)));
+        at(19,Value(Counter,uint32_t(p.txDrops)));
+        at(20,Value(Counter,uint32_t(p.retryDrops)));
         at(16,Value(Counter,uint32_t(p.txBytes)));at(17,Value(Counter,uint32_t(p.txUnicast)));
         extra(1,Value(p.name));extra(6,Value(Counter64,p.rxBytes));extra(10,Value(Counter64,p.txBytes));
         extra(7,Value(Counter64,p.rxUnicast));extra(11,Value(Counter64,p.txUnicast));
-        extra(15,Value(Gauge,(p.speed+500000)/1000000));
+        extra(2,Value(Counter,uint32_t(p.rxMulticast)));extra(3,Value(Counter,uint32_t(p.rxBroadcast)));
+        extra(4,Value(Counter,uint32_t(p.txMulticast)));extra(5,Value(Counter,uint32_t(p.txBroadcast)));
+        extra(8,Value(Counter64,p.rxMulticast));extra(9,Value(Counter64,p.rxBroadcast));
+        extra(12,Value(Counter64,p.txMulticast));extra(13,Value(Counter64,p.txBroadcast));
+        extra(14,Value(Integer,options.target.v?1:2));
+        extra(19,Value(TimeTicks,p.countersAt>started?time(p.countersAt):0));
+        extra(15,Value(Gauge,(p.negotiated()+500000)/1000000));
     }
     return values;
 }
@@ -90,6 +112,8 @@ Message Service::response(const Message& q)const{
     if(q.type==Set){
         out.fields=q.fields;
         if(!out.fields.empty()){out.status=17;out.index=1;}
+        auto data=out.encode();
+        if(data.empty()||data.size()>1400){out.fields.clear();out.status=1;out.index=0;}
         return out;
     }
     auto mib=snapshot();
@@ -153,6 +177,14 @@ void Service::onAgent(const UdpSock::Dgram& d){
     if(!node.powered||!options.enabled)return;
     auto msg=Message::read(d.data.data(),d.data.size());
     if(!msg){++bad;return;}
+    // An Inform response returns to the notification originator's port.
+    // It is independent of permission to issue management queries.
+    if(msg->type==Response){
+        auto it=confirmations.find(msg->id);
+        if(it!=confirmations.end()&&d.srcIp==options.target&&d.srcPort==162&&d.dstIp==it->second.from&&
+           msg->encode()==it->second.expected){++confirmed;confirmations.erase(it);}
+        return;
+    }
     uint32_t mask=options.prefix?(0xffffffffU<<(32-options.prefix)):0;
     if(msg->community!=options.community||((options.source.v^d.srcIp.v)&mask)){++filtered;return;}
     if(msg->type!=Get&&msg->type!=GetNext&&msg->type!=Bulk&&msg->type!=Set)return;
@@ -174,16 +206,21 @@ void Service::configure(AgentOptions config){
     bool cold=!options.enabled&&config.enabled;
     if(options.enabled&&!config.enabled)udp.close(161);
     if(options.receiver&&!config.receiver)udp.close(162);
+    if(!config.enabled||config.target!=options.target||config.inform!=options.inform||config.community!=options.community){
+        ++noticesEpoch;confirmations.clear();
+    }
+    if(!config.receiver||config.community!=options.community)received.clear();
     options=std::move(config);
-    if(cold){started=clock.now();links.clear();accepted=bad=filtered=0;}
+    if(cold){started=clock.now();links.clear();accepted=bad=filtered=sent=confirmed=noticeRetries=expired=0;}
     wire();linksChanged(false);
-    if(cold&&node.powered&&options.target.v)clock.scheduleFor(this,SEC,[this]{sendNotice(1,0);});
+    if(cold&&node.powered&&options.target.v)clock.scheduleFor(this,SEC,[this,epoch=noticesEpoch]{if(epoch==noticesEpoch)sendNotice(1,0);});
 }
 void Service::reboot(){
     stop();clock.cancel(this);notices.clear();results.clear();chart.clear();state.clear();port=0;
     started=clock.now();links.clear();accepted=bad=filtered=lost=replies=sent=0;
+    ++noticesEpoch;confirmations.clear();received.clear();confirmed=noticeRetries=expired=0;
     wire();linksChanged(false);
-    if(node.powered&&options.enabled&&options.target.v)clock.scheduleFor(this,SEC,[this]{sendNotice(1,0);});
+    if(node.powered&&options.enabled&&options.target.v)clock.scheduleFor(this,SEC,[this,epoch=noticesEpoch]{if(epoch==noticesEpoch)sendNotice(1,0);});
 }
 void Service::linksChanged(bool notify){
     if(!options.enabled)return;
@@ -200,7 +237,7 @@ void Service::linksChanged(bool notify){
 void Service::sendNotice(int code,int idx){
     if(!node.powered||!options.enabled||!options.target.v)return;
     Ipv4 src=source(options.target);if(!src.v)return;
-    Message msg;msg.type=Trap;msg.community=options.community;
+    Message msg;msg.type=options.inform?Inform:Trap;msg.community=options.community;
     if(next==INT32_MAX)next=1;
     msg.id=next++;
     msg.fields.push_back({system(3),Value(TimeTicks,time(clock.now()))});
@@ -213,17 +250,43 @@ void Service::sendNotice(int code,int idx){
         msg.fields.push_back({ext(1,idx),Value(p.name)});
     }
     ++sent;
-    emitPacket(src,161,options.target,162,msg.encode());
+    auto wire=msg.encode();
+    if(options.inform){
+        if(confirmations.size()>=64){++expired;return;}
+        msg.type=Response;confirmations[msg.id]={src,wire,msg.encode()};
+        retryNotice(msg.id,0);
+    }else emitPacket(src,161,options.target,162,wire);
+}
+void Service::retryNotice(int32_t id,int pass){
+    auto it=confirmations.find(id);if(it==confirmations.end())return;
+    if(pass==3){confirmations.erase(it);++expired;return;}
+    if(pass)++noticeRetries;
+    emitPacket(it->second.from,161,options.target,162,it->second.packet);
+    clock.scheduleFor(this,(1U<<pass)*SEC,[this,epoch=noticesEpoch,id,pass]{
+        if(epoch==noticesEpoch)retryNotice(id,pass+1);
+    });
 }
 void Service::onNotification(const UdpSock::Dgram& d){
     if(!node.powered||!options.receiver)return;
     auto msg=Message::read(d.data.data(),d.data.size());
-    if(!msg||msg->type!=Trap||msg->community!=options.community||msg->fields.size()<2)return;
+    if(!msg||(msg->type!=Trap&&msg->type!=Inform)||msg->community!=options.community||
+       msg->status||msg->index||msg->fields.size()<2)return;
     auto& head=msg->fields[0];auto& code=msg->fields[1];
     if(head.name!=system(3)||head.value.tag!=TimeTicks||code.name!=notification||code.value.tag!=Object)return;
+    if(msg->type==Inform){
+        auto response=*msg;response.type=Response;
+        if(d.data.size()>1400){response.status=1;response.fields.clear();}
+        emitPacket(d.dstIp,162,d.srcIp,d.srcPort,response.encode());
+        if(response.status)return;
+        auto at=clock.now();
+        while(!received.empty()&&received.front().until<=at)received.pop_front();
+        for(auto& seen:received)if(seen.peer==d.srcIp&&seen.port==d.srcPort&&seen.id==msg->id&&seen.packet==d.data)return;
+        if(received.size()>=128)received.pop_front();
+        received.push_back({d.srcIp,d.srcPort,msg->id,at+30*SEC,d.data});
+    }
     int what=0;for(int k:{1,3,4})if(code.value.path==trapCode(k))what=k;
     if(!what)return;
-    Notice evt{clock.now(),d.srcIp,what,0,{}};
+    Notice evt{clock.now(),d.srcIp,what,0,{},msg->type==Inform};
     if(msg->fields.size()>=5){
         auto& pos=msg->fields[2];
         if(pos.value.number>65535||pos.name!=iface(1,int(pos.value.number)))return;

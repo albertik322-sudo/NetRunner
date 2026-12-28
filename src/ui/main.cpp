@@ -198,6 +198,19 @@ int main(int argc,char** argv){
     auto window=qobject_cast<QQuickWindow*>(engine.rootObjects().first());
     if(!window)return 2;
     const auto api=window->rendererInterface()->graphicsApi();
+#ifdef Q_OS_WIN
+    // Do this on our own window before the swap chain is created. Qt
+    // then drives animations by timers on mixed refresh rate desktops.
+    // The packet engine runs on a separate virtual clock.
+    if(api==QSGRendererInterface::Direct3D11&&!qEnvironmentVariableIsSet("QSG_NO_VSYNC")){
+        QList<qreal> rates;
+        for(auto screen:app.screens())rates.append(screen->refreshRate());
+        if(windowSizing::mixedRefresh(rates)){
+            auto format=window->requestedFormat();
+            format.setSwapInterval(0);window->setFormat(format);
+        }
+    }
+#endif
     const QStringList graphics{"unknown","software","openvg","opengl","d3d11","vulkan","metal","null","d3d12"};
     reports.setWindow(window,graphics.value(int(api),"unknown"));
     WindowShortcuts windowShortcuts;

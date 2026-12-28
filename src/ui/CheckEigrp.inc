@@ -6,10 +6,7 @@ auto eigrpReserve=[&](Device* source,Device* dest){
     if(!cut.restore(trial.snapshot())||!cut.engine.runUntil(warmup*SEC,300000))return false;
     auto host=cut.get(source->id)->host(),target=cut.get(dest->id)->host();
     if(!host->powered||!target->powered||!host->ip.v||!target->ip.v||host->ip==target->ip)return false;
-    auto ping=[&](){
-        auto seq=host->nextIdent;host->ping(target->ip,1);
-        return cut.engine.runUntil(cut.engine.now()+SEC,30000)&&host->pings.count(seq)&&host->pings.at(seq).received>0;
-    };
+    auto ping=[&](){return confirmedEcho(cut,host,target);};
     Router* first=nullptr;
     for(auto& [_,device]:cut.devices)if(auto r=device.router();r&&r->isOwnAddress(host->gateway)){
         if(first)return false;

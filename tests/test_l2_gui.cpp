@@ -38,6 +38,25 @@ int main(int argc,char** argv){
     EXPECT(b.configure(4,group));b.advance(10*SEC);solved();
     saveReload(17);solved();
     group["remove"]=true;EXPECT(b.configure(4,group));b.undo(false);b.advance(20*SEC);solved();
+    group.remove("remove");group["mode"]="active";group["fast"]=true;group["minLinks"]="1";group["maxBundle"]="1";
+    auto verifyGroup=[&](){
+        int active=0,standby=0;
+        for(auto raw:b.info(3)["ports"].toList()){
+            auto p=raw.toMap();if(!num(p,"group"))continue;
+            EXPECT(flag(p,"lacpFast")&&num(p,"maxBundle")==1&&num(p,"controlRx")>0);
+            if(flag(p,"active")){++active;EXPECT(num(p,"bundleMbps")==1000);}
+            if(flag(p,"standby"))++standby;
+        }
+        EXPECT(active==1&&standby==1&&b.config(3).contains("lacp rate fast")&&b.config(3).contains("lacp max-bundle 1"));
+        EXPECT(b.probe(1,2));b.advance(SEC);EXPECT(num(b.probeStatus(),"received")==1);
+    };
+    for(auto low:{"0","-1","bad","2","9"}){
+        auto bad=group;bad["minLinks"]=low;auto original=b.snapshot();
+        EXPECT(!b.configure(3,bad)&&b.snapshot()==original);
+    }
+    EXPECT(b.configure(3,group));group["mode"]="passive";EXPECT(b.configure(4,group));
+    b.advance(12*SEC);verifyGroup();saveReload(17);verifyGroup();
+    EXPECT(!b.events("LACP",0).empty());
     EXPECT(b.example(18));
     Map vlan{{"op","switching"},{"part","vlan"},{"vlan",52},{"name","Офис"}};
     EXPECT(!b.configure(4,vlan));EXPECT(b.configure(3,vlan));

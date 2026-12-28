@@ -10,6 +10,7 @@ Item {
     readonly property var tutor:app.study
     readonly property bool guided:tutor.starting
     readonly property bool active:!!sim.lesson.rules?.length
+    readonly property bool watchLeases:guided&&!!tutor.guide?.steps.some(s=>s.options?.check==="lease")
     readonly property var rules:sim.lesson.rules||[]
     readonly property int count:guided?tutor.count:rules.length
     readonly property bool complete:!!app.award.complete
@@ -126,6 +127,8 @@ Item {
     Connections {
         target:sim
         function onEdited(){meter.schedule()}
+        // An address can become usable after the student has opened the next step.
+        function onChanged(){if(meter.watchLeases&&!checkLater.running)meter.schedule()}
         function onPreviewReady(checks){if(!meter.guided)meter.accept(checks,meter.quiet);meter.quiet=false}
     }
     Connections {

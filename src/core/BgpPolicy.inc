@@ -39,32 +39,74 @@ inline std::optional<Prefix> parsePrefix(const std::string& text){
     if(network->v&~mask)return {};
     return Prefix{network->v,mask};
 }
-struct PrefixRule {
-    Prefix network{};
+struct Prefix6 {
+    v6::Address network;
+    int bits=0;
+    bool operator<(const Prefix6& p)const{return std::tie(network,bits)<std::tie(p.network,p.bits);}
+    bool operator==(const Prefix6& p)const{return network==p.network&&bits==p.bits;}
+    std::string str()const{return network.str()+"/"+std::to_string(bits);}
+    bool valid()const{
+        return bits>=0&&bits<=128&&network==network.network(bits)&&!network.multicast()&&!network.local()&&
+               (network.usable()||(network.empty()&&bits<=96));
+    }
+};
+inline std::optional<Prefix6> parsePrefix6(const std::string& text){
+    auto slash=text.find('/');if(slash==text.npos)return {};
+    auto network=v6::Address::parse(text.substr(0,slash));unsigned bits=0;
+    if(!network||!decimal(std::string_view(text).substr(slash+1),bits,128))return {};
+    Prefix6 p{*network,int(bits)};
+    if(!p.valid())return {};
+    return p;
+}
+struct Family4 {
+    using Key=Prefix;
+    static constexpr int width=32;
+    static auto parse(const std::string& s){return parsePrefix(s);}
+    static int bits(Prefix p){return length(p.second);}
+    static bool covers(Prefix p,Prefix r){return (r.first&p.second)==p.first;}
+    static auto name(Prefix p){return label(p);}
+};
+struct Family6 {
+    using Key=Prefix6;
+    static constexpr int width=128;
+    static auto parse(const std::string& s){return parsePrefix6(s);}
+    static int bits(Prefix6 p){return p.bits;}
+    static bool covers(Prefix6 p,Prefix6 r){return p.network.contains(r.network,p.bits);}
+    static auto name(Prefix6 p){return p.str();}
+};
+template<class Family>
+struct Rule {
+    using FamilyType=Family;
+    typename Family::Key network{};
     int ge=-1,le=-1;
     bool permit=false;
-    bool matches(Prefix route)const{
-        if((route.first&network.second)!=network.first)return false;
-        int bits=length(route.second);
-        return bits>=(ge>=0?ge:length(network.second)) && bits<=(le>=0?le:ge>=0?32:length(network.second));
+    bool matches(typename Family::Key route)const{
+        if(!Family::covers(network,route))return false;
+        int n=Family::bits(route),base=Family::bits(network);
+        return n>=(ge>=0?ge:base)&&n<=(le>=0?le:ge>=0?Family::width:base);
     }
     std::string text()const{
-        std::string result=(permit?"permit ":"deny ")+label(network);
+        std::string result=(permit?"permit ":"deny ")+Family::name(network);
         if(ge>=0)result+=" ge "+std::to_string(ge);
         if(le>=0)result+=" le "+std::to_string(le);
         return result;
     }
 };
+using PrefixRule=Rule<Family4>;
 using PrefixList=std::map<int,PrefixRule>;
+using PrefixList6=std::map<int,Rule<Family6>>;
+using PrefixLists6=std::map<std::string,PrefixList6>;
 using PrefixLists=std::map<std::string,PrefixList>;
 // First matching sequence wins. A referenced but missing list fails closed.
-inline bool allows(const PrefixLists& lists,const std::string& name,Prefix route){
+template<class Lists>
+inline bool allows(const Lists& lists,const std::string& name,typename Lists::mapped_type::mapped_type::FamilyType::Key route){
     if(name.empty())return true;
     auto it=lists.find(name);
     if(it!=lists.end())for(const auto& [seq,rule]:it->second)if(rule.matches(route))return rule.permit;
     return false;
 }
-inline bool putRule(PrefixList& list,const std::vector<std::string>& words,bool replace=true){
+template<class Family>
+inline bool putRule(std::map<int,Rule<Family>>& list,const std::vector<std::string>& words,bool replace=true){
     size_t i=0;
     unsigned seq=0;
     if(words.size()>=2&&words[0]=="seq"){
@@ -76,12 +118,12 @@ inline bool putRule(PrefixList& list,const std::vector<std::string>& words,bool 
     }
     if(i+2>words.size()||(words[i]!="permit"&&words[i]!="deny"))return false;
     if(list.count(int(seq))?!replace:list.size()>=256)return false;
-    PrefixRule r;r.permit=words[i++]=="permit";
-    auto network=parsePrefix(words[i++]);if(!network)return false;
+    Rule<Family> r;r.permit=words[i++]=="permit";
+    auto network=Family::parse(words[i++]);if(!network)return false;
     r.network=*network;
     while(i<words.size()){
         unsigned limit=0;
-        if(i+2>words.size()||!decimal(words[i+1],limit,32)||int(limit)<=length(r.network.second))return false;
+        if(i+2>words.size()||!decimal(words[i+1],limit,Family::width)||int(limit)<=Family::bits(r.network))return false;
         if(words[i]=="ge"&&r.ge<0&&r.le<0)r.ge=int(limit);
         else if(words[i]=="le"&&r.le<0)r.le=int(limit);
         else return false;

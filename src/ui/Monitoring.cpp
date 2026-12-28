@@ -29,6 +29,11 @@ snmp::Service* Device::monitoring(){
         r->wireServices();
         monitor=std::make_unique<snmp::Service>(*node,*r->eng,r->udp,[r](Ipv4 dst){return r->sourceFor(dst);});
     }
+    if(monitor)monitor->mtuOf=[this](int i){
+        if(auto h=host();h&&i<h->adapterCount())return h->adapter(i).ipMtu;
+        if(auto r=router();r&&i<int(r->ifaces.size()))return r->ipMtu(i);
+        return 1500u;
+    };
     return monitor.get();
 }
 Map Device::monitoringInfo(bool detail)const{
@@ -38,6 +43,7 @@ Map Device::monitoringInfo(bool detail)const{
        !c.target.v&&!c.source.v&&!c.prefix&&(!svi||!svi->host.ip.v))return {};
     m={{"enabled",c.enabled},{"receiver",c.receiver},{"community",qs(c.community)},{"contact",qs(c.contact)},
        {"location",qs(c.location)},{"traps",ipText(c.target)},{"allowed",c.prefix?ipText(c.source)+"/"+QString::number(c.prefix):""}};
+    if(c.inform)m["inform"]=true;
     if(svi){
         m["ip"]=ipText(svi->host.ip);m["prefix"]=svi->host.prefixLen;m["gateway"]=ipText(svi->host.gateway);m["vlan"]=svi->vlan;
     }
@@ -56,6 +62,7 @@ Map Device::monitoringInfo(bool detail)const{
     m["polling"]=a.polling;m["pending"]=a.pending;m["state"]=qs(a.state);m["good"]=a.good;
     m["interval"]=a.interval;m["index"]=a.ifIndex;m["target"]=ipText(a.target);
     m["accepted"]=qulonglong(a.accepted);m["filtered"]=qulonglong(a.filtered);m["bad"]=qulonglong(a.bad);
+    m["confirmed"]=qulonglong(a.confirmed);m["noticeRetries"]=qulonglong(a.noticeRetries);m["expired"]=qulonglong(a.expired);
     m["sent"]=qulonglong(a.sent);m["lost"]=qulonglong(a.lost);m["replies"]=qulonglong(a.replies);
     List points,results,traps;
     for(const auto& p:a.chart)points<<pointInfo(p);
@@ -65,6 +72,9 @@ Map Device::monitoringInfo(bool detail)const{
         current["name"]=qs(p.name);current["host"]=qs(p.host);current["uptime"]=qint64(p.uptime/100);
         current["ports"]=int(p.ports);current["admin"]=p.admin;current["oper"]=p.oper;
         current["mbps"]=int(p.mbps);current["rx"]=QString::number(p.rx);current["tx"]=QString::number(p.tx);
+        current["errors"]=p.errors;current["discards"]=p.discards;current["failed"]=p.retriesFailed;
+        current["broadcast"]=QString::number(p.broadcastIn);current["multicast"]=QString::number(p.multicastIn);
+        current["mtu"]=p.mtu;
         m["latest"]=current;
     }
     for(auto& field:a.results){
@@ -72,7 +82,7 @@ Map Device::monitoringInfo(bool detail)const{
         auto text=name.startsWith("ifPhysAddress")?QString::fromLatin1(QByteArray::fromStdString(field.value.bytes).toHex(':')):qs(field.value.show());
         results<<Map{{"name",name},{"oid",qs(snmp::dotted(field.name))},{"value",text},{"end",field.value.tag==snmp::End}};
     }
-    for(const auto& t:a.notices)traps<<Map{{"time",double(t.when)/SEC},{"address",ipText(t.peer)},{"kind",t.kind},{"index",t.index},{"port",qs(t.name)}};
+    for(const auto& t:a.notices)traps<<Map{{"time",double(t.when)/SEC},{"address",ipText(t.peer)},{"kind",t.kind},{"inform",t.inform},{"index",t.index},{"port",qs(t.name)}};
     m["results"]=results;m["samples"]=points;m["notices"]=traps;
     return m;
 }
@@ -88,6 +98,7 @@ QString Device::setMonitoring(const Map& o){
     if(action=="settings"){
         auto c=monitor?monitor->options:AgentOptions{};
         if(o.contains("enabled"))c.enabled=flag(o,"enabled");
+        if(o.contains("inform"))c.inform=flag(o,"inform");
         if(o.contains("receiver"))c.receiver=flag(o,"receiver");
         if(o.contains("location"))c.location=str(o,"location").toStdString();
         if(o.contains("contact"))c.contact=str(o,"contact").toStdString();
@@ -139,7 +150,12 @@ QString Device::setMonitoring(const Map& o){
     if(action=="query"){
         int method=num(o,"method",-1);
         auto path=oid(str(o,"oid").toStdString());
-        if(method<0||method>2||path.empty())return "Проверьте тип запроса и OID. Для имени узла введите 1.3.6.1.2.1.1.5.0";
+        if(method<0||method>3||path.empty())return "Проверьте тип запроса и OID. Для имени узла введите 1.3.6.1.2.1.1.5.0";
+        if(method==3){
+            if(!monitoring()->walk(dst,group.toStdString(),path,num(o,"rows",16)))
+                return "Задайте от 1 до 64 строк на один запрос.";
+            return {};
+        }
         if(!monitoring()->query(dst,group.toStdString(),path,method==0?Get:method==1?GetNext:Bulk,num(o,"rows",10)))
             return "Для GetBulk выберите от 1 до 64 строк.";
         return {};

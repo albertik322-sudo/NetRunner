@@ -5,6 +5,9 @@ static int checks=0,failures=0;
 #define EXPECT(expr) do{++checks;if(!(expr)){std::cerr<<"FAIL line "<<__LINE__<<": "<<#expr<<"\n";++failures;}}while(false)
 int main(){
     using namespace windowSizing;
+    EXPECT(!mixedRefresh({})&&!mixedRefresh({0,144}));
+    EXPECT(!mixedRefresh({60,59.94})&&!mixedRefresh({144,144,144}));
+    EXPECT(mixedRefresh({60,144})&&mixedRefresh({144,0,120,144}));
     EXPECT(minimum(QSize(1920,1032))==QSize(1050,660));
     EXPECT(minimum(QSize(1080,728))==QSize(1048,660));
     EXPECT(initial(QSize(1920,1032),QSize(480,380))==QSize(1050,660));

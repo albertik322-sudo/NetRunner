@@ -37,6 +37,8 @@ struct Lab {
 };
 static void encoding(){
     using namespace net::eigrp;
+    EXPECT(cost(56,2200).value()==46'277'376); // Cisco worked example, integer division
+    EXPECT(cost(10'000,100).value()==281'600);
     Packet p;p.parameters=true;p.asn=500;
     auto helloData=p.encode();EXPECT(helloData.size()==32&&helloData[0]==2&&helloData[1]==5);
     EXPECT(rd16(helloData.data()+18)==500&&rd16(helloData.data()+20)==1&&rd16(helloData.data()+22)==12);
@@ -82,7 +84,20 @@ static void chain(){
     l.run();
     EXPECT(left.eigrpPeers.size()==1&&mid.eigrpPeers.size()==2&&right.eigrpPeers.size()==1);
     EXPECT(packets>=18&&acks>=8);
-    Route rt;EXPECT(left.lookup(b.ip,rt));EXPECT(rt.origin=='D'&&rt.distance==90&&rt.metric==3328);
+    Route rt;EXPECT(left.lookup(b.ip,rt));
+    // Two gigabit transits (10 us each) and a 100 Mbps PC (100 us).
+    EXPECT(rt.origin=='D'&&rt.distance==90&&rt.metric==256*(100+1+1+10));
+    EXPECT(b.nic().negotiated()==100'000'000);
+    b.nic().speed=1'000'000'000;right.refreshRoutingLinks();l.run();
+    EXPECT(left.lookup(b.ip,rt)&&rt.metric==3328); // all three links at gigabit
+    l.cables[3]->profile.speedMbps=10;right.refreshRoutingLinks();l.run();
+    EXPECT(left.lookup(b.ip,rt)&&rt.metric==256*(1000+1+1+100));
+    right.ifaces[1].bandwidth=100'000;right.ifaces[1].delay=13;right.refreshRoutingLinks();l.run();
+    EXPECT(left.lookup(b.ip,rt)&&rt.metric==256*(100+1+1+13));
+    EXPECT(b.nic().negotiated()==10'000'000); // metric override does not retime packets
+    right.ifaces[1].bandwidth=right.ifaces[1].delay=0;
+    l.cables[3]->profile.speedMbps=100;right.refreshRoutingLinks();l.run();
+    EXPECT(left.lookup(b.ip,rt)&&rt.metric==28'672);
     EXPECT(l.reaches(a,b.ip)&&l.reaches(b,a.ip));
     auto dest=Router::Prefix{ip("10.0.3.0").v,maskBits(24)};
     EXPECT(left.eigrpTable.count(dest)&&left.eigrpTable.at(dest).best.hops==2);
@@ -120,6 +135,52 @@ static void diamond(){
     EXPECT(l.reaches(a,b.ip));
     l.cut(1,false);l.run();
     EXPECT(first.lookup(b.ip,rt)&&rt.nextHop==ip("10.3.0.2"));
+    first.ifaces[2].delay=last.ifaces[2].delay=0;
+    first.refreshRoutingLinks();last.refreshRoutingLinks();l.run(5*SEC);
+    std::set<Ipv4> next;
+    for(unsigned n=1;n<40;++n){
+        auto src=Ipv4::bytes(10,1,0,uint8_t(n));Route again;
+        EXPECT(first.lookup(b.ip,rt,true,src)&&first.lookup(b.ip,again,true,src)&&rt.nextHop==again.nextHop);
+        next.insert(rt.nextHop);
+    }
+    EXPECT(next.size()==2&&next.count(ip("10.3.0.2"))&&next.count(ip("10.4.0.2")));
+    EXPECT(first.eigrpTable.at(dest).equal.size()==1);
+    // RD=111, best=112; the expensive alternative costs exactly 224.
+    // Test the strict upper bound and feasible distance independently.
+    auto validate=[&](unsigned scale,unsigned limit,size_t extra){
+        first.eigrpVariance=scale;first.eigrpPaths=limit;
+        first.refreshRoutingLinks();l.run(100*MS);
+        const auto& t=first.eigrpTable.at(dest);
+        EXPECT(t.fd==112*256&&t.unequal.size()==extra&&t.equal.empty());
+        EXPECT(std::count_if(first.learned.begin(),first.learned.end(),[&](auto& r){
+            return r.origin=='D'&&r.net.v==dest.first;
+        })==int(extra+1));
+    };
+    first.ifaces[2].delay=113;
+    validate(2,4,0);validate(3,4,1);
+    auto flows=[&](bool minimum){
+        first.eigrpMinimum=minimum;
+        int primary=0;
+        for(unsigned n=1;n<=3072;++n){
+            auto src=Ipv4(0x0a010000+n);Route again;
+            EXPECT(first.lookup(b.ip,rt,true,src)&&first.lookup(b.ip,again,true,src)&&rt.nextHop==again.nextHop);
+            if(rt.nextHop==ip("10.3.0.2")){++primary;EXPECT(rt.metric==112*256);}
+            else EXPECT(rt.nextHop==ip("10.4.0.2")&&rt.metric==224*256);
+        }
+        return primary;
+    };
+    int primary=flows(false);EXPECT(primary>=1930&&primary<=2160);
+    EXPECT(flows(true)==3072);
+    first.eigrpMinimum=false;validate(128,1,0);validate(128,16,1);
+    spare.ifaces[1].delay=2;spare.refreshRoutingLinks();l.run(150*MS);
+    validate(128,16,0);
+    EXPECT(first.eigrpTable.at(dest).reports.at({2,ip("10.4.0.2")}).value()==112*256);
+    spare.ifaces[1].delay=first.ifaces[2].delay=0;spare.refreshRoutingLinks();
+    first.eigrpVariance=1;first.eigrpPaths=4;first.refreshRoutingLinks();l.run();
+    EXPECT(first.eigrpTable.at(dest).equal.size()==1);
+    l.cut(2,true);l.run();
+    EXPECT(first.lookup(b.ip,rt,true,a.ip)&&rt.nextHop==ip("10.3.0.2")&&first.eigrpTable.at(dest).equal.empty());
+    l.cut(2,false);l.run();
     l.cut(5,true);l.run(40*SEC);
     for(auto r:{&first,&fast,&spare,&last}){EXPECT(!r->lookup(b.ip,rt));EXPECT(!r->eigrpTable.count(dest));}
     l.cut(5,false);l.run();EXPECT(l.reaches(a,b.ip));
@@ -169,7 +230,7 @@ static void commands(){
             auto s=c.execute(line);if(!s.empty())std::cerr<<line<<" -> "<<s;EXPECT(s.empty());
         }
     };
-    apply(a,"router eigrp 314\nno auto-summary\nnetwork 10.0.0.0 0.0.1.255\npassive-interface Gi0/0\nint Gi0/1\nbandwidth 10000\ndelay 50\nexit\nip dhcp pool home\nnetwork 10.0.0.0 255.255.255.0\ndefault-router 10.0.0.1\nend");
+    apply(a,"router eigrp 314\nno auto-summary\nnetwork 10.0.0.0 0.0.1.255\npassive-interface Gi0/0\nvariance 3\nmaximum-paths 6\ntraffic-share min across-interfaces\ntimers active-time 1\neigrp stub connected\nint Gi0/1\nip hello-interval eigrp 314 2\nip hold-time eigrp 314 7\nbandwidth 10000\ndelay 50\nexit\nip dhcp pool home\nnetwork 10.0.0.0 255.255.255.0\ndefault-router 10.0.0.1\nend");
     auto text=routerConfig(first);apply(b,text);
     EXPECT(restored.eigrpAs==314&&restored.eigrpNetworks.size()==1&&restored.passiveEigrp.count(0));
     EXPECT(restored.ifaces[1].delay==50&&restored.ifaces[1].bandwidth==10000);
@@ -177,12 +238,23 @@ static void commands(){
     EXPECT(routerConfig(restored)==text);
     EXPECT(b.execute("show ip eigrp neighbors").find("314")!=std::string::npos);
     EXPECT(b.execute("show ip eigrp topology").find("Passive")!=std::string::npos);
+    EXPECT(restored.eigrpTimers(1).hello==2&&restored.eigrpTimers(1).hold==7&&restored.eigrpTimers(0).hello==5);
+    EXPECT(restored.eigrpStub==eigrp::connected&&restored.eigrpVariance==3&&restored.eigrpPaths==6);
+    EXPECT(restored.eigrpMinimum&&restored.eigrpActiveMinutes==1&&restored.ospfPaths==4);
+    EXPECT(b.execute("show ip eigrp traffic").find("SIA-Queries 0")!=std::string::npos);
+    apply(b,"router eigrp 314\neigrp stub receive-only\ntimers active-time disabled\nend");
+    EXPECT(restored.eigrpStub==eigrp::receiveOnly&&restored.eigrpActiveMinutes==0);
+    apply(b,"router eigrp 314\nno eigrp stub\nno variance\nno maximum-paths\nno traffic-share\nno timers active-time\nint Gi0/1\nno ip hello-interval eigrp 314\nno ip hold-time eigrp 314\nend");
+    EXPECT(restored.eigrpIntervals.empty()&&restored.eigrpStub==0&&restored.eigrpActiveMinutes==3);
+    EXPECT(!restored.eigrpMinimum&&restored.eigrpVariance==1&&restored.eigrpPaths==4);
     apply(b,"no router eigrp 314\nint Gi0/1\nno bandwidth\nno delay\nend");
     EXPECT(!restored.eigrpAs&&restored.eigrpNetworks.empty()&&restored.passiveEigrp.empty());
     EXPECT(!restored.ifaces[1].delay&&!restored.ifaces[1].bandwidth);
 }
+#include "EigrpConvergence.inc"
 int main(){
-    encoding();chain();diamond();reliability();commands();
+    encoding();chain();diamond();reliability();commands();stub();largeUpdate();
+    stuck(0);stuck(1);stuck(2);retryLimit();
     std::cout<<checks<<" checks, "<<failures<<" failures\n";
     return failures?1:0;
 }

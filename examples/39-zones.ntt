@@ -1,0 +1,226 @@
+{
+    "cables": [
+        {
+            "a": 1,
+            "b": 7,
+            "id": 8,
+            "kind": "straight",
+            "length": 12,
+            "pa": "eth0",
+            "pb": "Fa0/1"
+        },
+        {
+            "a": 2,
+            "b": 7,
+            "id": 9,
+            "kind": "straight",
+            "length": 12,
+            "pa": "eth0",
+            "pb": "Fa0/2"
+        },
+        {
+            "a": 3,
+            "b": 7,
+            "id": 10,
+            "kind": "straight",
+            "length": 12,
+            "pa": "eth0",
+            "pb": "Fa0/3"
+        },
+        {
+            "a": 4,
+            "b": 7,
+            "id": 11,
+            "kind": "straight",
+            "length": 12,
+            "pa": "eth0",
+            "pb": "Fa0/4"
+        },
+        {
+            "a": 5,
+            "b": 7,
+            "id": 12,
+            "kind": "straight",
+            "length": 12,
+            "pa": "eth0",
+            "pb": "Fa0/5"
+        },
+        {
+            "a": 6,
+            "b": 7,
+            "id": 13,
+            "kind": "straight",
+            "length": 12,
+            "pa": "eth0",
+            "pb": "Fa0/6"
+        }
+    ],
+    "devices": [
+        {
+            "dhcp": false,
+            "dns": "192.0.2.12",
+            "gateway": "",
+            "id": 1,
+            "ip": "192.0.2.11",
+            "modules": 0,
+            "name": "ПК1",
+            "power": true,
+            "prefix": 24,
+            "services": {},
+            "type": "pc",
+            "x": -255,
+            "y": -95
+        },
+        {
+            "dhcp": false,
+            "dns": "",
+            "gateway": "",
+            "id": 2,
+            "ip": "192.0.2.12",
+            "ipv6": {
+                "forward": false,
+                "ports": [
+                    {
+                        "advertise": 0,
+                        "dns": "",
+                        "first": 256,
+                        "gateway": "",
+                        "index": 0,
+                        "ip": "2001:db8:3::12",
+                        "last": 511,
+                        "lifetime": 3600,
+                        "mode": 2,
+                        "prefix": 64
+                    }
+                ],
+                "routes": []
+            },
+            "modules": 0,
+            "name": "Резолвер",
+            "power": true,
+            "prefix": 24,
+            "services": {
+                "dnsMinimise": true,
+                "dnsMode": "recursive",
+                "dnsOn": true,
+                "dnsRoots": "192.0.2.13",
+                "zone": ""
+            },
+            "type": "server",
+            "x": -255,
+            "y": 95
+        },
+        {
+            "dhcp": false,
+            "dns": "",
+            "gateway": "",
+            "id": 3,
+            "ip": "192.0.2.13",
+            "modules": 0,
+            "name": "Корень",
+            "power": true,
+            "prefix": 24,
+            "services": {
+                "dnsMode": "zone",
+                "dnsOn": true,
+                "dnsOrigin": ".",
+                "zone": "NS test ns.test 300\nAAAA ns.test 2001:db8:3::14 300"
+            },
+            "type": "server",
+            "x": 0,
+            "y": -180
+        },
+        {
+            "dhcp": false,
+            "dns": "",
+            "gateway": "",
+            "id": 4,
+            "ip": "192.0.2.14",
+            "ipv6": {
+                "forward": false,
+                "ports": [
+                    {
+                        "advertise": 0,
+                        "dns": "",
+                        "first": 256,
+                        "gateway": "",
+                        "index": 0,
+                        "ip": "2001:db8:3::14",
+                        "last": 511,
+                        "lifetime": 3600,
+                        "mode": 2,
+                        "prefix": 64
+                    }
+                ],
+                "routes": []
+            },
+            "modules": 0,
+            "name": "Зона-test",
+            "power": true,
+            "prefix": 24,
+            "services": {
+                "dnsMode": "zone",
+                "dnsOn": true,
+                "dnsOrigin": "test",
+                "zone": "NS test ns.test\nAAAA ns.test 2001:db8:3::14\nNS office.test ns.office.test 300\nA ns.office.test 192.0.2.15 300"
+            },
+            "type": "server",
+            "x": 255,
+            "y": -95
+        },
+        {
+            "dhcp": false,
+            "dns": "",
+            "gateway": "",
+            "id": 5,
+            "ip": "192.0.2.15",
+            "modules": 0,
+            "name": "Офис",
+            "power": true,
+            "prefix": 24,
+            "services": {
+                "dnsMode": "zone",
+                "dnsOn": true,
+                "dnsOrigin": "office.test",
+                "zone": "NS office.test ns.office.test\nA ns.office.test 192.0.2.15\nCNAME www.office.test portal.office.test 120\nA portal.office.test 192.0.2.16 120\nTXT office.test \"Офисная сеть\" 120"
+            },
+            "type": "server",
+            "x": 255,
+            "y": 95
+        },
+        {
+            "dhcp": false,
+            "dns": "",
+            "gateway": "",
+            "id": 6,
+            "ip": "192.0.2.16",
+            "modules": 0,
+            "name": "Портал",
+            "power": true,
+            "prefix": 24,
+            "services": {
+                "http": true,
+                "page": "<h2>Портал офиса</h2><p>Браузер нашёл адрес 192.0.2.16. Откройте службы на сервере «Резолвер» и посмотрите, какие зоны он опросил.</p>"
+            },
+            "type": "server",
+            "x": 0,
+            "y": 180
+        },
+        {
+            "config": "hostname SW7\nspanning-tree priority 32768\ninterface Fa0/1\n switchport access vlan 1\n switchport mode access\n spanning-tree portfast\n no shutdown\n exit\ninterface Fa0/2\n switchport access vlan 1\n switchport mode access\n spanning-tree portfast\n no shutdown\n exit\ninterface Fa0/3\n switchport access vlan 1\n switchport mode access\n spanning-tree portfast\n no shutdown\n exit\ninterface Fa0/4\n switchport access vlan 1\n switchport mode access\n spanning-tree portfast\n no shutdown\n exit\ninterface Fa0/5\n switchport access vlan 1\n switchport mode access\n spanning-tree portfast\n no shutdown\n exit\ninterface Fa0/6\n switchport access vlan 1\n switchport mode access\n spanning-tree portfast\n no shutdown\n exit\ninterface Fa0/7\n switchport access vlan 1\n switchport mode access\n spanning-tree portfast\n no shutdown\n exit\ninterface Fa0/8\n switchport access vlan 1\n switchport mode access\n spanning-tree portfast\n no shutdown\n exit\ninterface Gi0/1\n switchport access vlan 1\n switchport mode access\n spanning-tree portfast\n no shutdown\n exit\ninterface Gi0/2\n switchport access vlan 1\n switchport mode access\n spanning-tree portfast\n no shutdown\n exit\nend\n",
+            "id": 7,
+            "modules": 0,
+            "name": "SW7",
+            "power": true,
+            "type": "switch",
+            "x": 0,
+            "y": 0
+        }
+    ],
+    "format": "nettracer",
+    "lesson": {},
+    "notes": [],
+    "title": "Кто знает адрес сайта?",
+    "version": 1,
+    "walls": []
+}

@@ -234,6 +234,48 @@ Rectangle {
     property var visibleWires:[]
     readonly property var paintedNodes:large?(sparse?[]:visibleNodes):points
     readonly property var paintedWires:large?(sparse?[]:visibleWires):wires
+    // Labels scale separately from equipment. Bound each one by the midpoint
+    // to the next caption on the same row, including during a drag.
+    readonly property var labelSpace:{
+        let limits={}
+        if(overview||paintedNodes.length<2)return limits
+        let seats=paintedNodes.map(d=>({id:d.id,p:offsets[d.id]||d})).sort((a,b)=>a.p.x-b.p.x)
+        for(let i=0;i<seats.length;i++){
+            const a=seats[i]
+            for(let j=i+1;j<seats.length;j++){
+                const b=seats[j],span=Math.floor((b.p.x-a.p.x)/legibility)-6
+                if(span>=152)break
+                if(Math.abs(b.p.y-a.p.y)>44*legibility)continue
+                limits[a.id]=Math.max(32,Math.min(span,limits[a.id]||152))
+                limits[b.id]=Math.max(32,Math.min(span,limits[b.id]||152))
+            }
+        }
+        return limits
+    }
+    // Updating a numeric Repeater model even by one rebuilt every socket
+    // and label in the viewport. Keep delegates by document id across moves.
+    // The device and cable maps in Bridge are ordered by id.
+    ListModel {id:nodeRows}
+    ListModel {id:wireRows}
+    property bool viewportReady:false
+    function updateRows(rows,items){
+        if(!viewportReady)return
+        let at=0
+        for(let item of items){
+            const id=item.id
+            while(at<rows.count&&rows.get(at).objectKey<id)rows.remove(at)
+            if(at>=rows.count||rows.get(at).objectKey!==id)rows.insert(at,{objectKey:id})
+            ++at
+        }
+        if(at<rows.count)rows.remove(at,rows.count-at)
+    }
+    onPaintedNodesChanged:updateRows(nodeRows,paintedNodes)
+    onPaintedWiresChanged:updateRows(wireRows,paintedWires)
+    Component.onCompleted:{
+        viewportReady=true
+        updateRows(nodeRows,paintedNodes)
+        updateRows(wireRows,paintedWires)
+    }
     readonly property var wireSpacing:{
         let families={},offset={}
         for(let l of wires){
@@ -338,7 +380,7 @@ Rectangle {
         if(items.length){fitted=false;sim.moveItems(items);uiAudio.play("place")}
     }
     function fly(wire,dir,proto,serial){
-        if(!visible||app.testing)return
+        if(!visible||app.pane==="reserve")return
         let entry=sim.hop(serial)
         if(!entry.serial)return
         if(app.simulation){
@@ -346,8 +388,8 @@ Rectangle {
             display(entry);return
         }
         if(!Theme.motion){app.traceStep(serial);return}
-        let background=["STP","RSTP","OSPF","RIP","PAgP","LACP","DTP","VTP"].includes(proto)
-        if(background&&(app.hasProbe||queue.length>2))return
+        let background=["STP","RSTP","PVST+","Rapid PVST+","OSPF","OSPFv3","RIP","EIGRP","HSRP","HSRPv2","PAgP","LACP","DTP","VTP"].includes(proto)
+        if(background&&(app.hasProbe&&(app.stream||app.probeResult.running)||queue.length>2))return
         if(queue.length>=22)queue.splice(0,queue.length-16)
         queue.push(entry)
         if(!flights.length)nextVisual()
@@ -367,7 +409,7 @@ Rectangle {
         active=entry
         if(!sticky){
             app.traceStep(entry.serial)
-            if(!entry.received)updateDecision.restart()
+            if(!entry.finished)updateDecision.restart()
         }
         if(trail.length&&trail[trail.length-1].b!==entry.a)trail=[]
         trail=trail.slice(-4).concat(entry)
@@ -394,7 +436,8 @@ Rectangle {
         onTriggered:if(sim.running&&!board.flights.length){board.active=({});board.trail=[]}
     }
     Connections {target:sim;function onPlayback(){
-        if(sim.running&&!board.active.serial)return
+        // Frames captured by a manual step during a pause can be queued
+        // before there is an active flight. Start that queue on resume.
         if(sim.running&&board.flights.length&&board.flights[0].sticky)board.clearPackets()
         if(sim.running&&!app.simulation&&!board.flights.length)board.nextVisual()
         if(sim.running&&board.active.serial&&!board.flights.length)clearActive.restart()
@@ -532,9 +575,11 @@ Rectangle {
     Item {
         x:board.panX;y:board.panY;scale:board.zoom;transformOrigin:Item.TopLeft
         Repeater {
+            id:noteBoxes
             model:sim.notes
             delegate:Rectangle {
                 id:note
+                readonly property real titleBottom:caption.y+caption.height
                 required property var modelData
                 property bool group:modelData.w>0
                 property bool selected:app.selection.includes(modelData.id)
@@ -546,7 +591,8 @@ Rectangle {
                 border.color:selected?Theme.accent:group?(Theme.dark?"#425665":"#c5d2db"):(Theme.dark?"#785c27":"#ddc47b")
                 border.width:selected?2:1
                 Txt {
-                    id:caption;x:groupSafe?16:12;y:groupSafe?13:8
+                    id:caption;objectName:"noteCaption"+note.modelData.id
+                    x:groupSafe?16:12;y:groupSafe?13:8
                     property bool groupSafe:note.group
                     width:parent.width-2*x;text:note.modelData.text;font.pixelSize:(groupSafe?14:13)*board.legibility
                     color:groupSafe?Theme.sub:Theme.ink;font.weight:groupSafe?Font.DemiBold:Font.Normal
@@ -606,11 +652,12 @@ Rectangle {
             sourceComponent:Component{PlanOverlay{graph:board}}
         }
         Repeater {
-            model:board.paintedWires.length
+            model:wireRows
             delegate:Item {
                 id:wire
-                required property int index
-                property var modelData:board.paintedWires[index]||({})
+                required property int objectKey
+                property var modelData:board.byWire[objectKey]||({})
+                visible:modelData.id!==undefined
                 property var a:board.wirePoint(modelData.id,modelData.a)
                 property var b:board.wirePoint(modelData.id,modelData.b)
                 property real dx:b.x-a.x
@@ -720,11 +767,12 @@ Rectangle {
             transformOrigin:Item.Left;rotation:Math.atan2(dy,dx)*180/Math.PI;color:Theme.accent
         }
         Repeater {
-            model:board.paintedNodes.length
+            model:nodeRows
             delegate:Item {
                 id:dev
-                required property int index
-                property var modelData:board.paintedNodes[index]||({name:"",type:""})
+                required property int objectKey
+                property var modelData:board.nodes[objectKey]||({name:"",type:""})
+                visible:modelData.id!==undefined
                 property int uid:modelData.id||0
                 property bool selected:app.selection.includes(uid)||app.sourceId===uid
                 property color deviceInk:Theme.device(modelData.type)
@@ -733,7 +781,7 @@ Rectangle {
                 property bool incompatible:board.cabling&&app.sourceId>0&&app.sourceId!==uid&&(
                     (app.cableType==="straight"||app.cableType==="cross")&&
                     (["switch","ap"].includes(modelData.type)===["switch","ap"].includes(board.nodes[app.sourceId]?.type))!==(app.cableType==="cross") ||
-                    !(sim.info(uid).ports||[]).some(p=>!p.sub&&!p.used&&!p.radio))
+                    !(sim.info(uid).ports||[]).some(p=>!p.sub&&!p.loopback&&!p.gre&&!p.used&&!p.radio))
                 x:board.pos(uid).x;y:board.pos(uid).y
                 opacity:modelData.power?1:.64
                 Rectangle {
@@ -775,10 +823,25 @@ Rectangle {
                     }
                 }
                 Rectangle {
-                    visible:!board.overview||dev.selected;y:38;x:-width/2;scale:board.legibility;transformOrigin:Item.Top;width:Math.min(152,Math.max(nodeTitle.implicitWidth,addr.visible?addr.implicitWidth:0)+10)
+                    objectName:"labelBox"+dev.uid
+                    visible:!board.overview||dev.selected;y:38;x:-width/2;scale:board.legibility;transformOrigin:Item.Top
+                    width:Math.min(board.labelSpace[dev.uid]||152,Math.max(nodeTitle.implicitWidth,addr.visible?addr.implicitWidth:0)+10)
                     height:addr.visible?42:23;radius:3;color:Theme.dark?"#ed202b35":"#f5ffffff"
                     Txt {id:nodeTitle;width:parent.width-6;anchors.horizontalCenter:parent.horizontalCenter;horizontalAlignment:Text.AlignHCenter;elide:Text.ElideRight;text:dev.modelData.name;font.pixelSize:15;strong:true;color:dev.selected?Theme.accent:Theme.ink}
-                    Txt {id:addr;y:22;anchors.horizontalCenter:parent.horizontalCenter;mono:true;muted:true;font.pixelSize:13;text:dev.modelData.type==="ap"?dev.modelData.ssid||"":dev.modelData.ip||dev.modelData.ip6||"";width:Math.min(142,implicitWidth);elide:Text.ElideMiddle;visible:text!==""&&board.zoom>=.52}
+                    Txt {
+                        id:addr;objectName:"nodeAddress"+dev.uid
+                        y:22;anchors.horizontalCenter:parent.horizontalCenter;mono:true;muted:true;font.pixelSize:13
+                        text:{
+                            if(dev.modelData.type==="ap")return dev.modelData.ssid||""
+                            if(app.pane==="guide"&&app.showingFlow&&app.hasProbe){
+                                if(dev.uid===app.sourceProbe&&app.probeResult.sourceIp)return app.probeResult.sourceIp
+                                if(dev.uid===app.targetProbe&&app.probeResult.ip)return app.probeResult.ip
+                            }
+                            return dev.modelData.ip||dev.modelData.ip6||""
+                        }
+                        width:Math.min(parent.width-8,implicitWidth);elide:Text.ElideMiddle
+                        visible:text!==""&&board.zoom>=.52&&!app.testing&&(board.labelSpace[dev.uid]||152)>=58
+                    }
                 }
                 MouseArea{
                     id:dragArea;objectName:"node"+dev.uid;x:-width/2;y:-34;width:Math.max(76,tile.width+4);height:94;hoverEnabled:true
@@ -796,7 +859,8 @@ Rectangle {
                     onEntered:hoverPort(mouseX,mouseY)
                     onExited:{portName="";tooltip.hide(token)}
                     ToolTip.visible:containsMouse&&!pressed&&!portName&&!tooltip.open;ToolTip.delay:625
-                    ToolTip.text:board.probing?(!Theme.hosts.includes(dev.modelData.type)?"Выберите конечный узел":!dev.modelData.ip&&!dev.modelData.ip6?"Настроить адрес":app.sourceId?"Получатель ICMP":"Отправитель ICMP"):dev.incompatible?"Порт занят или нужен другой кабель":Theme.labels[dev.modelData.type]+" · "+dev.modelData.name+"\n"+(board.cabling?"Выбрать конец кабеля":"Двойной щелчок открывает терминал")
+                    ToolTip.text:board.probing?(!Theme.hosts.includes(dev.modelData.type)?"Выберите конечный узел":!dev.modelData.ip&&!dev.modelData.ip6?"Настроить адрес":app.sourceId?"Получатель ICMP":"Отправитель ICMP"):dev.incompatible?"Порт занят или нужен другой кабель":Theme.labels[dev.modelData.type]+" · "+dev.modelData.name+
+                        (dev.modelData.ip?"\nIPv4   "+dev.modelData.ip:"")+(dev.modelData.ip6?"\nIPv6   "+dev.modelData.ip6:"")+"\n"+(board.cabling?"Выбрать конец кабеля":"Двойной щелчок открывает терминал")
                     onPressed:function(e){board.forceActiveFocus();hoverPort(e.x,e.y);tooltip.hide(token);down=mapToItem(board,e.x,e.y);dragging=false}
                     onPositionChanged:function(e){
                         if(!pressed){hoverPort(e.x,e.y);return}
@@ -833,6 +897,18 @@ Rectangle {
             }
         }
         MeterRay {id:meterRay;graph:board;visible:board.meterTool}
+    }
+    // Return the occupied vertical intervals for this measurement only.
+    // Include a group's actual wrapped title, not the whole background.
+    function titleBands(left,right){
+        const blocked=[]
+        for(let i=0;i<noteBoxes.count;i++){
+            const item=noteBoxes.itemAt(i)
+            if(!item||item.x*zoom+panX>right||(item.x+item.width)*zoom+panX<left)continue
+            const start=item.y*zoom+panY
+            blocked.push({top:start-5,bottom:start+(item.group?item.titleBottom:item.height)*zoom+5})
+        }
+        return blocked
     }
     CablePreview {graph:board;visible:!tooltip.open&&!app.testing}
     RadioMonitor {objectName:"radioMonitor";graph:board}
@@ -904,8 +980,17 @@ Rectangle {
                 x:-width/2;y:-43;width:nameTag.width+22;height:24;radius:5;color:Theme.navy
                 border.color:packet.ink;visible:board.active.serial===packet.entry.serial && packet.len>64
                 Txt {id:nameTag;text:packet.entry.proto;strong:true;color:"white";small:true;anchors.centerIn:parent}
+                MouseArea {
+                    anchors.fill:parent;enabled:app.tool==="select"
+                    cursorShape:Qt.PointingHandCursor;onClicked:app.showPacket(packet.entry.serial)
+                }
             }
-            MouseArea {x:-30;y:-44;width:60;height:57;cursorShape:Qt.PointingHandCursor;onClicked:app.showPacket(packet.entry.serial)}
+            // Only the visible arrow and its label open the packet. Leave the
+            // surrounding wire selectable, including while probing or cabling.
+            MouseArea {
+                x:-13;y:-13;width:26;height:26;enabled:app.tool==="select"
+                cursorShape:Qt.PointingHandCursor;onClicked:app.showPacket(packet.entry.serial)
+            }
             FrameAnimation {
                 running:packet.visible&&!packet.sticky&&sim.running
                 onTriggered:{

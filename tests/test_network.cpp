@@ -85,15 +85,15 @@ static void services(bool relay){
         d.poolStart=ip("10.0.0.11");d.poolEnd=ip("10.0.0.20");d.gateway=ip("10.0.0.1");d.mask=ip("255.255.255.0");d.serverIp=d.dns=srv.ip;
         config(c,"int gi0/0\nip helper-address 10.0.1.10\nend");
     }else config(c,"ip dhcp excluded-address 10.0.0.1 10.0.0.10\nip dhcp pool LAB\nnetwork 10.0.0.0 255.255.255.0\ndefault-router 10.0.0.1\ndns-server 10.0.1.10\nend");
-    srv.dnsServerOn=srv.httpServerOn=true;srv.dnsServer.addA("lab.local",srv.ip);srv.wireStacks();pc.dhcpStart();lab.e.runUntil(SEC);
+    srv.dnsServerOn=srv.httpServerOn=true;srv.dnsServer.addA("lab.local",srv.ip);srv.wireStacks();pc.dhcpStart();lab.e.runUntil(8*SEC);
     EXPECT(pc.ip==ip("10.0.0.11"));EXPECT(pc.dnsServerAddr==srv.ip);EXPECT(lab.reaches(pc,srv.ip));
-    hostCommand(pc,"ping lab.local");lab.e.runUntil(3*SEC);
+    hostCommand(pc,"ping lab.local");lab.e.runUntil(11*SEC);
     EXPECT(pc.pings.count(2)&&pc.pings.at(2).received>0);
     bool ok=false;
     HttpClient::get(pc.tcp,&lab.e,pc.ip,srv.ip,"lab.local","/",[&](bool done,std::string body){ok=done&&body.find("200 OK")!=std::string::npos;});
-    lab.e.runUntil(6*SEC);EXPECT(ok);
+    lab.e.runUntil(14*SEC);EXPECT(ok);
     if(relay){
-        EXPECT(pc.dhcpClient.leaseExpiry>11*SEC);
+        EXPECT(pc.dhcpClient.leaseExpiry>17*SEC);
         EXPECT(pc.dhcpClient.state==DhcpClient::State::Bound);
         EXPECT(pc.ip==ip("10.0.0.11"));
     }

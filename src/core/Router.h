@@ -13,6 +13,7 @@
 #include "Bgp.h"
 #include "Eigrp.h"
 #include "Tunnel.h"
+#include "Ip6Packet.h"
 #include "Firewall.h"
 #include "LabelStack.h"
 #include <map>
@@ -43,12 +44,18 @@ struct Route {
 struct Iface {
     Ipv4 ip, mask;
     int prefixLen = 0;
-    int parent=-1, vlan=0, cost=1, priority=1;
+    int parent=-1, vlan=0, cost=1, priority=1, gre=0;
+    unsigned ipMtu=1500;
+    bool unreachables=true;
+    bool manualCost=false;
     int ospfMode=0,helloInterval=10,deadInterval=40,retransmit=5;
-    uint32_t bandwidth=0,delay=0; // EIGRP metric inputs, not a physical rate limit
+    uint32_t bandwidth=0,delay=0; // Routing metric inputs, independent of the physical rate limit
     Ipv4 helper;
+    int leaseDistance=254;
+    uint8_t standbyVersion=1;
+    bool relayTrusted=false;
     std::string vrf;
-    bool mpls=false,ldp=false;
+    bool mpls=false,ldp=false,loopback=false;
     std::map<Ipv4, ArpEntry> arp;
     std::map<Ipv4, bool> arpPending;
 };
@@ -60,8 +67,16 @@ public:
     std::function<void(const std::string&)> log;
 
     UdpStack udp;
-    std::function<void(Ipv4,Ipv4,const uint8_t*,size_t)> serviceInput;
+    std::function<void(Ipv4,Ipv4,const uint8_t*,size_t,ecn::Code)> serviceInput;
+    std::function<void(Ipv4,const uint8_t*,size_t,unsigned)> serviceMtu;
     NetworkServices services;
+    unsigned localMtu(Ipv4 dst){
+        Route r;if(!lookup(dst,r))return 1500;
+        return ipMtu(r.connected?r.ifIndex:direct(r.nextHop));
+    }
+    void localTooBig(Ipv4 local,const uint8_t* q,size_t n,unsigned hint){
+        if(!bgpTcp.tooBig(local,q,n,hint)&&serviceMtu)serviceMtu(local,q,n,hint);
+    }
     Ipv4 sourceFor(Ipv4 dst){
         Route r;if(!lookup(dst,r))return {};
         int out=r.connected?r.ifIndex:direct(r.nextHop);
@@ -69,26 +84,80 @@ public:
     }
     void wireServices(){
         if(!eng||udp.output)return;
+        if(!ports.empty())udp.clientPorts.seed(ports.front()->mac,17,eng->now());
         udp.output=[this](Ipv4 src,Ipv4 dst,const std::vector<uint8_t>& payload){ipSendLocal(dst,PROTO_UDP,payload,src);};
         services.attach(eng,this,udp,[this](Ipv4 dst){return sourceFor(dst);},
             [this](const std::string& s){if(log)log(s);},[this](){return hostname;});
     }
     std::vector<Iface> ifaces;
+    ip4::Reassembly fragments;
+    uint64_t fragmentsSent=0,mtuErrors=0;
+    unsigned ipMtu(int i)const{
+        if(i<0||i>=int(ifaces.size()))return 1500;
+        if(int id=ifaces[i].gre){
+            auto it=tunnels.find(id);
+            if(it!=tunnels.end()&&it->second.iface==i)return std::min(ifaces[i].ipMtu,unsigned(it->second.cfg.mtu));
+        }
+        return std::min(ifaces[i].ipMtu,ifaces[physical(i)].ipMtu);
+    }
     mpls::Table labels;
     std::function<void(int,const Ipv4Hdr&,const uint8_t*,size_t)> ldpHello;
     std::function<void()> ldpChanged;
     std::function<std::string()> ldpNeighbors;
     Ipv4 ldpId;
+    uint16_t ldpHelloInterval=5,ldpHelloHold=15,ldpSessionHold=30;
     std::vector<Route> staticRoutes;
     bool ipRouting = true;
     std::vector<Route> learned;
     std::map<std::string,DhcpServer> pools;
+    // The configuration records only the address method and distance.
+    // These sockets, their routes and PAT bindings live for the lease.
+    struct Wan {
+        DhcpClient client;
+        std::vector<Route> routes;
+        std::string issue;
+        bool active=false,released=false;
+        const Link* link=nullptr;
+        int vlan=0;
+        uint64_t wake=0;
+    };
+    uint64_t wanSerial=0;
+    std::map<int,Wan> wan;
+    bool wanPort(int i)const;
+    bool useDhcp(int i);
+    void syncWan();
+    bool leaseAction(int i,bool renew);
+    void installLease(int i,Ipv4 ip,int prefix,bool sync=true);
+    void sendClient(int i,const DhcpPkt& pkt);
+    bool wanConflict(int i,const ArpPkt& arp);
+    std::string showLeases()const;
+    bool relayInformation=false;
     std::vector<std::pair<Ipv4,Ipv4>> exclusions;
     std::string natList;
     int natPort=-1;
     int physical(int i) const {return ifaces[i].parent<0?i:ifaces[i].parent;}
+    bool wirePort(int i)const{
+        return i>=0&&i<int(ifaces.size())&&ifaces[i].parent<0&&!ifaces[i].loopback&&!ifaces[i].gre;
+    }
+    int loopbackPort(int number){
+        if(number<0||number>65535)return -1;
+        const auto name="Loopback"+std::to_string(number);
+        for(int i=0;i<int(ports.size());++i)if(ports[i]->name==name)return ifaces[i].loopback?i:-1;
+        if(ports.size()>=128)return -1;
+        auto& p=*addIface(name,8'000'000'000ULL);
+        p.up=true;p.mac={};ifaces.back().loopback=true;
+        return int(ifaces.size())-1;
+    }
+    uint32_t autoRouterId()const{
+        uint32_t lo=0,ip=0;
+        for(const auto& in:ifaces)if(in.vrf.empty()){
+            auto& candidate=in.loopback?lo:ip;
+            candidate=std::max(candidate,in.ip.v);
+        }
+        return lo?lo:ip;
+    }
     bool online(int i) const {
-        return i>=0 && i<int(ifaces.size()) && ports[i]->up && carrier(*ports[physical(i)]) &&
+        return i>=0 && i<int(ifaces.size()) && ports[i]->up && (ifaces[i].loopback?powered:ifaces[i].gre?greUp(i):carrier(*ports[physical(i)])) &&
             (ifaces[i].parent<0 || ifaces[i].vlan>0);
     }
     int direct(Ipv4 dst,const std::string& table={}) const {
@@ -101,6 +170,7 @@ public:
         return idx;
     }
     int addSub(int parent,const std::string& name){
+        if(!wirePort(parent)||ports.size()>=128)return -1;
         auto mac=ports[parent]->mac;
         auto* p=addIface(name,ports[parent]->speed);p->mac=mac;
         ifaces.back().parent=parent;
@@ -131,6 +201,7 @@ public:
     // NAT/ACL
     fw::Screen firewall;
     int securityZone(int port)const{
+        if(port>=0&&ifaces[port].gre&&!firewall.zones.count(port))return firewall.zone(-ifaces[port].gre);
         int use=port>=0&&!firewall.zones.count(port)?physical(port):port;
         return firewall.zone(use);
     }
@@ -140,10 +211,11 @@ public:
     std::map<std::pair<int, bool>, int> aclBind; // (ifIndex, inbound) -> index в acls
 
     // очередь ожидающих ARP пакетов на интерфейс
-    struct Waiting { int ifIndex; Ipv4 nextHop; std::vector<uint8_t> pkt; int parent=0; uint16_t etherType=ETH_IPV4; };
+    struct Waiting { int ifIndex; Ipv4 nextHop; std::vector<uint8_t> pkt; int parent=0; uint16_t etherType=ETH_IPV4; Ns since=0; };
     std::deque<Waiting> waiters;
     uint32_t epochArp = 0;
 
+    void carrierChange() override {refreshRoutingLinks();}
     Router() : Node(Kind::Router) { hostname = "Router"; }
 
     Port* addIface(const std::string& name, uint64_t speed = 100'000'000) {
@@ -160,6 +232,20 @@ public:
 
     void setIp(int ifIndex, Ipv4 addr, int prefix) {
         if(ifIndex<0||ifIndex>=int(ifaces.size())||prefix<0||prefix>32) return;
+        if(ifaces[ifIndex].gre||(ifaces[ifIndex].loopback&&addr.v&&prefix!=32))return;
+        if(wan.count(ifIndex)){
+            leaseAction(ifIndex,false);
+            wan.erase(ifIndex);
+            // The unicast RELEASE sent with the old lease may still be
+            // resolving its next hop. Only that pending packet was kept.
+            auto resolving=std::move(ifaces[ifIndex].arpPending);
+            assignIp(ifIndex,addr,prefix);
+            ifaces[ifIndex].arpPending=std::move(resolving);
+            return;
+        }
+        assignIp(ifIndex,addr,prefix);
+    }
+    void assignIp(int ifIndex,Ipv4 addr,int prefix){
         ifaces[ifIndex].arp.clear();ifaces[ifIndex].arpPending.clear();
         ifaces[ifIndex].ip = addr;
         if(natPort==ifIndex&&nat.insideGlobal!=addr){nat.insideGlobal=addr;nat.table.clear();}
@@ -193,22 +279,35 @@ public:
             consider(r);
         }
         for (auto& r : staticRoutes) consider(r);
+        for(const auto& [i,lease]:wan)if(lease.client.usable()&&online(i))
+            for(auto& row:lease.routes)consider(row);
         for(auto& r:learned)if(includeBgp||r.origin!='B') consider(r);
         // Do not feed holes in an active area range back through a less
         // specific route (in particular the upstream default).
         if(found)for(auto& block:ospfDiscard)
             if(block.second>best.mask.v&&(dst.v&block.second)==block.first)return false;
-        if(found&&source.v&&best.origin=='O'&&ospfPaths>1){
-            // Preserve ordering within a flow, including fragments.
-            // Use a stable 32-bit flow key and equal-sized next-hop regions.
+        if(found&&source.v&&((best.origin=='O'&&ospfPaths>1)||best.origin=='D'||(best.origin=='R'&&ripPolicy.paths>1))){
+            // The same source/destination pair, including all fragments,
+            // follows one next hop. The variance multiplier changes path
+            // eligibility. Integer traffic shares determine bucket widths.
             std::array<const Route*,16> paths{};
-            unsigned count=0;
-            for(auto& rt:learned)if(rt.origin=='O'&&rt.net==best.net&&rt.mask==best.mask&&
-                rt.distance==best.distance&&rt.metric==best.metric&&direct(rt.nextHop)>=0&&count<paths.size())paths[count++]=&rt;
+            unsigned count=0;int maximum=0;
+            bool varied=best.origin=='D'&&eigrpVariance>1&&!eigrpMinimum;
+            for(auto& rt:learned)if(rt.origin==best.origin&&rt.net==best.net&&rt.mask==best.mask&&
+                rt.distance==best.distance&&(rt.metric==best.metric||varied)&&direct(rt.nextHop)>=0&&count<paths.size()){
+                paths[count++]=&rt;maximum=std::max(maximum,rt.metric);
+            }
             if(count>1){
                 uint32_t key=source.v*0x9e3779b1u+dst.v;
                 key^=key>>16;key*=0x85ebca6bu;key^=key>>13;
-                best=*paths[(uint64_t(key)*count)>>32];
+                auto share=[&](unsigned i){return varied?unsigned(maximum/std::max(1,paths[i]->metric)):1u;};
+                unsigned total=0;for(unsigned i=0;i<count;++i)total+=share(i);
+                auto bucket=unsigned((uint64_t(key)*total)>>32);
+                for(unsigned i=0;i<count;++i){
+                    unsigned width=share(i);
+                    if(bucket<width){best=*paths[i];break;}
+                    bucket-=width;
+                }
             }
         }
         return found;
@@ -228,6 +327,7 @@ public:
         bool forUs = eth->dst == port.mac || eth->dst.isBroadcast() || eth->dst.isMulticast();
 
         int idx = ifIndexOf(port);
+        if(!wirePort(idx))return;
         const uint8_t* pl = frame.data() + EthHdr::LEN;
         size_t plLen = frame.size() - EthHdr::LEN;
 
@@ -252,16 +352,16 @@ public:
 
     void onArp(int ifIndex, const uint8_t* p, size_t len) {
         auto a = ArpPkt::parse(p, len);
-        if (!a) return;
-        Iface& iface = ifaces[ifIndex];
-        if (!a->spa.isZero()) {
-            iface.arp[a->spa] = {a->sha, eng ? eng->now() : 0, true};
-            iface.arpPending.erase(a->spa);
-        }
-        decision="Обновлена таблица ARP на "+ports[ifIndex]->name+".";
+        if(!a||(a->op!=ArpPkt::REQUEST&&a->op!=ArpPkt::REPLY)||a->sha.isMulticast()||a->sha.isZero())return;
+        Iface& iface=ifaces[ifIndex];
+        if(!wan.empty()&&wanConflict(ifIndex,*a))return;
         Mac vmac=standbyAddress(ifIndex,a->tpa);
         bool proxy=!vmac.isZero();
         if(iface.vrf.empty()&&natOutside.count(ifIndex)&&nat.owns(a->tpa))proxy=true;
+        const bool targeted=proxy||(iface.ip.v&&iface.ip==a->tpa)||iface.arpPending.count(a->spa);
+        bool learnedHere=a->spa!=iface.ip&&mergeNeighbor(iface.arp,*a,targeted,eng?eng->now():0,ArpEntry::routerLifetime);
+        if(learnedHere)iface.arpPending.erase(a->spa);
+        decision=learnedHere?"Обновлена таблица ARP на "+ports[ifIndex]->name+".":"ARP. Новая запись не требуется.";
         if (a->op == ArpPkt::REQUEST && !a->tpa.isZero() && (a->tpa == iface.ip || proxy)) {
             decision+=" Отправлен ARP-ответ.";
             ArpPkt r;
@@ -280,7 +380,46 @@ public:
         if (!h) return;
         if (h->totalLen > len || h->totalLen < Ipv4Hdr::LEN) return; // усечённый/битый — в мусор
 
-        if((h->flagsFrag&0x3fff)!=0) {decision="Фрагментация не поддерживается.";return;}
+        if(!ip4::valid(*h)){decision="Некорректный фрагмент IPv4.";return;}
+        if(ip4::fragmented(*h)){
+            // Plain transit traffic remains fragmented (RFC 1812 §5.2.6).
+            // At a local endpoint or a stateful inspection boundary wait for
+            // all bytes before passing anything to the zone, ACL or NAT engine.
+            bool local=isOwnAddress(h->dst)||h->dst.v>=0xe0000000;
+            if(inIf>=0)for(auto& i:ifaces)if(i.vrf==ifaces[inIf].vrf&&i.ip.v&&
+                  (h->dst==i.ip||isDirectedBroadcast(h->dst,i.ip,i.prefixLen)))local=true;
+            bool policy=firewall.enabled||natInside.count(inIf)||natOutside.count(inIf)||
+                aclBind.count({inIf,true})||(inIf>=0&&!tunnels.empty()&&tunnelFor(h->src,h->dst));
+            if(!local&&!policy&&!aclBind.empty()){
+                // A filter on an unrelated interface must not cause transit
+                // fragments on this path to be reassembled.
+                Route route;
+                if(inIf>=0&&!ifaces[inIf].vrf.empty()){
+                    auto path=tableLookup(ifaces[inIf].vrf,h->dst);
+                    policy=aclBind.count({path.out,false});
+                }else{
+                    const bool found=lookup(h->dst,route,true,h->src);
+                    if(found)policy=aclBind.count({route.connected?route.ifIndex:direct(route.nextHop),false});
+                    if(!policy&&(!labels.routes.empty()||!labels.learned.empty())){
+                        auto path=tableLookup({},h->dst,found?&route:nullptr);
+                        policy=aclBind.count({path.out,false});
+                    }
+                }
+            }
+            if(local||policy){
+                if(!eng)return;
+                auto result=fragments.input(*eng,this,inIf,*h,p,[this](int scope,const auto& first){
+                    if(!powered||scope<0||!online(scope)||!ifaces[scope].vrf.empty())return;
+                    if(isOwnAddress(Ipv4(rd32(first.data()+16))))
+                        icmpSend(ICMP_TIME_EXCEEDED,1,Ipv4(rd32(first.data()+12)),first.data());
+                });
+                if(result.status==ip4::Reassembly::Result::Delivered){
+                    onIpv4(inIf,result.packet.data(),result.packet.size());
+                    decision=result.explanation()+" "+decision;
+                }else decision=result.explanation();
+                return;
+            }
+        }
         if(!aclCheck(inIf,true,*h,p))return;
         if(inIf>=0&&!ifaces[inIf].vrf.empty()){
             isolatedIp(inIf,ifaces[inIf].vrf,*h,p);return;
@@ -293,13 +432,18 @@ public:
         if (!bcast) for (auto& i : ifaces)
             if (i.vrf.empty() && !i.ip.isZero() && isDirectedBroadcast(h->dst, i.ip, i.prefixLen)) { bcast = true; break; }
 
-        if(inIf>=0&&own&&!bcast&&tunnelInput(*h,p+20,h->totalLen-20))return;
-        if (inIf>=0&&controlPacket(inIf,*h,p+20,h->totalLen-20,own||bcast)) return;
+        if(inIf>=0&&!ifaces[inIf].gre&&own&&!bcast&&tunnelInput(*h,p+20,h->totalLen-20))return;
+        // Transit UDP fragments are IP data, not separate UDP headers. Even
+        // the first fragment carries the length of the *entire* datagram.
+        if(inIf>=0&&(own||bcast||(h->dst.v>>28)==14)&&
+           controlPacket(inIf,*h,p+20,h->totalLen-20,own||bcast))return;
         if((h->dst.v>>28)==14) return;
         // NAT на outside-интерфейсе срабатывает ДО проверки "пакет нам":
         // ответный трафик приходит на inside global адрес (= адрес роутера!),
         // но это транзит — как в жизни (RFC 3022, Cisco NAT order of operation)
-        if (!bcast && natOutside.count(inIf)) {
+        const bool reflection=nat.hairpin&&natInside.count(inIf)&&(h->proto==PROTO_UDP||h->proto==PROTO_TCP||
+             h->proto==PROTO_ICMP)&&(nat.owns(h->dst)||nat.insideGlobal==h->dst);
+        if (!bcast && (natOutside.count(inIf)||reflection)) {
             std::vector<uint8_t> pkt(p,p+h->totalLen);
             if(nat.translateIn(pkt,eng?eng->now():0)){
                 auto parsed=Ipv4Hdr::parse(pkt.data(),pkt.size());
@@ -308,9 +452,15 @@ public:
                 if((h->proto==PROTO_TCP||h->proto==PROTO_UDP)&&h->totalLen>=28){
                     before+=":"+std::to_string(rd16(p+22));after+=":"+std::to_string(rd16(pkt.data()+22));
                 }
-                forward(inIf,*parsed,pkt.data(),pkt.size());
-                decision="DNAT "+before+" → "+after+". "+decision;
+                forward(inIf,*parsed,pkt.data(),pkt.size(),p,reflection);
+                decision=std::string(reflection?"Hairpin NAT · DNAT ":"DNAT ")+before+" → "+after+". "+decision;
                 return;
+            }
+            if(nat.refused){
+                decision="PAT · отброшен входящий пакет. Адрес или порт отправителя не соответствует активному обмену.";return;
+            }
+            if(nat.invalidPacket&&(nat.owns(h->dst)||nat.insideGlobal==h->dst)){
+                decision="NAT · неверные длина или контрольная сумма. Пакет отброшен.";return;
             }
             if(!own&&nat.owns(h->dst)){
                 decision="Для внешнего адреса нет подходящей трансляции или опубликованного порта.";return;
@@ -322,17 +472,25 @@ public:
             if(bcast || (h->proto==PROTO_ICMP && ipChecksum(p+20,h->totalLen-20)))return;
             // пакет самому роутеру: отвечаем на ICMP echo — как настоящий
             const uint8_t* payload = p + Ipv4Hdr::LEN;
-            if (h->proto == PROTO_ICMP)
+            if(h->proto==PROTO_ICMP){
+                if(h->totalLen>=56&&payload[0]==ICMP_DEST_UNREACH&&payload[1]==4)
+                    localTooBig(h->dst,payload+8,h->totalLen-28,rd16(payload+6));
                 onLocalIcmp(*h, payload, h->totalLen - Ipv4Hdr::LEN);
+            }
             if(inIf>=0&&h->proto==PROTO_TCP&&h->totalLen>=40){
                 if(rd16(payload)==bgp::port||rd16(payload+2)==bgp::port)bgpInput(*h,payload,h->totalLen-20);
-                else if(serviceInput)serviceInput(h->src,h->dst,payload,h->totalLen-20);
+                else if(serviceInput)serviceInput(h->src,h->dst,payload,h->totalLen-20,ecn::get(h->tos));
             }
             if(h->proto==PROTO_UDP){
                 wireServices();
-                if(!udp.input(h->src,h->dst,payload,h->totalLen-20))icmpSend(ICMP_DEST_UNREACH,ICMP_UNREACH_PORT,h->src,p);
+                if(!udp.input(h->src,h->dst,payload,h->totalLen-20))icmpSend(ICMP_DEST_UNREACH,ICMP_UNREACH_PORT,h->src,p,0,inIf);
             }
-            if (h->proto == PROTO_ICMP && h->totalLen >= Ipv4Hdr::LEN + 8 && payload[0] == ICMP_ECHO) {
+            if(h->proto!=PROTO_UDP&&h->proto!=PROTO_TCP&&h->proto!=PROTO_ICMP&&
+               h->proto!=89&&h->proto!=eigrp::proto&&h->proto!=47&&h->proto!=50){
+                icmpSend(ICMP_DEST_UNREACH,ICMP_UNREACH_PROTO,h->src,p,0,inIf);
+                decision="Неизвестный протокол IPv4. Возвращаем ICMP Protocol Unreachable.";
+            }
+            if (h->proto == PROTO_ICMP && h->totalLen >= Ipv4Hdr::LEN + 8 && payload[0] == ICMP_ECHO && !payload[1]) {
                 size_t icmpLen = h->totalLen - Ipv4Hdr::LEN;
                 std::vector<uint8_t> reply(payload, payload + icmpLen);
                 reply[0] = ICMP_ECHOREPLY;
@@ -415,6 +573,8 @@ public:
     bool onLocalIcmp(const Ipv4Hdr& packet, const uint8_t* p, size_t len) {
         if (len < 8) return false;
         if (p[0] == ICMP_ECHOREPLY) {
+            if(p[1]||len!=72)return true;
+            for(size_t k=8;k<len;++k)if(p[k]!=uint8_t('0'+(k-8)%10))return true;
             uint16_t ident = rd16(p + 4), seq = rd16(p + 6);
             auto it = pingJobs.find(ident);
             if (it != pingJobs.end() && eng && it->second.running && it->second.dst==packet.src) {
@@ -434,12 +594,14 @@ public:
 
     // ---------- пересылка (RFC 1812) ----------
 
-    void forward(int inIf, const Ipv4Hdr& h, const uint8_t* p, size_t len) {
+    void forward(int inIf,const Ipv4Hdr& h,const uint8_t* p,size_t len,
+                 const uint8_t* original=nullptr,bool reflection=false) {
         (void)len;
+        const auto* quote=original?original:p; // The sender saw this tuple before DNAT.
         // TTL истёк — время жизни превышено
         if (h.ttl <= 1) {
             decision="TTL исчерпан. Возвращаем ICMP Time Exceeded.";
-            icmpSend(ICMP_TIME_EXCEEDED, 0, h.src, p);
+            icmpSend(ICMP_TIME_EXCEEDED, 0, h.src, quote);
             return;
         }
         auto tunnel=inIf>=0?tunnelFor(h.src,h.dst):nullptr;
@@ -447,8 +609,9 @@ public:
         bool knownRoute=!tunnel&&lookup(h.dst,r,true,h.src);
         if(!tunnel&&(!labels.routes.empty()||!labels.learned.empty())&&imposeLabel(inIf,{},h,p,knownRoute?&r:nullptr))return;
         if (!tunnel&&!knownRoute) {
-            decision="Маршрут не найден. Возвращаем ICMP Network Unreachable.";
-            icmpSend(ICMP_DEST_UNREACH, ICMP_UNREACH_NET, h.src, p);
+            decision="Маршрут не найден. ";
+            decision+=icmpSend(ICMP_DEST_UNREACH,ICMP_UNREACH_NET,h.src,quote,0,inIf)?
+                "Возвращаем ICMP Network Unreachable.":"Ответ ICMP подавлен.";
             return;
         }
 
@@ -474,7 +637,7 @@ public:
         if(tunnel){
             if(!inspect(-tunnel->cfg.id))return;
             if(verdict)firewall.commit(*verdict,now);
-            tunnelSend(*tunnel,std::move(pkt));return;
+            tunnelSend(*tunnel,std::move(pkt),true,inIf);return;
         }
 
         int outIf;
@@ -484,16 +647,37 @@ public:
             // рекурсивный lookup для next-hop
             outIf=direct(r.nextHop);if(outIf<0)return;nextHop=r.nextHop;
         }
+        if(reflection&&!natInside.count(outIf)){
+            decision="Для обращения по внешнему адресу нужен маршрут к серверу через внутренний порт NAT.";return;
+        }
         if(!inspect(outIf))return;
+        if(h.totalLen>ipMtu(outIf)&&(h.flagsFrag&ip4::df)){
+            ++mtuErrors;
+            bool sent=icmpSend(ICMP_DEST_UNREACH,4,h.src,quote,uint16_t(ipMtu(outIf)),inIf);
+            decision="Длина "+std::to_string(h.totalLen)+" байт превышает MTU "+std::to_string(ipMtu(outIf))+
+                " на "+ports[outIf]->name+". DF запрещает фрагментацию. "+(sent?"Отправлено ICMP 3/4.":"Ответ ICMP 3/4 подавлен.");
+            return;
+        }
         // NAT: inside -> outside транслируем источник
-        if (natInside.count(inIf) && natOutside.count(outIf)) {
+        if (reflection||(natInside.count(inIf) && natOutside.count(outIf))) {
             int index=findAcl(natList);
             bool hasPorts=(h.proto==PROTO_TCP||h.proto==PROTO_UDP)&&h.totalLen>=28;
-            bool dynamic=(natPort<0||natPort==outIf)&&(natList.empty()||(index>=0&&acls[index].permits(h.src,h.dst,h.proto,
+            bool dynamic=(reflection||natPort<0||natPort==outIf)&&(natList.empty()||(index>=0&&acls[index].permits(h.src,h.dst,h.proto,
                  hasPorts?rd16(p+20):0,hasPorts?rd16(p+22):0,h.proto==PROTO_TCP&&h.totalLen>=40?p[33]:0,
-                 h.proto==PROTO_ICMP&&h.totalLen>=28?p[20]:-1,h.proto==PROTO_ICMP&&h.totalLen>=28?p[21]:-1)));
-            if(!nat.translateOut(pkt,eng?eng->now():0,dynamic)&&nat.failed){
-                decision="В пуле NAT закончились свободные адреса или порты. Пакет отброшен.";return;
+                 h.proto==PROTO_ICMP&&h.totalLen>=28?p[20]:-1,h.proto==PROTO_ICMP&&h.totalLen>=28?p[21]:-1,h.tos>>2)));
+            if(!nat.translateOut(pkt,eng?eng->now():0,dynamic)){
+                if(nat.failed){decision="NAT · закончились адреса, порты или свободные записи таблицы.";return;}
+                if(nat.refused){
+                    decision=h.proto==PROTO_TCP?"PAT · сеанс уже удалён. FIN или RST не открывает новый порт.":
+                        "PAT · для сообщения об ошибке нет соответствующего сеанса.";
+                    return;
+                }
+                if(nat.invalidPacket){decision="NAT · ошибка длины или контрольной суммы транспорта.";return;}
+                if(reflection){decision="Для обратного пути настройте PAT или статический адрес отправителя.";return;}
+                if(dynamic&&nat.dynamic()&&h.proto==PROTO_ICMP&&h.totalLen>=28&&
+                    (p[20]==ICMP_DEST_UNREACH||p[20]==ICMP_TIME_EXCEEDED||p[20]==12)){
+                    decision="NAT · для сообщения ICMP нет исходной трансляции.";return;
+                }
             }
         }
         // ACL на выходе
@@ -506,19 +690,35 @@ public:
             }
             decision+=" SNAT "+before+" → "+after+".";
         }
+        if(reflection)++nat.reflected;
         if(verdict){firewall.commit(*verdict,now);decision=firewall.explain(*verdict)+" "+decision;}
         ipOut(outIf, nextHop, pkt);
     }
 
     void ipOut(int ifIndex, Ipv4 nextHop, const std::vector<uint8_t>& pkt,uint16_t etherType=ETH_IPV4) {
         Iface& iface = ifaces[ifIndex];
-        auto it = iface.arp.find(nextHop);
+        if(etherType==ETH_IPV4&&pkt.size()>ipMtu(ifIndex)){
+            auto parts=ip4::split(pkt,ipMtu(ifIndex));
+            if(parts.empty()){
+                ++mtuErrors;decision="Нельзя передать IPv4 через "+ports[ifIndex]->name+". Проверьте MTU.";
+                return;
+            }
+            fragmentsSent+=parts.size();
+            decision+=" MTU "+std::to_string(ipMtu(ifIndex))+" байт. Фрагментов "+std::to_string(parts.size())+".";
+            for(auto& part:parts)ipOut(ifIndex,nextHop,part);
+            return;
+        }
+        if(iface.gre){
+            if(etherType==ETH_IPV4&&online(ifIndex))greOut(ifIndex,pkt);
+            return;
+        }
+        auto it=currentNeighbor(iface.arp,nextHop,eng?eng->now():0,ArpEntry::routerLifetime);
         if (it != iface.arp.end() && it->second.complete) {
             ethSend(ifIndex, it->second.mac, etherType, pkt.data(), pkt.size());
             return;
         }
         if (int(waiters.size()) < 256) // защита от переполнения, как в жизни
-            waiters.push_back({ifIndex, nextHop, pkt,receiving,etherType});
+            waiters.push_back({ifIndex, nextHop, pkt,receiving,etherType,eng?eng->now():0});
         arpResolve(ifIndex, nextHop);
     }
 
@@ -562,12 +762,10 @@ public:
         auto it = waiters.begin();
         while (it != waiters.end()) {
             if (it->ifIndex == ifIndex) {
-                auto e = iface.arp.find(it->nextHop);
+                auto e=currentNeighbor(iface.arp,it->nextHop,eng?eng->now():0,ArpEntry::routerLifetime);
                 if (e != iface.arp.end() && e->second.complete) {
-                    int previous=receiving;
-                    receiving=it->parent;
+                    Release release(*this,it->parent,eng?eng->now()-it->since:0);
                     ethSend(ifIndex, e->second.mac, it->etherType, it->pkt.data(), it->pkt.size());
-                    receiving=previous;
                     it = waiters.erase(it);
                     continue;
                 }
@@ -577,16 +775,18 @@ public:
     }
 
     // пакет от самого роутера (ответы ICMP) — выбор исходящего интерфейса
-    void ipSendLocal(Ipv4 dst, uint8_t proto, const std::vector<uint8_t>& payload,Ipv4 src={},uint8_t ttl=255,bool outer=false) {
+    void ipSendLocal(Ipv4 dst, uint8_t proto, const std::vector<uint8_t>& payload,Ipv4 src={},uint8_t ttl=255,bool outer=false,bool dontFragment=false,ecn::Code code=ecn::NotEct,uint8_t dscp=0,unsigned splitAt=0) {
+        if(payload.size()>ip4::maxPayload)return;
         if(!outer&&!tunnels.empty()&&proto==PROTO_ICMP){
-            if(!src.v)for(auto& [id,t]:tunnels)if(t.cfg.remote.contains(dst))
+            if(!src.v)for(auto& [id,t]:tunnels)if(!t.cfg.routed&&t.cfg.remote.contains(dst))
                 for(size_t i=0;i<ifaces.size();++i)if(ifaces[i].vrf.empty()&&online(int(i))&&ifaces[i].ip.v&&t.cfg.local.contains(ifaces[i].ip)){
                     src=ifaces[i].ip;break;
                 }
             if(auto t=tunnelFor(src,dst)){
                 Bytes inner(20+payload.size());
                 Ipv4Hdr h;h.src=src;h.dst=dst;h.ttl=ttl;h.totalLen=uint16_t(inner.size());
-                h.id=ipIdCounterLocal++;h.proto=proto;h.write(inner.data());
+                h.id=ipIdCounterLocal++;h.proto=proto;h.tos=ecn::set(uint8_t(dscp<<2),code);
+                h.flagsFrag=dontFragment?ip4::df:0;h.write(inner.data());
                 std::copy(payload.begin(),payload.end(),inner.begin()+20);
                 tunnelSend(*t,std::move(inner),false);return;
             }
@@ -604,31 +804,65 @@ public:
         h.totalLen = uint16_t(pkt.size());
         h.id = ipIdCounterLocal++;
         h.ttl = ttl; // ICMP от роутера — как в жизни, TTL 255
+        h.tos=ecn::set(uint8_t(dscp<<2),code);
+        h.flagsFrag=(proto==PROTO_TCP||dontFragment)?ip4::df:0;
         h.proto = proto;
         h.src=src.v?src:ifaces[outIf].ip; h.dst=dst;
         h.write(pkt.data());
         std::copy(payload.begin(), payload.end(), pkt.data() + Ipv4Hdr::LEN);
+        // Local delivery has no Ethernet header, ARP request or transmission
+        // time. Queue it to keep a response from re-entering the sender.
+        if(r.connected&&ifaces[outIf].ip==dst&&eng){
+            eng->scheduleFor(this,1,[this,outIf,dst,pkt=std::move(pkt)](){
+                if(online(outIf)&&ifaces[outIf].ip==dst&&ifaces[outIf].vrf.empty())
+                    onIpv4(outIf,pkt.data(),pkt.size());
+            });
+            return;
+        }
+        if(ifaces[outIf].loopback||(outer&&ifaces[outIf].gre))return;
+        if(proto==PROTO_TCP&&eng&&pkt.size()>ipMtu(outIf)){
+            pkt.resize(28);++mtuErrors;
+            eng->scheduleFor(this,1,[this,local=h.src,mtu=ipMtu(outIf),pkt=std::move(pkt)](){
+                if(powered)localTooBig(local,pkt.data(),pkt.size(),mtu);
+            });
+            return;
+        }
         if(outer&&!aclCheckVec(outIf,false,pkt))return;
+        if(outer&&splitAt&&pkt.size()>splitAt){
+            auto pieces=ip4::split(pkt,splitAt);
+            fragmentsSent+=pieces.size();
+            for(auto& piece:pieces)ipOut(outIf,nextHop,piece);
+            return;
+        }
         ipOut(outIf, nextHop, pkt);
     }
 
-    void icmpSend(uint8_t type, uint8_t code, Ipv4 dst, const uint8_t* origPkt,uint16_t mtu=0) {
+    bool icmpSend(uint8_t type,uint8_t code,Ipv4 dst,const uint8_t* origPkt,uint16_t mtu=0,int ingress=-1){
+        if(type==ICMP_DEST_UNREACH){
+            if(ingress<0)ingress=direct(dst);
+            if(ingress>=0&&!ifaces.at(ingress).unreachables)return false;
+        }
         auto n=std::min<int>(rd16(origPkt+2),28);
-        if(n<20||dst.isZero()||dst.isLimitedBroadcast())return;
-        if(n>20 && origPkt[9]==PROTO_ICMP && origPkt[20]!=ICMP_ECHO && origPkt[20]!=ICMP_ECHOREPLY)return;
+        if(!ip4::mayReplyWithError(origPkt)||dst.isZero()||dst.isLimitedBroadcast())return false;
+        for(auto& f:ifaces)if(f.ip.v&&
+            (isDirectedBroadcast(dst,f.ip,f.prefixLen)||isDirectedBroadcast(Ipv4(rd32(origPkt+16)),f.ip,f.prefixLen)))return false;
         std::vector<uint8_t> pl(8+n);
         pl[0] = type; pl[1] = code;
         if(mtu)wr16(pl.data()+6,mtu);
         std::copy_n(origPkt, n, pl.data() + 8);
         wr16(pl.data() + 2, 0);
         wr16(pl.data() + 2, ipChecksum(pl.data(), pl.size()));
-        ipSendLocal(dst, PROTO_ICMP, pl);
+        ipSendLocal(dst, PROTO_ICMP, pl);return true;
     }
 
     void ethSend(int ifIndex, Mac dst, uint16_t type, const uint8_t* pl, size_t len, Mac source={}) {
-        if (!eng) return;
+        if (!eng||!online(ifIndex)) return;
+        if(ifaces[ifIndex].gre){
+            if(type==ETH_IPV4)greOut(ifIndex,Bytes(pl,pl+len));
+            else if(type==ETH_IPV6)gre6Out(ifIndex,pl,len);
+            return;
+        }
         Frame f = makeFrame(dst, source.isZero()?ports[ifIndex]->mac:source, type, {pl, pl + len});
-        if(!online(ifIndex))return;
         if(ifaces[ifIndex].parent>=0) {
             f.bytes.insert(f.bytes.begin()+12,4,0);
             wr16(f.data()+12,ETH_VLAN);wr16(f.data()+14,ifaces[ifIndex].vlan);
@@ -643,7 +877,7 @@ public:
         auto it = aclBind.find({ifIndex, inbound});
         if(it==aclBind.end()||it->second<0||it->second>=int(acls.size())||ifIndex<0||ifIndex>=int(ports.size()))return true;
         auto& list=acls[it->second];
-        AclFlow f{h.src,h.dst,h.proto};
+        AclFlow f{h.src,h.dst,h.proto};f.dscp=h.tos>>2;
         const uint8_t* l4=pkt+Ipv4Hdr::LEN;
         int need=h.proto==PROTO_TCP?20:(h.proto==PROTO_ICMP||h.proto==PROTO_UDP)?8:0;
         if(h.totalLen<Ipv4Hdr::LEN+need){
@@ -660,7 +894,7 @@ public:
                 e.logged=std::max<Ns>(1,eng->now());
                 std::string message="ACL "+list.name+" #"+std::to_string(list.seq(verdict.index))+
                     (verdict.permit?" permit ":" deny ")+f.src.str()+" > "+f.dst.str()+
-                    " proto "+std::to_string(int(f.proto))+" "+ports[ifIndex]->name+(inbound?" in":" out");
+                    " proto "+std::to_string(int(f.proto))+" DSCP "+std::to_string(f.dscp)+" "+ports[ifIndex]->name+(inbound?" in":" out");
                 if(log)log(message+"\n");
                 services.syslog(services.collector,message,verdict.permit?6:4);
             }
@@ -693,6 +927,10 @@ public:
         for (auto& r : staticRoutes)
             out += "S    " + r.net.str() + "/" + std::to_string(r.prefixLen()) +
                    " через " + r.nextHop.str() + "\n";
+        for(const auto& [i,lease]:wan)if(online(i)&&lease.client.usable())for(const auto& r:lease.routes){
+            out+="S    "+r.net.str()+"/"+std::to_string(r.prefixLen())+" ["+std::to_string(r.distance)+"/0] "+
+                (r.connected?"на линии":("через "+r.nextHop.str()))+"   DHCP "+ports[i]->name+"\n";
+        }
         for(auto& r:learned)out+=(r.origin=='O'?ospfRouteName(r):std::string(1,r.origin))+"    "+r.net.str()+"/"+std::to_string(r.prefixLen())+" ["+std::to_string(r.distance)+"/"+std::to_string(r.metric)+"] через "+r.nextHop.str()+"\n";
         for(auto& [id,t]:tunnels)out+="T    "+t.cfg.remote.str()+" из "+t.cfg.local.str()+" через Tunnel"+std::to_string(id)+" ("+vpn::label(t.cfg.kind)+")"+(t.cfg.enabled?"":" · выключен")+"\n";
         return out;

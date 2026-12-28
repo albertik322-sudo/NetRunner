@@ -1,5 +1,8 @@
 #include "Network.h"
 #include "RadioProbe.h"
+#include "RadioLink.h"
+#include "Wlan.h"
+#include "Domains.h"
 #include <QMessageAuthenticationCode>
 #include <QPasswordDigestor>
 #include <QRandomGenerator>
@@ -13,8 +16,33 @@ Map Radio::data(bool detail)const{
     Map config{{"enabled",enabled},{"ssid",ssid},{"secure",secure},{"key",key},{"channel",channel},{"radius",radius},{"band",band},{"width",width},{"powerDbm",power},{"load",load},
         {"streams",streams},{"guardNs",guardNs},{"wifi6",wifi6},{"auth",security()},{"reflections",reflections}};
     if(measured)config["measured"]=true;
+    if(!trustDscp)config["trustDscp"]=false;
+    if(rtsThreshold!=2347)config["rtsThreshold"]=rtsThreshold;
     if(detail){
+        config["hiddenPeers"]=hiddenPeers;
+        if(medium){
+            config["overlaps"]=qulonglong(medium->hiddenHits);
+            config["sharedAir"]=bool(medium->spectrum);
+            config["foreignWait"]=qulonglong(medium->deferred);
+            config["foreignWaitMs"]=double(medium->externalWait)/MS;
+            config["foreignOverlaps"]=qulonglong(medium->foreignOverlaps);
+            config["foreignLosses"]=qulonglong(medium->foreignLosses);
+            config["foreignCaptures"]=qulonglong(medium->foreignCaptures);
+            config["foreignMs"]=double(medium->overlapTime)/MS;
+            config["ackLoss"]=qulonglong(medium->ackLoss);config["duplicates"]=qulonglong(medium->duplicates);
+            config["unconfirmed"]=qulonglong(medium->unconfirmed);
+            if(medium->worst.ap){
+                config["worstAp"]=medium->worst.ap;config["worstTx"]=medium->worst.transmitter;
+                config["worstSinr"]=medium->worst.minSinr;
+            }
+            config["captures"]=qulonglong(medium->captures);
+            config["rtsSent"]=qulonglong(medium->rtsSent);config["ctsSent"]=qulonglong(medium->ctsSent);
+            config["rtsLost"]=qulonglong(medium->rtsLost);
+        }
         config["association"]=association;config["mcs"]=mcs;
+        config["joining"]=joining;config["management"]=joinTrace;config["aid"]=aid;
+        config["bssid"]=bssid;config["previousBssid"]=previousBssid;
+        config["beacons"]=beacons;config["missed"]=missed;
         config["noise"]=noise;config["snr"]=snr;config["phy"]=phy;config["loss"]=loss;
         config["frequency"]=ap?associatedFrequency:band?site(0,0,0).band.frequency():0;
         config["state"]=state;config["signal"]=signal;config["mbps"]=mbps;config["ap"]=ap;
@@ -53,9 +81,13 @@ QString Radio::set(const Map& config,bool accessPoint){
     if(on&&lock&&(pass.toUtf8().size()<8||pass.toUtf8().size()>63))return "Нужен учебный ключ длиной от 8 до 63 байт.";
     if((accessPoint&&!selected.valid())||busy<0||busy>95)
         return "Проверьте диапазон, ширину канала и фоновую нагрузку от 0 до 95%.";
+    const auto rts=config.contains("rtsThreshold")?num(config,"rtsThreshold",-1):2347;
+    if(rts<0||rts>2347)return "Порог RTS должен быть целым числом от 0 до 2347 байт.";
     double tx=15;
     if(config.contains("measured")&&config.value("measured").typeId()!=QMetaType::Bool)
         return "Неизвестная модель распространения Wi-Fi.";
+    if(config.contains("trustDscp")&&config.value("trustDscp").typeId()!=QMetaType::Bool)
+        return "Проверьте настройку приоритета Wi-Fi.";
     if(config.contains("powerDbm")){
         bool ok=false;tx=config["powerDbm"].toDouble(&ok);
         if(!ok||!std::isfinite(tx)||tx< -5||tx>32)return "Мощность в учебной модели от −5 до 32 дБм.";
@@ -66,6 +98,7 @@ QString Radio::set(const Map& config,bool accessPoint){
     association.clear();auth=protection;wifi6=he;streams=spatial;guardNs=guard;
     reflections=config.value("reflections",true).toBool();
     measured=accessPoint&&flag(config,"measured");
+    trustDscp=!accessPoint||config.value("trustDscp",true).toBool();rtsThreshold=rts;
     ssid=network;secure=lock;key=lock?pass:QString();channel=ch;band=freq;width=bandwidth;
     power=tx;load=busy;enabled=on;
     radius=accessPoint?int(std::lround(site(0,0,0).radius())):300;
@@ -97,8 +130,11 @@ QByteArray confirmationKey(const Radio& radio,const Mac& ap,const Mac& sta,const
     context+=std::min(first,second);context+=std::max(first,second);context+='\0';
     return sign(pmk,context);
 }
-struct Association {
+}
+struct Wpa2Exchange {
     int stage=1;
+    Mac bssid;
+    uint32_t replay=0;
     QByteArray anonce=randomNonce(),snonce=randomNonce(),apKey,stationKey;
     static constexpr uint16_t flags[]={0,0x008a,0x010a,0x03ca,0x030a};
     Frame message(const Link& link)const{
@@ -106,25 +142,24 @@ struct Association {
         QByteArray payload(99,0);
         auto p=reinterpret_cast<uint8_t*>(payload.data());
         p[0]=2;p[1]=3;wr16(p+2,95);p[4]=2;wr16(p+5,flags[stage]);
-        wr16(p+7,16);wr32(p+13,stage<3?1:2);
+        wr16(p+7,16);wr32(p+13,replay);
         if(stage!=4)std::memcpy(p+17,(stage==2?snonce:anonce).constData(),32);
         if(stage>1){
             auto mic=sign(dir?stationKey:apKey,payload);
             std::memcpy(p+81,mic.constData(),16);
         }
-        return makeFrame(link.end[1-dir]->mac,link.end[dir]->mac,EapolType,{p,p+payload.size()});
+        return makeFrame(dir?bssid:link.end[1]->mac,dir?link.end[1]->mac:bssid,EapolType,{p,p+payload.size()});
     }
     bool check(int dir,const Frame& frame)const{
         if(stage<1||stage>4||dir!=(stage-1)%2||frame.size()!=113)return false;
         const uint8_t* p=frame.data()+14;
-        if(rd16(p+5)!=flags[stage]||rd32(p+13)!=(stage<3?1u:2u))return false;
+        if(rd16(p+5)!=flags[stage]||rd32(p+13)!=replay)return false;
         if(stage==1)return true;
         QByteArray bytes(reinterpret_cast<const char*>(p),99);
         auto mic=bytes.mid(81,16);bytes.replace(81,16,QByteArray(16,0));
         return sign(dir?apKey:stationKey,bytes)==mic;
     }
 };
-}
 List Network::survey(int client,int band)const{
     List list;auto station=devices.find(client);
     if(station==devices.end()||!station->second.radioClient())return list;
@@ -137,101 +172,53 @@ List Network::survey(int client,int band)const{
     }
     return list;
 }
-void Network::detachRadio(int id){
+void Network::detachRadio(int id,bool roaming){
     auto it=cables.find(id);if(it==cables.end()||it->second.kind!="wifi")return;
     auto& cable=it->second;
     int a=cable.a,b=cable.b;
+    if(auto ap=get(a))ap->radio.members.erase(id);
     flushLine(cable);engine.cancel(cable.link.get());
     for(auto p:cable.link->end){
         p->link=nullptr;p->linkEnd=-1;
     }
     if(auto station=get(b)){
         station->host()->nic().speed=100000000;
-        station->radio.association.clear();station->radio.mcs=-1;
+        auto& info=station->radio;
+        info.joining=false;info.aid=0;info.missed=info.beacons=0;
+        info.joinTrace.clear();info.bssid.clear();info.previousBssid.clear();
+        if(roaming)station->host()->adapter(0).link=nullptr;
+        info.association.clear();info.mcs=-1;
         station->radio.ap=station->radio.signal=station->radio.mbps=0;
         station->radio.snr=station->radio.phy=station->radio.loss=0;station->radio.noise=-94;
         station->radio.state=station->radio.enabled?"Нет связи":"Ethernet";
     }
     cables.erase(it);
-    linksChanged(a);linksChanged(b);
+    linksChanged(a);if(!roaming)linksChanged(b);
 }
-void Network::beginAssociation(int id){
-    auto it=cables.find(id);if(it==cables.end())return;
-    auto& cable=it->second;auto& ap=*get(cable.a);auto& sta=*get(cable.b);auto link=cable.link.get();
-    auto accept=[this,id](){
-        auto& current=cables.at(id);current.link->authorized=true;
-        auto& d=*get(current.b);d.radio.state="Подключено";
-        d.append("Wi-Fi: "+d.radio.ssid+" · "+QString::number(d.radio.mbps)+" Мбит/с");
-        linksChanged(current.a);linksChanged(current.b);
-    };
-    QString auth=ap.radio.security();
-    sta.radio.association.clear();
-    if(auth=="wpa3"||auth=="owe"){
-#ifdef NETTRACER_WIREGUARD
-        auto ssid=ap.radio.ssid.toUtf8(),first=ap.radio.key.toUtf8(),second=sta.radio.key.toUtf8();
-        uint16_t lengths[4]={};
-        bool valid=nt_wlan_auth(auth=="owe"?1:2,link->end[0]->mac.b.data(),link->end[1]->mac.b.data(),
-            ssid.constData(),size_t(ssid.size()),first.constData(),size_t(first.size()),second.constData(),size_t(second.size()),lengths);
-        sta.radio.state=auth=="owe"?"Обмен ключами OWE":"Аутентификация SAE";
-        auto& log=sta.radio.association;
-        if(!valid){
-            sta.radio.state=auth=="owe"?"Ошибка обмена OWE":"Неверный ключ WPA3";
-            log<<sta.radio.state;
-            sta.append(sta.radio.state);return;
-        }
-        if(auth=="owe"){
-            log<<QString("OWE · запрос и ответ, по %1 байт в параметре группы 19").arg(lengths[0]);
-            log<<"Ключ согласован. Для этой сети пароль не нужен.";
-        }else{
-            log<<QString("SAE Commit · клиент %1 Б, точка %2 Б").arg(lengths[0]).arg(lengths[1]);
-            log<<QString("SAE Confirm · клиент %1 Б, точка %2 Б").arg(lengths[2]).arg(lengths[3]);
-            log<<"Обе стороны подтвердили ключ.";
-        }
-        // Separate authentication time from the actual data path. As for
-        // WPA2 the bridge observes Ethernet data after wireless processing.
-        engine.scheduleFor(link,(auth=="owe"?10:24)*MS,accept);
-#else
-        sta.radio.state="Режим защиты недоступен";
-#endif
-        return;
-    }
-    if(!ap.radio.secure){accept();return;}
-    auto exchange=std::make_shared<Association>();
-    exchange->apKey=confirmationKey(ap.radio,link->end[0]->mac,link->end[1]->mac,exchange->anonce,exchange->snonce);
-    exchange->stationKey=confirmationKey(sta.radio,link->end[0]->mac,link->end[1]->mac,exchange->anonce,exchange->snonce);
-    sta.radio.state="Проверка ключа";
-    link->control=[this,id,link,exchange,accept](int dir,const Frame& frame){
-        auto& station=*get(cables.at(id).b);
-        auto& result=link->end[1-dir]->owner->decision;
-        if(!exchange->check(dir,frame)){
-            station.radio.state="Неверный ключ WPA2";station.append(station.radio.state);
-            result="Контрольный код не совпал. Передача данных запрещена.";return;
-        }
-        if(exchange->stage==4){
-            accept();result="Обмен завершён. Открыта передача пользовательских данных.";return;
-        }
-        result=exchange->stage==1?"Ноутбук получил случайное значение точки доступа.":
-            exchange->stage==2?"Точка доступа проверила ответ станции.":"Станция подтверждает установку ключа.";
-        int side=exchange->stage++%2;
-        link->transmit(engine,link->end[side],exchange->message(*link),true);
-    };
-    link->transmit(engine,link->end[0],exchange->message(*link),true);
-}
+#include "WifiJoin.inc"
 
 void Network::syncWireless(){
     const auto sources=radios();
     const auto obstacles=barriers();
     rf::Coordination plan(sources,obstacles);
+    auto spectrum=std::make_shared<phy::AirSpectrum>(obstacles);
+    // A changed channel, a removed client, or a battery-powered AP going
+    // offline invalidates both directed paths. No spectrum owns the radios.
+    for(auto& [id,d]:devices)if(d.type=="ap"){
+        d.radio.hiddenPeers.clear();
+        if(auto air=d.radio.medium){
+            air->nearby.clear();air->atAP.clear();air->hidden.clear();air->spectrum.reset();
+        }
+    }
     std::vector<Device*> transmitters;
     for(const auto& site:sources){
         auto ap=get(site.id);transmitters.push_back(ap);
-        if(ap->radio.medium)ap->radio.medium->nearby.clear();
     }
     std::vector<bool> used(sources.size(),false);
     for(auto& [id,sta]:devices){
         if(!sta.radioClient())continue;
         int line=RadioBase+id;
-        auto& radio=sta.radio;
+        auto& radio=sta.radio;radio.hiddenPeers.clear();
         if(!radio.enabled||!sta.node->powered){
             detachRadio(line);radio.state=radio.enabled?"Питание выключено":"Ethernet";
             continue;
@@ -273,9 +260,22 @@ void Network::syncWireless(){
                 mismatch?"Другой режим защиты":"Сеть вне зоны покрытия";continue;
         }
         auto previous=cables.find(line);
+        QString oldBssid;bool roaming=false;
         if(previous!=cables.end()&&(previous->second.a!=target->id||
-           previous->second.generationA!=target->radio.generation||previous->second.generationB!=radio.generation))
-            detachRadio(line);
+           previous->second.generationA!=target->radio.generation||previous->second.generationB!=radio.generation)){
+            auto& old=previous->second;
+            if(old.a!=target->id&&old.link->authorized&&old.generationB==radio.generation&&
+               get(old.a)->radio.ssid==radio.ssid){
+                oldBssid=radio.bssid;
+                // Keep the IP lease only when the two APs share a working
+                // broadcast domain. Another SSID with the same spelling
+                // behind a different VLAN still requires a network restart.
+                planning::Domains view(*this,false);
+                for(auto& row:view.segments)if(row.second.switches.count(old.a)&&
+                    row.second.switches.count(target->id)){roaming=true;break;}
+            }
+            detachRadio(line,roaming);
+        }
         auto& nic=sta.host()->nic();
         if(!nic.radio)continue;
         auto& ap=*target;
@@ -287,23 +287,54 @@ void Network::syncWireless(){
             cable.generationA=ap.radio.generation;cable.generationB=radio.generation;
             cable.link=net::connect(slot,&nic);cable.link->authorized=false;
             attachCapture(cable);
-            radio.state="Поиск и ассоциация";
-            engine.scheduleFor(cable.link.get(),260*MS,[this,line](){beginAssociation(line);});
+            radio.bssid=qs(ap.node->ports.at(1)->mac.str());
+            radio.previousBssid=oldBssid;radio.joining=true;
+            radio.state="Поиск и ассоциация";ap.radio.members.insert(line);
+            if(roaming)sta.host()->adapter(0).link=cable.link.get();
+            engine.scheduleFor(cable.link.get(),0,[this,line](){beginAssociation(line);});
         }
         auto& c=cables.at(line);
-        used[chosen]=true;
         radio.ap=ap.id;radio.associatedFrequency=sources[chosen].band.frequency();radio.signal=int(std::lround(best.path.signal));radio.mbps=best.mbps;
         radio.phy=best.phy;radio.mcs=best.mcs;radio.snr=int(std::lround(best.snr));radio.noise=int(std::lround(best.noise));radio.loss=int(std::lround(best.path.wallLoss));
         if(!ap.radio.medium)ap.radio.medium=std::make_shared<Link::Medium>();
         c.link->air=ap.radio.medium;
-        c.link->lengthM=std::hypot(sta.node->x-ap.node->x,sta.node->y-ap.node->y)/10.;
-        c.link->end[0]->speed=nic.speed=uint64_t(radio.mbps)*1000000;
+        if(!c.link->stationId)c.link->stationId=++c.link->air->stationIds;
+        if(sources[chosen].measured&&!used[chosen])spectrum->attach(ap.radio.medium,sources[chosen]);
+        tuneWirelessLink(*c.link,sources[chosen],ap.radio,sta,best,*spectrum);
+        used[chosen]=true;
     }
-    // Two mutually audible co-channel cells also defer actual simulated
-    // transmissions. Use pairwise relations so an unrelated third cell stays free.
+    // Keep old saved labs with their original power calibration and pairwise
+    // sensing. Measured radios share a floor, including client transmitters.
+    spectrum->connect();
     for(size_t i=0;i<sources.size();++i)if(used[i]){
-        auto& a=transmitters[i]->radio.medium;
-        for(size_t j=0;j<i;++j)if(used[j]&&plan.senses(i,j)){
+        auto& bss=transmitters[i]->radio;
+        auto& a=bss.medium;
+        // A scanner at the AP cannot tell whether two clients can hear
+        // each other. Compare the direct paths through the actual floor plan.
+        if(sources[i].measured&&bss.members.size()>1){
+            auto endpoint=[&](Device& d){
+                auto s=d.radio.clientMode().link(sources[i]);
+                s.id=d.id;s.power=d.radio.power;s.at={d.node->x,d.node->y};
+                return s;
+            };
+            for(auto rxId:bss.members){
+                auto& rx=cables.at(rxId);auto& listener=*get(rx.b);
+                auto here=endpoint(listener);
+                for(auto txId:bss.members){
+                    if(txId==rxId)continue;
+                    auto& tx=cables.at(txId);auto& sender=*get(tx.b);
+                    auto there=endpoint(sender);
+                    auto gate=rf::ccaGate(here,there);
+                    auto path=rf::receive(there,here.at,obstacles);
+                    if(path.signal+1.e-6>=gate)continue;
+                    a->hidden.insert({rx.link->stationId,tx.link->stationId});
+                    Map note{{"listener",listener.id},{"sender",sender.id},{"level",path.signal},
+                             {"gate",gate},{"wallLoss",path.wallLoss}};
+                    listener.radio.hiddenPeers<<note;bss.hiddenPeers<<note;
+                }
+            }
+        }
+        for(size_t j=0;j<i;++j)if(used[j]&&!(sources[i].measured&&sources[j].measured)&&plan.senses(i,j)){
             auto& b=transmitters[j]->radio.medium;
             a->nearby.push_back(b);b->nearby.push_back(a);
         }

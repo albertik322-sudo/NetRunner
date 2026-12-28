@@ -1,4 +1,6 @@
 #include "Network.h"
+#include "Ipv4Field.h"
+#include "Transport6.h"
 #include <QUrl>
 #include <cmath>
 
@@ -14,18 +16,9 @@ QString state(Port* p){
     if(!p->owner->carrier(*p))return "down";
     if(auto sw=dynamic_cast<SwitchL2*>(p->owner)){
         if(!sw->selected(p))return "pending";
-        if(sw->stpEnabled)return stpStateName(sw->stpState.at(p));
+        if(sw->stpEnabled)return stpStateName(sw->overviewState(p));
     }
     return "forwarding";
-}
-QString fieldError(const QString& s,int prefix){
-    auto ip=Ipv4::parse(s.toStdString());
-    if(!ip||!ip->octet(0)||ip->octet(0)>=224||ip->octet(0)==127)
-        return "Введите IPv4 узла, например 192.168.10.2.";
-    uint32_t mask=maskBits(prefix);
-    if(prefix<31 && (ip->v&~mask)==0)return "Это адрес сети. Выберите первый доступный адрес узла.";
-    if(prefix<31 && (ip->v&~mask)==~mask)return "Это широковещательный адрес. Возьмите адрес на единицу меньше.";
-    return {};
 }
 bool dnsName(const QString& s){
     static const QRegularExpression re(R"(^[A-Za-z0-9_][A-Za-z0-9_.-]{0,251}$)");
@@ -96,7 +89,11 @@ int Network::add(QString type,double x,double y,int custom){
     else{
         dev.cli=std::make_unique<Cli>();
         if(auto r=dev.router()){r->log=logger;setupRouterCli(*dev.cli,*r);}
-        if(auto sw=dev.sw()){sw->log=logger;setupSwitchCli(*dev.cli,*sw);sw->boot(engine);}
+        if(auto sw=dev.sw()){
+            sw->log=logger;
+            sw->guardChanged=[this,i](Port* p){peerChanged(i,p->link);linksChanged(i);};
+            setupSwitchCli(*dev.cli,*sw);sw->boot(engine);
+        }
     }
     return i;
 }
@@ -125,7 +122,7 @@ int Network::link(int a,QString pa,int b,QString pb,QString kind,int custom,doub
     auto freePort=[](Device* d,const QString& name)->Port*{
         for(auto& p:d->node->ports){
             if(p->radio||(!name.isEmpty()&&qs(p->name)!=name))continue;
-            if(auto r=d->router();r && r->ifaces[r->ifIndexOf(*p)].parent>=0)continue;
+            if(auto r=d->router();r&&!r->wirePort(r->ifIndexOf(*p)))continue;
             if(!p->link)return p.get();
         }
         return nullptr;
@@ -155,9 +152,140 @@ bool Network::setCableLength(int id,bool fixed,double length){
     if(it==cables.end()||it->second.kind=="wifi"){fail("Выберите проводную линию.");return false;}
     if(fixed&&(!std::isfinite(length)||length<1||length>100)){fail("Введите длину от 1 до 100 м.");return false;}
     auto& line=it->second;
+    const auto previous=line.link->reach();
     line.fixed=fixed;
     if(fixed)line.link->lengthM=length;
     else line.measure();
+    if(line.link->reach()!=previous)restartLine(line);
+    return true;
+}
+void Network::restartLine(Cable& line){
+    flushLine(line);
+    linksChanged(line.a);linksChanged(line.b);
+}
+void Network::measureLinks(){
+    for(auto& [_,line]:cables){
+        const auto previous=line.link->reach();
+        line.measure();
+        if(line.link->reach()!=previous)restartLine(line);
+    }
+}
+namespace {
+Map qosSpec(const phy::ServiceProfile& v){
+    if(!v.active())return {};
+    return {{"priority",v.priority},{"kbps",int(v.kbps)},{"burst",int(v.burst)},
+            {"voice",int(v.voice)},{"normal",int(v.normal)},{"video",int(v.video)}};
+}
+bool readQos(const QVariant& raw,phy::ServiceProfile& v){
+    if(raw.typeId()!=QMetaType::QVariantMap)return false;
+    const auto row=raw.toMap();
+    for(auto it=row.begin();it!=row.end();++it){
+        if(it.key()=="priority"){
+            if(it.value().typeId()!=QMetaType::Bool)return false;
+            v.priority=it.value().toBool();continue;
+        }
+        int n=num(row,it.key(),-1);
+        if(n<0||it.value().typeId()==QMetaType::Bool||it.value().typeId()==QMetaType::QString)return false;
+        if(it.key()=="kbps")v.kbps=unsigned(n);
+        else if(it.key()=="burst")v.burst=unsigned(n);
+        else if(it.key()=="voice")v.voice=unsigned(n);
+        else if(it.key()=="normal")v.normal=unsigned(n);
+        else if(it.key()=="video")v.video=unsigned(n);
+        else return false;
+    }
+    return v.valid();
+}
+Map qosView(const Link& link,int dir,Ns now){
+    const auto& policy=link.profile.service[dir];
+    if(!policy.active())return {};
+    auto view=link.trafficStats(dir);
+    Map data=qosSpec(policy);List bands;
+    double mean=0;
+    for(int i=0;i<4;i++){
+        const auto& b=view.bands[i];mean+=b.meanDepth;
+        bands<<Map{{"frames",qulonglong(b.frames)},{"bytes",qulonglong(b.bytes)},{"lost",qulonglong(b.lost)},
+                  {"policed",qulonglong(b.policed)},{"marks",qulonglong(b.marks)},{"waiting",int(b.waiting)},
+                  {"meanNs",qulonglong(b.frames?b.delay/b.frames:0)},{"maxNs",qulonglong(b.maximum)}};
+    }
+    data["bands"]=bands;data["deferred"]=qulonglong(view.deferred);
+    data["oversize"]=qulonglong(view.oversize);data["mean"]=mean;
+    data["waiting"]=int(link.egress[dir].waiting(now));
+    data["effective"]=int(policy.ceiling(link.end[dir]->negotiated())/1000);
+    return data;
+}
+}
+bool Network::setPhysical(int id,const Map& spec){
+    auto it=cables.find(id);
+    if(it==cables.end()||it->second.kind=="wifi"){fail("Выберите проводную линию.");return false;}
+    if(spec.value("checkReach").typeId()!=QMetaType::Bool){
+        fail("Укажите режим проверки длины.");return false;
+    }
+    for(const auto& key:{"queueLimit","speedMbps","berExponent"}){
+        auto v=spec.value(key);
+        if(!v.isValid()||v.typeId()==QMetaType::Bool||v.typeId()==QMetaType::QString||num(spec,key,-1)<0){
+            fail("Проверьте параметры линии.");return false;
+        }
+    }
+    unsigned policy=phy::TailDrop;
+    if(spec.contains("queuePolicy")){
+        auto value=spec.value("queuePolicy");
+        int key=num(spec,"queuePolicy",-1);
+        if(value.typeId()==QMetaType::Bool||value.typeId()==QMetaType::QString||key<0||key>int(phy::RedEcn)){
+            fail("Выберите способ обработки очереди.");return false;
+        }
+        policy=unsigned(key);
+    }
+    unsigned duplex=phy::Full;
+    if(spec.contains("duplex")){
+        const auto value=spec.value("duplex");
+        const auto mode=num(spec,"duplex",-1);
+        if(value.typeId()==QMetaType::Bool||value.typeId()==QMetaType::QString||mode<0||mode>int(phy::HalfRight)){
+            fail("Выберите режим дуплекса.");return false;
+        }
+        duplex=unsigned(mode);
+        if(duplex&&num(spec,"speedMbps")>100){fail("Для полудуплекса выберите 10 или 100 Мбит/с.");return false;}
+    }
+    phy::WireProfile profile{unsigned(num(spec,"queueLimit")),unsigned(num(spec,"speedMbps")),
+                                    unsigned(num(spec,"berExponent")),flag(spec,"checkReach"),policy,duplex};
+    if(spec.contains("transit")){
+        auto service=spec.value("transit").toMap();
+        if(service.size()!=3){fail("Укажите длину оптической трассы и задержку в обе стороны.");return false;}
+        auto value=[&service](const QString& key){
+            const auto v=service.value(key);
+            if(v.typeId()==QMetaType::Bool||v.typeId()==QMetaType::QString)return unsigned(-1);
+            return unsigned(num(service,key,-1));
+        };
+        profile.transit={value("fiberKm"),{value("delayAB"),value("delayBA")}};
+        if(!profile.transit.valid()){fail("Трасса от 0 до 40 000 км. Добавочная задержка от 0 до 1000 мс в каждую сторону.");return false;}
+        if(profile.transit.active()&&duplex){fail("Для связи через провайдера выберите полный дуплекс.");return false;}
+    }
+    if(spec.contains("qos")){
+        const auto raw=spec.value("qos");
+        const auto both=raw.toList();
+        if(raw.typeId()!=QMetaType::QVariantList||both.size()!=2){fail("Задайте по одной политике для каждого направления.");return false;}
+        for(int dir:{0,1}){
+            auto& v=profile.service[dir];
+            if(!readQos(both[dir],v)){fail("Проверьте скорость от 64 до 1 000 000 Кбит/с, запас от 1538 до 1 048 576 байт, долю голоса 1–90% и веса 1–16.");return false;}
+            if(v.active()&&duplex){fail("Для ограничения скорости и приоритета выберите полный дуплекс.");return false;}
+            if(v.priority&&profile.queueLimit<4){fail("Для приоритета нужно минимум четыре места в очереди.");return false;}
+        }
+    }
+    if(!profile.valid()){fail("Выберите скорость, размер очереди от 1 до 2048 кадров и уровень помех.");return false;}
+    auto& line=it->second;auto& link=*line.link;
+    const auto before=link.reach();
+    const auto speed=link.end[0]->negotiated();
+    if(profile.queuePolicy!=link.profile.queuePolicy||profile.queueLimit!=link.profile.queueLimit)
+        for(auto& q:link.egress)q.red={};
+    // A changed duplex setting restarts the MAC. Notify both peers so
+    // old LACP membership and a previous RSTP agreement cannot survive.
+    const bool reset=link.signal&&link.profile.duplex!=duplex;
+    if(reset)lineStatus(id,false);
+    if(!reset&&profile.rate(link.end[0]->speed,link.end[1]->speed)==speed&&before==bool(link.air||profile.supports(link.lengthM))){
+        for(int dir:{0,1})link.updateService(dir,profile.service[dir]);
+    }
+    link.profile=profile;
+    if(reset)lineStatus(id,true);
+    else if(before!=link.reach()||speed!=link.end[0]->negotiated())restartLine(line);
     return true;
 }
 void Network::flushLine(Cable& line){
@@ -206,7 +334,7 @@ void Network::remove(int id){
         for(int j=0;j<notes.size();++j)if(num(notes.at(j).toMap(),"id")==id){notes.removeAt(j);break;}
     }
 }
-Map Cable::data(bool detail) const{
+Map Cable::data(bool detail,Ns now) const{
     auto p=link->end[0],q=link->end[1];
     Map result{{"id",id},{"a",a},{"b",b},{"pa",qs(p->name)},{"pb",qs(q->name)},{"kind",kind}};
     // The positions are authoritative for automatic lengths. Preserve the v1
@@ -214,12 +342,78 @@ Map Cable::data(bool detail) const{
     result["length"]=detail||fixed||kind=="wifi"?link->lengthM:5.;
     if(kind!="wifi"){
         if(detail||(link->lengthM==5.&&fixed))result["fixed"]=fixed;
-        if(detail)result["propagationNs"]=qulonglong(link->propDelay());
+        const auto& tuning=link->profile;
+        const bool qos=tuning.service[0].active()||tuning.service[1].active();
+        if(detail||qos||tuning.queueLimit!=128||tuning.speedMbps||tuning.berExponent||tuning.checkReach||tuning.queuePolicy||tuning.duplex||tuning.transit.active()){
+            Map spec{{"queueLimit",int(tuning.queueLimit)},{"speedMbps",int(tuning.speedMbps)},
+                     {"berExponent",int(tuning.berExponent)},{"checkReach",tuning.checkReach}};
+            if(tuning.queuePolicy)spec["queuePolicy"]=int(tuning.queuePolicy);
+            if(tuning.duplex)spec["duplex"]=int(tuning.duplex);
+            if(tuning.transit.active())spec["transit"]=Map{{"fiberKm",int(tuning.transit.fiberKm)},
+                    {"delayAB",int(tuning.transit.delayMs[0])},{"delayBA",int(tuning.transit.delayMs[1])}};
+            if(qos)spec["qos"]=List{qosSpec(tuning.service[0]),qosSpec(tuning.service[1])};
+            result["physical"]=spec;
+        }
+        if(detail){
+            result["propagationNs"]=qulonglong(link->propDelay());
+            if(tuning.transit.active()){
+                result["transitNs"]=qulonglong(tuning.transit.delay(0));
+                result["reverseNs"]=qulonglong(link->propDelay(1));
+                result["fiberNs"]=qulonglong(tuning.transit.fiber());
+            }
+            result["insertionDb"]=phy::insertion100(link->lengthM);
+            result["beyond"]=!link->reach();
+            result["maxMbps"]=int(std::min(p->speed,q->speed)/1'000'000);
+            result["dropRisk"]=phy::frameError(tuning.ber(),1518);
+            result["early"]=qulonglong(p->earlyDrops+q->earlyDrops);
+            result["marks"]=qulonglong(p->ceMarks+q->ceMarks);
+            if(tuning.duplex){
+                List stats;
+                for(auto src:{p,q})stats<<Map{{"half",src->halfDuplex()},{"collisions",qulonglong(src->collisions)},
+                    {"late",qulonglong(src->lateCollisions)},{"failed",qulonglong(src->excessiveCollisions)},
+                    {"retries",qulonglong(src->retries)},{"deferrals",qulonglong(src->deferrals)},
+                    {"rxErrors",qulonglong(src->rxErrors)},{"backoffSlots",qulonglong(src->backoffSlots)}};
+                result["collisionStats"]=stats;
+                result["mismatch"]=tuning.mismatch();
+            }
+            List traffic;
+            if(qos){
+                for(int dir:{0,1})traffic<<qosView(*link,dir,now);
+                result["traffic"]=traffic;
+            }
+            if(tuning.queuePolicy){
+                List queues;
+                for(int dir:{0,1}){
+                    const auto src=link->end[dir];const auto& tx=link->egress[dir];
+                    queues<<Map{{"port",qs(src->name)},{"waiting",int(tx.waiting(now))},
+                                {"mean",link->shaped[dir]?(qos?traffic[dir].toMap().value("mean").toDouble():link->trafficStats(dir).bands[2].meanDepth):tx.mean(now,src->negotiated())},{"marks",qulonglong(src->ceMarks)},
+                                {"early",qulonglong(src->earlyDrops)}};
+                }
+                result["queues"]=queues;
+            }
+        }
     }
     if(!link->signal)result["cut"]=true;
     if(detail){
         result["left"]=state(p);result["right"]=state(q);
-        result["speed"]=int(std::min(p->speed,q->speed)/1000000);
+        result["speed"]=int(p->negotiated()/1000000);
+        result["discarded"]=qulonglong(p->txDrops+q->txDrops);
+        result["errors"]=qulonglong(p->rxErrors+q->rxErrors);
+        result["peak"]=qulonglong(std::max(p->queuePeak,q->queuePeak));
+        if(link->air){
+            result["retries"]=qulonglong(p->retries+q->retries);
+            result["collisions"]=qulonglong(p->collisions+q->collisions);
+            result["airtimeNs"]=qulonglong(link->air->airtime);
+            result["hiddenOverlaps"]=qulonglong(link->air->hiddenHits);
+            result["captures"]=qulonglong(link->air->captures);
+            result["foreignWait"]=qulonglong(link->air->deferred);
+            result["foreignOverlaps"]=qulonglong(link->air->foreignOverlaps);
+            result["foreignLosses"]=qulonglong(link->air->foreignLosses);
+            result["ackLoss"]=qulonglong(link->air->ackLoss);
+            result["rtsSent"]=qulonglong(link->air->rtsSent);
+            result["rtsLost"]=qulonglong(link->air->rtsLost);
+            result["ctsSent"]=qulonglong(link->air->ctsSent);
+        }
         result["frames"]=qulonglong(p->txFrames+q->txFrames);
         result["bytes"]=qulonglong(p->txBytes+q->txBytes);
     }
@@ -245,6 +439,52 @@ QString Device::layerSettings(const Map& v){
     if(str(v,"op")=="dot1q"&&router())return taggedInterface(*router(),v);
     return "Проверьте тип устройства.";
 }
+QString dhcpRouteText(const DhcpRoute::List& routes){
+    QStringList text;
+    for(const auto& row:routes)text<<qs(row.str());
+    return text.join('\n');
+}
+QString readDhcpRoutes(const QString& text,DhcpServer& pool){
+    if(text.size()>4096)return "Для опции 121 укажите до 64 маршрутов.";
+    DhcpRoute::List list;
+    int n=0;
+    for(auto line:text.split('\n')){
+        ++n;line=line.simplified();if(line.isEmpty())continue;
+        if(list.size()==DhcpRoute::limit)return "В одном пуле можно указать до 64 маршрутов.";
+        auto parts=line.split(' ');
+        auto prefix=parts.first().split('/');
+        bool ok=false;
+        int bits=prefix.value(1).toInt(&ok);
+        auto network=Ipv4::parse(prefix.first().toStdString());
+        auto gateway=Ipv4::parse(parts.value(1).toStdString());
+        auto why=QString("Маршрут DHCP, строка %1. ").arg(n);
+        if(parts.size()!=2||prefix.size()!=2||!ok||bits<0||bits>32||!network||!gateway)
+            return why+"Укажите сеть с префиксом и IPv4 шлюза через пробел.";
+        if(network->v&~maskBits(bits))return why+"Адрес сети "+qs(Ipv4(network->v&maskBits(bits)).str())+"/"+QString::number(bits)+".";
+        if(network->v>=0xe0000000U||network->octet(0)==127)return why+"Укажите одноадресную сеть.";
+        DhcpRoute route{*network,bits,*gateway};
+        if(gateway->v){
+            auto base=pool.poolStart.v&pool.mask.v;
+            if(((gateway->v^base)&pool.mask.v)||!gateway->octet(0)||gateway->octet(0)==127||gateway->v>=0xe0000000U||
+               gateway->v==base||isDirectedBroadcast(*gateway,pool.poolStart,pool.prefixLen))
+                return why+"Шлюз должен находиться в сети пула. Для прямого подключения укажите 0.0.0.0.";
+        }
+        if(std::any_of(list.begin(),list.end(),[&](const auto& other){return other.network==*network&&other.bits==bits;}))
+            return why+"Маршрут к этой сети уже указан.";
+        list.push_back(route);
+    }
+    pool.routes=std::move(list);return {};
+}
+static void clientStatus(Map& port,const DhcpClient& dhcp){
+    port["dhcpStage"]=int(dhcp.state);
+    port["probes"]=dhcp.probes;port["attempts"]=dhcp.attempts;
+    port["dhcpServer"]=ipText(dhcp.serverId);
+    port["offered"]=ipText(dhcp.offered);
+    port["leaseExpiry"]=dhcp.leaseExpiry/double(SEC);
+    port["t1"]=dhcp.t1/double(SEC);port["t2"]=dhcp.t2/double(SEC);
+    port["retryAt"]=dhcp.retryAt/double(SEC);
+    if(dhcp.usable()&&!dhcp.routes.empty())port["dhcpRoutes"]=dhcpRouteText(dhcp.routes);
+}
 Map Device::data(bool detail)const{
     Map m{{"id",id},{"type",type},{"name",name()},{"x",node->x},{"y",node->y},{"power",node->powered},{"modules",modules}};
     if(auto h=host()){
@@ -252,8 +492,15 @@ Map Device::data(bool detail)const{
         m["ip"]=hide?QString(""):ipText(h->ip);m["prefix"]=hide?24:h->prefixLen;
         m["gateway"]=hide?QString(""):ipText(h->gateway);m["dns"]=hide?QString(""):ipText(h->dnsServerAddr);
         m["dhcp"]=h->dhcpClientOn;m["services"]=service;
+        if(detail&&h->dnsServerOn&&h->dnsServer.mode!=DnsServer::Flat){
+            auto& counters=h->dnsServer.stats;
+            QStringList path;for(auto& row:counters.trace)path<<qs(row);
+            m["dnsStats"]=Map{{"requests",double(h->dnsServer.queries)},{"steps",double(counters.steps)},
+                {"redirects",double(counters.referrals)},{"hits",double(counters.hits)},
+                {"failures",double(counters.failures)},{"trace",path}};
+        }
         if(h->webProxy.profile.mode!=proxy::Mode::Off)m["proxy"]=proxyState(detail);
-        if(detail)m["bound"]=h->dhcpClient.state==DhcpClient::State::Bound;
+        if(detail)m["bound"]=h->dhcpClient.usable();
         if(h->metric!=10||detail)m["metric"]=h->metric;
         if(detail)m["primary"]=ipText(h->targetFor());
         if(h->services.clock.peer.v)m["ntpPeer"]=ipText(h->services.clock.peer);
@@ -272,10 +519,11 @@ Map Device::data(bool detail)const{
     if(auto s=sw();s&&s->vtpRevision)m["vtpRevision"]=s->vtpRevision;
     if(type=="ap"||radioClient())m["radio"]=radio.data(detail);
     if(monitor){auto v=monitoringInfo(false);if(!v.isEmpty())m["monitoring"]=v;}
+    if(perfEnabled)m["iperf"]=true;
     if(apps){auto v=applicationInfo(false);if(!v.isEmpty())m["applications"]=v;}
-    if(ipv6&&(!ipv6->ports.empty()||!ipv6->statics.empty()||ipv6->forwarding!=bool(router())))m["ipv6"]=ip6Info(false);
+    if(ipv6&&(!ipv6->ports.empty()||!ipv6->statics.empty()||!ipv6->remotePools.empty()||!ipv6->access.lists.empty()||ipv6->dynamicRouting()||ipv6->forwarding!=bool(router())))m["ipv6"]=ip6Info(false);
     if(accessory())m["equipment"]=stationInfo(false);
-    if(auto r=router();r&&(type=="firewall"||r->firewall.enabled||!r->firewall.zones.empty()))m["screen"]=screenInfo(false);
+    if(auto r=router();r&&(type=="firewall"||r->firewall.enabled||!r->firewall.zones.empty()||!r->firewall.rules.empty()||r->firewall.maxSessions!=fw::Screen::limit||!(r->firewall.timeouts==fw::Timeouts{})))m["screen"]=screenInfo(false);
     if(auto stack=servicesStack();stack&&!stack->disk.files.empty()){
         List files;
         for(auto& [key,content]:stack->disk.files){
@@ -289,30 +537,34 @@ Map Device::data(bool detail)const{
     List ports;int i=0;
     for(auto& pp:node->ports){
         auto p=pp.get();
-        Map port{{"name",qs(p->name)},{"mac",qs(p->mac.str())},{"up",p->up},{"used",bool(p->link)},{"state",state(p)},{"speed",int(p->speed/1000000)},{"rx",qulonglong(p->rxFrames)},{"tx",qulonglong(p->txFrames)}};
+        Map port{{"name",qs(p->name)},{"mac",qs(p->mac.str())},{"up",p->up},{"used",bool(p->link)},{"state",state(p)},{"speed",int(p->negotiated()/1000000)},{"rx",qulonglong(p->rxFrames)},{"tx",qulonglong(p->txFrames)}};
         port["radio"]=p->radio;
         if(auto h=host()){
             auto& a=h->adapter(i);
             port["ip"]=ipText(a.ip);port["prefix"]=a.prefixLen;port["metric"]=a.metric;
             port["gateway"]=ipText(a.gateway);port["dns"]=ipText(a.dnsServerAddr);
-            port["dhcp"]=a.dhcpClientOn;port["bound"]=a.dhcpClient.state==DhcpClient::State::Bound;
-            if(a.dhcpClientOn){
-                auto& dhcp=a.dhcpClient;
-                port["dhcpStage"]=int(dhcp.state);
-                port["dhcpServer"]=ipText(dhcp.serverId);
-                port["offered"]=ipText(dhcp.offered);
-                port["leaseExpiry"]=dhcp.leaseExpiry/double(SEC);
-                port["t1"]=dhcp.t1/double(SEC);port["t2"]=dhcp.t2/double(SEC);
-                port["retryAt"]=dhcp.retryAt/double(SEC);
-            }
+            port["dhcp"]=a.dhcpClientOn;port["bound"]=a.dhcpClient.usable();
+            if(a.dhcpClientOn)clientStatus(port,a.dhcpClient);
         }
         if(p->link){
             auto other=p->link->end[1-p->linkEnd];port["peer"]=qs(other->owner->hostname)+" · "+qs(other->name);
         }
         if(auto r=router()){
             auto& in=r->ifaces[i];port["ip"]=ipText(in.ip);port["prefix"]=in.prefixLen?in.prefixLen:24;
+            port["loopback"]=in.loopback;port["gre"]=in.gre;
+            if(in.loopback||in.gre){port["mac"]=QString();port["speed"]=0;}
             port["vlan"]=in.vlan;port["sub"]=in.parent>=0;if(in.parent>=0)port["parent"]=qs(r->ports[in.parent]->name);port["helper"]=ipText(in.helper);
             port["state"]=r->online(i)?"forwarding":"down";
+            port["leaseDistance"]=in.leaseDistance;
+            if(auto it=r->wan.find(i);it!=r->wan.end()){
+                const auto& lease=it->second;
+                port["dhcp"]=true;port["used"]=bool(r->ports[r->physical(i)]->link);
+                port["bound"]=lease.client.usable();port["leaseIssue"]=qs(lease.issue);
+                port["gateway"]=lease.client.usable()?ipText(lease.client.pendingGateway):QString();
+                port["dns"]=lease.client.usable()?ipText(lease.client.pendingDns):QString();
+                clientStatus(port,lease.client);
+            }
+            port["hsrpVersion"]=int(in.standbyVersion);port["trustCircuit"]=in.relayTrusted;
             port["vrf"]=qs(in.vrf);port["mpls"]=in.mpls;port["ldp"]=in.ldp;
             port["nat"]=r->natInside.count(i)?1:r->natOutside.count(i)?2:0;
         }
@@ -321,8 +573,24 @@ Map Device::data(bool detail)const{
             port["vlan"]=cfg.accessVlan;port["native"]=cfg.nativeVlan;port["allowed"]=qs(vlanList(cfg.trunkAllowed));
             port["dynamic"]=qs(cfg.dynamic);port["group"]=cfg.group;
             port["channelMode"]=qs(cfg.channelMode);port["storm"]=cfg.stormPps;
+            if(cfg.group){
+                const auto& m=s->members.at(p);
+                port["lacpFast"]=cfg.lacpFast;port["lacpPriority"]=cfg.lacpPriority;
+                port["minLinks"]=int(s->minimum(cfg.group));port["maxBundle"]=int(s->maximum(cfg.group));
+                port["groupState"]=qs(s->memberStatus(p));port["standby"]=m.standby;
+                port["bundleMbps"]=m.primary?int(s->aggregateRate(p)/1'000'000):0;
+                port["controlTx"]=qulonglong(m.tx);port["controlRx"]=qulonglong(m.rx);
+                port["controlTimeouts"]=qulonglong(m.timeouts);
+                port["partner"]=m.peer.present()?qs(m.peer.system.str()):QString();
+            }
             port["stormDrops"]=qulonglong(s->members.at(p).drops);
             port["active"]=s->selected(p);port["nonegotiate"]=cfg.nonegotiate;
+            port["dhcpLimit"]=cfg.dhcpPps;port["daiLimit"]=cfg.daiPps;port["arpLimit"]=s->arpLimit(cfg);
+            port["admin"]=s->administrative(p);
+            if(auto f=s->faults.find(p);f!=s->faults.end()){
+                port["fault"]=qs(f->second.cause);port["faultVlan"]=f->second.vlan;
+                port["retry"]=s->retryIn(f->second);
+            }
             port["dhcpTrusted"]=cfg.dhcpTrusted;port["arpTrusted"]=cfg.arpTrusted;port["source"]=cfg.sourceGuard;
             if(auto cnt=s->blocked.find(p);cnt!=s->blocked.end()){
                 port["dhcpDrops"]=qulonglong(cnt->second.dhcp);port["arpDrops"]=qulonglong(cnt->second.dai);port["ipDrops"]=qulonglong(cnt->second.source);
@@ -356,13 +624,13 @@ QString Device::configureHost(const Map& v,bool start){
     QString ip=str(v,"ip"),gw=str(v,"gateway"),dns=str(v,"dns");
     if(!dhcp){
         if(prefix<1||prefix>32)return "Длина префикса должна быть от 1 до 32.";
-        if(!ip.isEmpty())if(auto err=fieldError(ip,prefix);!err.isEmpty())return err;
+        if(!ip.isEmpty())if(auto err=ipv4FieldError(ip,prefix);!err.isEmpty())return err;
         if(!gw.isEmpty()){
-            if(auto err=fieldError(gw,prefix);!err.isEmpty())return "Шлюз. "+err;
+            if(auto err=ipv4FieldError(gw,prefix);!err.isEmpty())return "Шлюз. "+err;
             if(ip==gw)return "У ПК и шлюза должны быть разные адреса.";
             if(((address(ip).v^address(gw).v)&maskBits(prefix)))return "Шлюз должен находиться в сети ПК. Проверьте маску и адрес шлюза.";
         }
-        if(!dns.isEmpty()&&!fieldError(dns,32).isEmpty())return "Укажите IPv4 DNS-сервера или очистите поле.";
+        if(!dns.isEmpty()&&!ipv4FieldError(dns,32).isEmpty())return "Укажите IPv4 DNS-сервера или очистите поле.";
     }
     if(!dhcp&&!ip.isEmpty())for(int k=0;k<h->adapterCount();++k)if(k!=i&&h->adapter(k).ip==address(ip))
         return "Этот адрес уже назначен карте "+qs(h->nic(k).name)+".";
@@ -376,7 +644,7 @@ QString Device::configureHost(const Map& v,bool start){
     a.gateway=dhcp?Ipv4():address(gw);a.dnsServerAddr=dhcp?Ipv4():address(dns);
     h->dns.server=h->resolverAddress();
     if(h->dhcpPort==i)h->dhcpServer.serverIp=a.ip;
-    h->dns.cache.clear();h->dns.pending.clear();
+    h->dns.clearClient();
     if(dhcp&&start&&node->powered)h->dhcpStart(i);
     return {};
 }
@@ -389,54 +657,102 @@ QString Device::services(const Map& v){
         auto lo=str(v,"from"),hi=str(v,"to"),gw=str(v,"gateway"),ns=str(v,"dns");
         int prefix=num(v,"prefix",-1);
         if(prefix<1||prefix>30)return "Для пула задайте префикс от 1 до 30.";
-        if(!fieldError(lo,prefix).isEmpty()||!fieldError(hi,prefix).isEmpty())return "Укажите первый и последний адрес узла в пуле.";
+        if(!ipv4FieldError(lo,prefix).isEmpty()||!ipv4FieldError(hi,prefix).isEmpty())return "Укажите первый и последний адрес узла в пуле.";
         pool.poolStart=address(lo);pool.poolEnd=address(hi);pool.mask=Ipv4(maskBits(prefix));pool.prefixLen=prefix;
         if(pool.poolEnd<pool.poolStart||((pool.poolStart.v^pool.poolEnd.v)&pool.mask.v))return "Диапазон должен идти по возрастанию в пределах одной подсети.";
-        if(!gw.isEmpty()&&(!fieldError(gw,prefix).isEmpty()||((address(gw).v^pool.poolStart.v)&pool.mask.v)))return "Шлюз должен быть в сети пула.";
-        if(!ns.isEmpty()&&!fieldError(ns,32).isEmpty())return "Проверьте адрес DNS.";
+        if(!gw.isEmpty()&&(!ipv4FieldError(gw,prefix).isEmpty()||((address(gw).v^pool.poolStart.v)&pool.mask.v)))return "Шлюз должен быть в сети пула.";
+        if(!ns.isEmpty()&&!ipv4FieldError(ns,32).isEmpty())return "Проверьте адрес DNS.";
         pool.serverIp=h->adapter(dhcpPort).ip;pool.gateway=address(gw);pool.dns=address(ns);
+        if(auto issue=readDhcpRoutes(str(v,"dhcpRoutes"),pool);!issue.isEmpty())return issue;
         auto minutes=num(v,"lease",v.contains("lease")?-1:1440);
         if(minutes<1||minutes>527039)return "Срок аренды от одной минуты до 365 суток и 23 ч 59 мин.";
         pool.leaseTime=Ns(minutes)*60*SEC;
     }
     if(v.value("page").toString().toUtf8().size()>32000||v.value("zone").toString().size()>8192)return "Страница или зона слишком велика.";
-    if(flag(v,"dnsOn")){
+    auto mode=str(v,"dnsMode");
+    if(!mode.isEmpty()&&mode!="flat"&&mode!="zone"&&mode!="recursive")return "Выберите роль DNS-сервера.";
+    if(flag(v,"dnsOn")&&mode=="zone"){
+        auto origin=str(v,"dnsOrigin").trimmed().toStdString();
+        if(origin!="."&&!dnsValid(origin))return "Укажите имя зоны, например office.test, или одну точку для корневой зоны.";
+        dns.origin=dnsCanonical(origin);dns.mode=DnsServer::Authoritative;
+    }
+    if(flag(v,"dnsOn")&&mode=="recursive"){
+        dns.mode=DnsServer::Recursive;
+        dns.minimise=!v.contains("dnsMinimise")||flag(v,"dnsMinimise");
+        auto peers=str(v,"dnsRoots").replace(',', ' ').simplified().split(' ',Qt::SkipEmptyParts);
+        if(peers.empty()||peers.size()>4)return "Укажите от одного до четырёх адресов корневых серверов через пробел.";
+        for(auto& peer:peers){
+            auto ip=v6::Address::parse(peer.toStdString());
+            if((!ip||!ip->usable()||ip->local())&&!ipv4FieldError(peer,32).isEmpty())
+                return "Проверьте адрес корневого сервера. Нужен IPv4 или IPv6, доступный на схеме.";
+            auto key=ip?ip->str():address(peer).str();
+            if(std::find(dns.roots.begin(),dns.roots.end(),key)==dns.roots.end())dns.roots.push_back(key);
+        }
+    }
+    if(flag(v,"dnsOn")&&dns.mode!=DnsServer::Recursive){
         int n=0;
         for(auto line:str(v,"zone").split('\n')){
             ++n;if(line.trimmed().isEmpty())continue;
-            auto parts=line.toLower().simplified().split(' ');
+            auto parts=line.simplified().split(' ');
             if(parts.size()==2)parts.prepend("a");
-            QString err=QString("Строка %1. Пример записи: A lab.local 192.168.10.2").arg(n);
-            if(parts.size()!=3||!dnsName(parts[1]))return err;
-            auto name=parts[1].toStdString(),target=parts[2].toStdString();
-            if(parts[0]=="a"&&Ipv4::parse(target))dns.addA(name,address(parts[2]));
-            else if(parts[0]=="cname"&&dnsName(parts[2]))dns.addCname(name,target);
-            else if(parts[0]=="ptr"&&dnsName(parts[2]))dns.addPtr(name,target);
-            else return err;
+            QString err=QString("Строка %1. Пример записи A lab.local 192.168.10.2 300. Число в конце задаёт TTL в секундах.").arg(n);
+            if(parts.size()<3||(!dnsValid(parts[1].toStdString())&&parts[1]!="."))return err;
+            if(!dns.inZone(parts[1].toStdString()))
+                return QString("Строка %1. Имя должно относиться к зоне %2.").arg(n).arg(qs(dns.origin));
+            auto type=dnsType(parts[0].toStdString());
+            uint32_t ttl=3600;uint16_t preference=10;
+            if(type==RT_MX){
+                bool ok=false;preference=parts.takeAt(2).toUShort(&ok);
+                if(!ok||parts.size()<3)return QString("Строка %1. Пример MX school.test 10 mail.school.test").arg(n);
+            }
+            if(type==RT_TXT&&parts[2].startsWith('"')){
+                int end=2;while(end<parts.size()&&!parts[end].endsWith('"'))++end;
+                if(end>=parts.size())return QString("Строка %1. Закройте кавычки записи TXT.").arg(n);
+                auto value=parts.mid(2,end-1).join(' ');
+                if(value.size()<2)return err;
+                parts=parts.mid(0,2)+QStringList{value.mid(1,value.size()-2)}+parts.mid(end+1);
+            }
+            if(parts.size()==4){
+                bool ok=false;ttl=parts[3].toUInt(&ok);if(!ok||ttl>2147483647u)return err;
+            }else if(parts.size()!=3)return err;
+            if(!dns.add(parts[1].toStdString(),type,parts[2].toStdString(),ttl,preference))
+                return QString("Строка %1. Проверьте тип, имя и значение. У псевдонима CNAME не может быть других записей.").arg(n);
         }
     }
     h->wireStacks();
     if(dhcpPort!=h->dhcpPort||!h->dhcpServerOn || flag(v,"dhcp")!=h->dhcpServerOn || pool.poolStart!=h->dhcpServer.poolStart || pool.poolEnd!=h->dhcpServer.poolEnd)
         h->dhcpServer=std::move(pool);
-    else {h->dhcpServer.gateway=pool.gateway;h->dhcpServer.dns=pool.dns;h->dhcpServer.mask=pool.mask;h->dhcpServer.prefixLen=pool.prefixLen;h->dhcpServer.leaseTime=pool.leaseTime;}
+    else {h->dhcpServer.routes=std::move(pool.routes);h->dhcpServer.gateway=pool.gateway;h->dhcpServer.dns=pool.dns;h->dhcpServer.mask=pool.mask;h->dhcpServer.prefixLen=pool.prefixLen;h->dhcpServer.leaseTime=pool.leaseTime;}
     h->dhcpPort=dhcpPort;
-    h->dhcpServerOn=flag(v,"dhcp");h->dnsServerOn=flag(v,"dnsOn");h->dnsServer=std::move(dns);
+    h->dhcpServer.trustCircuit=flag(v,"trustCircuit");
+    h->dhcpServerOn=flag(v,"dhcp");
+    bool changed=h->dnsServerOn!=flag(v,"dnsOn");
+    for(QString k:{"dnsMode","dnsOrigin","dnsRoots","dnsMinimise","zone"})
+        changed|=service.value(k)!=v.value(k);
+    if(changed)h->dnsServer=std::move(dns);
+    h->dnsServerOn=flag(v,"dnsOn");h->dns.listen(h->dnsServerOn);
     if(flag(v,"ntp")||h->services.clock.master)h->services.configureTime(flag(v,"ntp")?2:0,{});
     h->services.collect(flag(v,"syslog"));
     h->services.serveFiles(flag(v,"tftp"),flag(v,"write"));
     h->httpServerOn=flag(v,"http");h->httpServer.pages["/"]=v.value("page").toString().toStdString();
     if(h->httpServerOn)h->httpServer.pump(h->tcp,h->eng);
     else{h->tcp.unlisten(80);h->httpServer.running=false;h->httpServer.conns.clear();}
+    if(ipv6&&(ipv6->activeSockets()||(!ipv6->ports.empty()&&h->dnsServerOn&&h->dnsServer.mode==DnsServer::Recursive)))
+        ipv6->sockets().services();
     service=v;
+    if(str(service,"dhcpRoutes").isEmpty())service.remove("dhcpRoutes");
     return {};
 }
+#include "DualWeb.inc"
 void Device::request(QString input,bool addHistory){
     auto h=host();if(!h||!h->powered)return;
     auto token=++webEpoch;h->pendingAddress={};
     webStatus={{"url",input},{"state","error"},{"route",""}};
     if(input.size()>2048){web="Слишком длинная ссылка. Используйте адрес до 2048 символов.";return;}
     QUrl u(input.contains("://")?input:"http://"+input);
-    if(!u.isValid()||(u.scheme()!="http"&&u.scheme()!="https")||!dnsName(u.host())||u.port(80)<1||u.port(80)>65535||!u.userInfo().isEmpty()){
+    auto literal=v6::Address::parse(u.host().toStdString());
+    if(!u.isValid()||(u.scheme()!="http"&&u.scheme()!="https")||
+       !(literal?literal->usable():dnsName(u.host()))||u.port(80)<1||u.port(80)>65535||!u.userInfo().isEmpty()){
         web="Введите адрес HTTP или HTTPS в виртуальной сети, например https://lab.local/.";return;
     }
     if(addHistory&&visits.value(visitIndex)!=input){
@@ -444,14 +760,20 @@ void Device::request(QString input,bool addHistory){
         visits<<input;if(visits.size()>50)visits.removeFirst();
         visitIndex=visits.size()-1;
     }
-    if(h->targetFor().isZero()){
+    auto native=ipv6&&!ipv6->ports.empty()?&ipv6->sockets():nullptr;
+    const bool proxyClient=h->webProxy.profile.is(proxy::Mode::Client);
+    if(literal&&proxyClient){web="Для этого профиля прокси требуется адрес IPv4.";return;}
+    if(literal&&!native){web="Включите IPv6 на сетевой карте.";return;}
+    const bool v6Route=native&&!proxyClient&&native->ready();
+    const auto ipv4=Ipv4::parse(u.host().toStdString());
+    if(h->targetFor().isZero()&&!literal&&(!v6Route||ipv4)){
         bool automatic=false;
         for(int i=0;i<h->adapterCount();++i)automatic|=h->adapter(i).dhcpClientOn;
         if(!automatic){web="Сначала настройте IPv4.";return;}
         web="Жду адрес от DHCP. Когда он появится, страница откроется автоматически.";
         webStatus["state"]="wait";
         h->pendingAddress=[this,token,input](){if(token==webEpoch)request(input,false);};
-        h->eng->scheduleFor(h,45*SEC,[this,h,token]{
+        h->eng->scheduleFor(h,85*SEC,[this,h,token]{
             if(token!=webEpoch||!h->pendingAddress)return;
             h->pendingAddress={};webStatus["state"]="error";
             web="Нет ответа DHCP. Проверьте подключение и доступность сервера, затем обновите страницу.";
@@ -462,62 +784,118 @@ void Device::request(QString input,bool addHistory){
     web="Ожидание ответа от "+u.host()+"…";
     webStatus["state"]="wait";
     webStatus["start"]=qint64(h->eng->now());
-    auto get=[this,h,u,token](std::optional<Ipv4> ip){
+    OpenPage get=[this,h,u,token](Ipv4 ip,v6::Address six,uint32_t opened,bool reused){
         if(token!=webEpoch)return;
-        if(!ip){webStatus["state"]="error";web="DNS не вернул адрес. Проверьте запись и адрес сервера.";return;}
+        auto native=!six.empty()&&ipv6?ipv6->activeSockets():nullptr;
+        if(!six.empty()&&!native){web="IPv6 отключён.";webStatus["state"]="error";return;}
         auto path=u.path().isEmpty()?QString("/"):u.path(QUrl::FullyEncoded);
         if(u.hasQuery())path+="?"+u.query(QUrl::FullyEncoded);
         auto& p=h->webProxy.profile;
-        auto route=p.is(proxy::Mode::Client)?p.route(*ip):proxy::Path::Direct;
-        int n=0;if(p.is(proxy::Mode::Client))for(const auto& r:p.rules){++n;if(r.matches(*ip)){webStatus["rule"]=n;break;}}
+        auto route=p.is(proxy::Mode::Client)?p.route(ip):proxy::Path::Direct;
+        int n=0;if(p.is(proxy::Mode::Client))for(const auto& r:p.rules){++n;if(r.matches(ip)){webStatus["rule"]=n;break;}}
         webStatus["route"]=route==proxy::Path::Direct?"Напрямую":route==proxy::Path::Via?"Через "+ipText(p.relay):"Запрещено";
-        webStatus["target"]=ipText(*ip);
-        if(u.scheme()=="https"){
+        webStatus["target"]=native?qs(six.str()):ipText(ip);
+        webStatus["family"]=native?"IPv6":"IPv4";
+        if(native)webStatus["route"]="Напрямую · IPv6";
+        else if(flag(webStatus,"fallback"))webStatus["route"]="IPv4 · нет ответа по IPv6";
+        const bool secure=u.scheme()=="https";
+        auto port=uint16_t(u.port(secure?443:80));
+        auto host=u.host().toStdString();
+        auto peer=native?"["+six.str()+"]":ip.str();
+        auto key=u.scheme().toStdString()+" "+host+" "+peer+":"+std::to_string(port)+path.toStdString();
+        http::Options opts;
+        if(auto entry=h->browser.cache.find(key);entry!=h->browser.cache.end())opts.validator=entry->second.tag;
+        auto show=[this,h,token,key,secure](bool ok,const std::string& data,const std::string& cert){
+            if(token!=webEpoch)return;
+            webStatus["ms"]=double(h->eng->now()-webStatus.value("start").toLongLong())/MS;
+            if(secure){
+                auto fields=qs(cert).split('\n');
+                webStatus["verified"]=ok;
+                if(fields.size()>=6)webStatus["certificate"]=Map{{"name",fields[0]},{"issuer",fields[1]},
+                    {"start",fields[2]},{"end",fields[3]},{"fingerprint",fields[4]},{"faults",fields[5].toInt()}};
+            }
+            webStatus["state"]="error";
+            if(!ok){web=qs(data);return;}
+            auto response=http::inspect(data);
+            if(!response.ready){web="Страница передана не полностью.";return;}
+            webStatus["status"]=QString::number(response.code);
+            webStatus["networkBytes"]=qint64(data.size());
+            webStatus["headers"]=qs(data.substr(0,response.body-4));
+            if(response.code==304){
+                auto it=h->browser.cache.find(key);
+                if(it==h->browser.cache.end()||response.tag!=it->second.tag){
+                    web="Локальная копия устарела. Повторите запрос.";return;
+                }
+                webStatus["state"]="ok";webStatus["cached"]=true;
+                webStatus["bodyBytes"]=qint64(it->second.body.size());
+                web=qs(it->second.body);return;
+            }
+            auto body=data.substr(response.body);webStatus["bodyBytes"]=qint64(body.size());
+            web=qs(body);
+            if(response.code==200){
+                webStatus["state"]="ok";h->browser.save(key,response.tag,std::move(body));
+            }else{
+                h->browser.cache.erase(key);
+                web=QString(secure?"HTTPS ":"HTTP ")+QString::number(response.code)+"\n"+web;
+            }
+        };
+        if(secure){
             webStatus["tls"]=true;
-            auto a=applications();
-            a->browse(*ip,uint16_t(u.port(443)),u.host().toStdString(),path.toStdString(),
-                [this,token](bool ok,const std::string& data,const std::string& cert){
-                    if(token!=webEpoch)return;
-                    auto fields=qs(cert).split('\n');auto text=qs(data);
-                    webStatus["ms"]=double(host()->eng->now()-webStatus.value("start").toLongLong())/MS;
-                    webStatus["state"]=ok&&text.startsWith("HTTP/1.1 200")?"ok":"error";
-                    webStatus["verified"]=ok;
-                    webStatus["status"]=ok?text.section(' ',1,1):QString();
-                    if(fields.size()>=6)webStatus["certificate"]=Map{{"name",fields[0]},{"issuer",fields[1]},
-                        {"start",fields[2]},{"end",fields[3]},{"fingerprint",fields[4]},{"faults",fields[5].toInt()}};
-                    web=ok?text.section("\r\n\r\n",1):text;
-                    if(text.startsWith("HTTP/1.1 404"))web="HTTPS 404\n"+web;
-                });
+            applications()->browse(ip,port,host,path.toStdString(),show,opts,native?&native->streams:nullptr,opened);
             return;
         }
-        h->webGet(*ip,u.host().toStdString(),path.toStdString(),
-            [this,token](bool ok,const std::string& data){
-                if(token!=webEpoch)return;
-                webStatus["ms"]=double(host()->eng->now()-webStatus.value("start").toLongLong())/MS;
-                auto text=qs(data);
-                webStatus["state"]=ok&&text.startsWith("HTTP/1.1 200")?"ok":"error";
-                webStatus["status"]=ok?text.section(' ',1,1):QString();
-                web=ok?text.section("\r\n\r\n",1):text;
-                if(text.startsWith("HTTP/1.1 404"))web="HTTP 404\n"+web;
-            },uint16_t(u.port(80)));
+        auto& browser=native?native->browser:h->browser;
+        auto before=browser.reused;
+        auto done=[show](bool ok,const std::string& data){show(ok,data,{});};
+        if(native)native->get(six,port,host,path.toStdString(),done,opts,true,opened);
+        else h->webGet(ip,host,path.toStdString(),done,port,opts,true,opened);
+        webStatus["reused"]=reused||browser.reused!=before;
     };
-    if(auto ip=Ipv4::parse(u.host().toStdString()))get(ip);
+    if(literal)get(native->endpoint(*literal),*literal,0,false);
+    else if(ipv4)get(*ipv4,{},0,false);
+    else if(v6Route&&!h->targetFor().isZero()){
+        std::make_shared<WebRace>(*this,u,get)->begin();
+    }else if(v6Route){
+        webStatus["family"]="IPv6";
+        auto name=u.host().toStdString();
+        if(!native->resolve(name,RT_AAAA,[this,get,token](const DnsResolver::Result& answer){
+            if(token!=webEpoch||!ipv6||!ipv6->activeSockets())return;
+            auto& t=ipv6->sockets();auto addr=t.firstAddress(answer);
+            if(!addr.empty())get(t.endpoint(addr),addr,0,false);
+            else{webStatus["state"]="error";web=answer.status=="NOERROR"?
+                "Проверьте маршрут к IPv6-адресу из записи AAAA.":qs(answer.message());}
+        })){
+            webStatus["state"]="error";web="Проверьте IPv6-адрес сервера DNS и путь до него.";
+        }
+    }
     else if(h->resolverAddress().isZero()){webStatus["state"]="error";web="В настройках ПК укажите адрес DNS-сервера.";}
-    else{h->dns.server=h->resolverAddress();h->dns.resolve(u.host().toStdString(),get);}
+    else{
+        h->dns.server=h->resolverAddress();
+        h->dns.lookup(u.host().toStdString(),RT_A,[this,get,token](const DnsResolver::Result& r){
+            if(token!=webEpoch)return;
+            if(auto ip=r.address())get(*ip,{},0,false);
+            else{webStatus["state"]="error";web=qs(r.message());}
+        });
+    }
 }
 void Device::power(bool on){
+    if(on&&!node->powered)for(auto& p:node->ports)p->clearCounters(0);
     node->powered=on;
+    radio.nextBeacon=0;
+    speed4.reset();lastFamily6=false;
+    if(ipv6)ipv6->resetSockets();
     if(cli)cli->mode=Mode::UserExec;
     for(auto& p:node->ports)if(p->link){++p->link->epoch[0];++p->link->epoch[1];}
     if(auto h=host()){
-        h->eng->cancel(h);h->eng->cancel(&h->tcp);
+        h->eng->cancel(h);h->eng->cancel(&h->tcp);h->fragments.reset();
         h->services.reset();h->pendingAddress={};
-        // Keep the ephemeral port cursor over a power cycle. A peer can
+        // Keep the port selection state over a power cycle. A peer can
         // still hold the previous tuple in TIME_WAIT for several minutes.
-        auto nextPort=h->tcp.nextEphemeral;
-        h->tcp=TcpStack();h->tcp.nextEphemeral=nextPort;
+        auto nextPort=h->tcp.clientPorts;
+        h->tcp=TcpStack();h->tcp.clientPorts=nextPort;h->browser=http::Browser{};
         h->webProxy.apply(h->tcp,h->webProxy.profile);
         h->udp=UdpStack();h->stacksWired=false;h->dns=DnsResolver();
+        h->dnsServerOn=false;h->dnsServer=DnsServer();
         ++webEpoch;web.clear();webStatus.clear();visits.clear();visitIndex=-1;
         h->pings.clear();h->traces.clear();h->httpServer.running=false;h->httpServer.conns.clear();
         for(int i=0;i<h->adapterCount();++i){
@@ -532,7 +910,7 @@ void Device::power(bool on){
         s->eng->cancel(s);s->bestBpdu.clear();s->macTable.clear();if(on)s->boot(*s->eng);
     }
     if(auto r=router()){
-        r->eng->cancel(r);r->labels.reset();r->pingJobs.clear();r->nat.table.clear();r->firewall.clear();
+        r->eng->cancel(r);r->fragments.reset();r->labelFragments.reset();r->standbyWake=0;++r->standbyEpoch;r->labels.reset();r->pingJobs.clear();r->nat.table.clear();r->firewall.clear();
         for(auto& list:r->acls)list.clearCounters();
         r->services.reset();r->udp=UdpStack();
         if(on){r->wireServices();r->services.configureTime(r->services.clock.master,r->services.clock.peer);}
@@ -543,6 +921,7 @@ void Device::power(bool on){
     if(svi)svi->reset();
     if(monitor)monitor->reboot();
     if(apps)apps->restart();
+    if(on&&perfEnabled)syncPerf();
     if(distribution&&on)distribution->sync();
     if(ipv6)ipv6->linksChanged();
     append(on?"Питание включено.":"Питание отключено.");
@@ -563,11 +942,13 @@ bool typed(const Map& m,const QStringList& keys,int type,bool optional=false){
     return true;
 }
 bool validService(const Map& service){
-    if(!typed(service,{"dnsOn","http","dhcp","ntp","syslog","tftp","write"},QMetaType::Bool,true)||
-       !typed(service,{"from","to","gateway","dns","zone","page","dhcpPort"},QMetaType::QString,true))return false;
+    if(!typed(service,{"dnsOn","http","dhcp","ntp","syslog","tftp","write","dnsMinimise","trustCircuit"},QMetaType::Bool,true)||
+       !typed(service,{"from","to","gateway","dns","zone","page","dhcpPort","dhcpRoutes","dnsMode","dnsOrigin","dnsRoots"},QMetaType::QString,true))return false;
     for(auto it=service.begin();it!=service.end();++it){
         if(it.key().size()>64||(!scalarNumber(it.value())&&it.value().typeId()!=QMetaType::QString&&it.value().typeId()!=QMetaType::Bool))return false;
-        if(it.key()!="page"&&it.key()!="zone"&&it.value().toString().size()>1024)return false;
+        if(it.key()=="dhcpRoutes"){
+            if(it.value().toString().size()>4096)return false;
+        }else if(it.key()!="page"&&it.key()!="zone"&&it.value().toString().size()>1024)return false;
     }
     return service.size()<=64;
 }
@@ -582,7 +963,7 @@ QString Network::configure(Device& d,QString text){
     if(!d.cli||text.size()>256000)return "Проверьте размер конфигурации.";
     Cli c;if(d.sw())setupSwitchCli(c,*d.sw());else setupRouterCli(c,*d.router());
     c.mode=Mode::Config;int n=0;
-    static const QRegularExpression allowed(R"(^(?:no +)?(?:vrf|mpls|bandwidth|delay|tunnel|neighbor|bgp|timers|standby|channel-group|storm-control|vtp|ntp|logging|interface|ip|hostname|exit|end|shutdown|switchport|spanning-tree|vlan|name|encapsulation|(?:[0-9]{1,10} +)?(?:permit|deny|remark)|access-list|router|network|version|auto-summary|passive-interface|router-id|area|maximum-paths|redistribute|default-information|default-metric|default-router|dns-server|lease)(?: |$))");
+    static const QRegularExpression allowed(R"(^(?:no +)?(?:vrf|rd|route-target|address-family|exit-address-family|mpls|bandwidth|delay|tunnel|keepalive|neighbor|bgp|timers|standby|errdisable|channel-group|lacp|port-channel|storm-control|vtp|ntp|logging|interface|ip|ipv6 +prefix-list|hostname|exit|end|shutdown|switchport|spanning-tree|vlan|name|encapsulation|(?:[0-9]{1,10} +)?(?:permit|deny|remark)|access-list|router|network|version|auto-summary|passive-interface|router-id|area|auto-cost|maximum-paths|variance|traffic-share|eigrp +stub|redistribute|default-information|default-metric|default-router|dns-server|lease|option +121)(?: |$))");
     for(auto raw:text.split('\n')){
         ++n;QString line=raw.simplified();if(line.isEmpty()||line.startsWith('!'))continue;
         if(!allowed.match(line).hasMatch()||line.contains('?'))return QString("Строка %1 не входит в конфигурацию.").arg(n);
@@ -636,7 +1017,7 @@ bool Network::restore(const Map& doc){
             if(err.isEmpty()&&!svc.isEmpty())err=d.services(svc);
             if(err.isEmpty()&&m.contains("ntpPeer")){
                 auto peer=str(m,"ntpPeer");
-                if(!typed(m,{"ntpPeer"},QMetaType::QString)||flag(svc,"ntp")||!fieldError(peer,32).isEmpty())return false;
+                if(!typed(m,{"ntpPeer"},QMetaType::QString)||flag(svc,"ntp")||!ipv4FieldError(peer,32).isEmpty())return false;
                 d.host()->wireStacks();d.host()->services.configureTime(0,address(peer));
             }
             if(err.isEmpty()&&m.contains("proxy")){
@@ -672,6 +1053,11 @@ bool Network::restore(const Map& doc){
             err=d.restore6(m["ipv6"].toMap());
             if(!err.isEmpty()){error=d.name()+" · "+err;return false;}
         }
+        if(m.contains("iperf")){
+            if(!d.host()||d.accessory()||!typed(m,{"iperf"},QMetaType::Bool))return false;
+            d.perfEnabled=flag(m,"iperf");
+            if(d.perfEnabled&&!d.syncPerf())return false;
+        }
         if(m.contains("screen")){
             if(!d.router()||!typed(m,{"screen"},QMetaType::QVariantMap))return false;
             err=d.setScreen(m["screen"].toMap());
@@ -696,6 +1082,7 @@ bool Network::restore(const Map& doc){
         if(!typed(m,{"id","a","b","length"},QMetaType::Double)||!typed(m,{"pa","pb","kind"},QMetaType::QString)||
            !typed(m,{"fixed"},QMetaType::Bool,true)||str(m,"pa").isEmpty()||str(m,"pb").isEmpty()||id<=0||
            link(num(m,"a"),str(m,"pa"),num(m,"b"),str(m,"pb"),str(m,"kind"),id,m["length"].toDouble(),flag(m,"fixed"))<0)return false;
+        if(m.contains("physical")&&(!typed(m,{"physical"},QMetaType::QVariantMap)||!setPhysical(id,m["physical"].toMap())))return false;
         if(m.contains("cut")&&!typed(m,{"cut"},QMetaType::Bool))return false;
         if(flag(m,"cut")&&!lineStatus(id,false))return false;
     }

@@ -216,7 +216,7 @@ function formTip(s,code){
         return "Выберите сеть «"+f.ssid+"». "+(f.key==="campus-lab"?"Попробуйте учебный ключ campus-lab.":key)
     }
     if(o.check==="pool")return "Попробуйте выдать адреса от "+f.from+" до "+f.to+". Префикс "+f.prefix+". Включите DHCP и нажмите «Применить»."
-    if(f.dhcp)return "Выберите «Автоматически (DHCP)» и нажмите «Запросить адрес». Дождитесь подтверждения аренды."
+    if(f.dhcp)return "Выберите «Автоматически (DHCP)» и нажмите «Запросить адрес». После подтверждения сервером ПК проверит адрес тремя пробами ARP. Обычно это занимает от 4 до 7 с."
     if(f.http)return "Попробуйте включить «Сайт HTTP» и нажать «Применить». Текст на странице можно изменить."
     if(f.name)return "Включите ответы DNS. Пример строки для поля записей\nA "+f.name+" "+f.address+"\nМожно выбрать другое имя. Нажмите «Применить»."
     if(f.vlan)return "На "+s.extra+" выберите Access. Попробуйте VLAN "+f.vlan+". Для связи обоим портам нужен один номер."
@@ -287,7 +287,7 @@ function resolve(step,devices,links,sim,code){
         s.example="Направьте TCP с "+publication(info,links)+" на "+(info(1).ip||"адрес сервера")+", порт 80. Вместо предложенного внешнего порта можно выбрать другой."
     }
     if(code===40&&s.id===1&&s.action==="config")
-        s.example="В IPv4 запросите аренду заново и сравните адрес выдавшего её сервера с адресом основного сервера на схеме."
+        s.example="В IPv4 нажмите «Запросить адрес». В терминале можно выполнить ipconfig /release и затем ipconfig /renew. Сравните адрес сервера с адресом основного сервера на схеме."
     if(code===44&&s.action==="config"&&info(s.id).name)
         s.example="Запомните IPv4 устройства «"+info(s.id).name+"». При настройке DHCP добавьте его в исключения."
     // Stored command sequences remain available as one illustrative setup.
@@ -360,7 +360,7 @@ function status(s,id,sim,attempted,pingId){
         if(!node.ip||!dest.ip)return attention("Сначала нужен адрес у обоих устройств. Проверьте подписи под ними.")
         if(!attempted||pingId<0)return null
         let p=sim.probeStatus()
-        if(p.ident!==pingId||p.source!==s.id||p.target!==Number(s.extra))return null
+        if(p.family===6||p.ident!==pingId||p.source!==s.id||p.target!==Number(s.extra))return null
         if(p.received>0){
             if(options.expectLoss)return attention(id===4?"Ответ пришёл. Сравните номера VLAN. Возможно, оба порта уже в одной группе.":"Получен ответ. Проверьте адрес отправителя, направление и порядок правил ACL.")
             return good(dest.name+" ответил. Связь есть в обе стороны.")
@@ -372,6 +372,19 @@ function status(s,id,sim,attempted,pingId){
     if(!mode)return null
     let ports=node.ports||[],port=ports.find(p=>p.name===s.extra)||ports[0]||{}
     let svc=node.services||{}
+    if(id===43&&mode==="reserve"){
+        const route=sim.routingInfo(s.id,"eigrp",true)
+        const subnet=bounds(sim.info(2)?.ports?.[0])?.network
+        if(!subnet)return attention("Проверьте IPv4 и маску на сервере.")
+        if(!sim.running&&!(route.neighbors||[]).length)return attention("Включите ход времени, чтобы роутеры обменялись маршрутами.")
+        const item=(route.alternatives||[]).find(row=>row.prefix===subnet)
+        if(!item||item.active)return {waiting:true,text:"Пока нет готового пути к "+subnet+". Проверьте соседей EIGRP."}
+        const spare=(item.paths||[]).find(p=>p.spare)
+        if(spare)return good("Есть резерв через "+spare.ip+". RD "+spare.rd+" меньше FD "+item.fd+". Проверьте переключение.")
+        if((route.neighbors||[]).filter(n=>n.state==="Up").length<2)
+            return attention("Для резерва нужен второй сосед. Сверьте AS и активные порты на обоих концах линии.")
+        return attention("Нет готового резерва к "+subnet+". Проверьте скорость линий и метрики. RD другого соседа должна быть меньше "+item.fd+".")
+    }
     if(id===29&&mode==="pool"){
         const issue=lessonServer(node)
         if(issue&&!svc.dhcp&&!issue.button&&!attempted)return null
@@ -402,7 +415,7 @@ function status(s,id,sim,attempted,pingId){
         if(port.dhcp){
             if(!sim.running)return attention("Сеть на паузе. Включите реальное время, чтобы продолжить обмен.")
             if(port.dhcpStage===0)return attention("Нажмите «Запросить адрес», чтобы начать обмен.")
-            const text=port.dhcpStage===3?"Сервер ответил. Проверяем, свободен ли адрес.":
+            const text=port.dhcpStage===3?"Сервер предложил "+port.offered+". Компьютер проверяет через ARP, свободен ли адрес. Обычно это занимает от 4 до 7 с.":
                        port.dhcpStage===2?"Сервер предложил адрес. Ждём подтверждения.":
                        port.dhcpStage===7?"Адрес занят. Компьютер повторит запрос.":node.name+" ищет DHCP-сервер. Ждём ответа."
             return {text:text,waiting:true}
@@ -414,7 +427,7 @@ function status(s,id,sim,attempted,pingId){
         if(!ap.radio?.secure)return attention("Включите защиту на точке доступа.")
         if(setup.secure&&setup.ap===ap.id&&setup.state==="Подключено")return good("Есть защищённое подключение к "+setup.ssid+".")
         if(attempted&&setup.enabled&&setup.ssid!==ap.radio.ssid)return attention("Выберите сеть точки "+ap.name+" и проверьте ключ.")
-        if(setup.enabled&&["Проверка ключа","Аутентификация SAE","Обмен ключами OWE"].includes(setup.state))return {waiting:true,text:"Проверяем подключение…"}
+        if(setup.enabled&&setup.joining)return {waiting:true,text:"Проверяем подключение…"}
         if(attempted&&setup.enabled&&setup.state)return attention(setup.state+". Проверьте имя сети и ключ.")
         return null
     }
@@ -429,6 +442,8 @@ function status(s,id,sim,attempted,pingId){
         }
         if(!result.url||!same)return null
         if(result.state==="wait")return {text:"Запрос отправлен. Ждём ответа.",waiting:true}
+        if(result.state==="ok"&&String(result.status)==="304"&&result.cached)
+            return good("Сайт ответил кодом 304. Страница не менялась, браузер открыл сохранённую копию.")
         if(result.state==="ok"&&String(result.status)==="200")return good(mode==="badDns"?"Имя уже работает. Можно переходить к проверке.":"Страница получена. Сервер ответил кодом 200.")
         if(result.state==="error")return mode==="badDns"&&!result.target?good("Имя не найдено. Проверьте у ПК1 адрес DNS."):attention("Страница не открылась. Убедитесь, что имя указывает на адрес сайта и служба HTTP включена.")
         return null

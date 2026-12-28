@@ -1,0 +1,343 @@
+{
+    "cables": [
+        {
+            "a": 1,
+            "b": 3,
+            "id": 7,
+            "kind": "cross",
+            "length": 16.3,
+            "pa": "eth0",
+            "pb": "Gi0/0"
+        },
+        {
+            "a": 3,
+            "b": 4,
+            "id": 8,
+            "kind": "cross",
+            "length": 22.897,
+            "pa": "Gi0/1",
+            "pb": "Gi0/0"
+        },
+        {
+            "a": 3,
+            "b": 5,
+            "id": 9,
+            "kind": "cross",
+            "length": 22.897,
+            "pa": "Gi0/2",
+            "pb": "Gi0/0"
+        },
+        {
+            "a": 4,
+            "b": 6,
+            "id": 10,
+            "kind": "cross",
+            "length": 22.897,
+            "pa": "Gi0/1",
+            "pb": "Gi0/1"
+        },
+        {
+            "a": 5,
+            "b": 6,
+            "id": 11,
+            "kind": "cross",
+            "length": 22.897,
+            "pa": "Gi0/1",
+            "pb": "Gi0/2"
+        },
+        {
+            "a": 6,
+            "b": 2,
+            "id": 12,
+            "kind": "cross",
+            "length": 16.3,
+            "pa": "Gi0/0",
+            "pb": "eth0"
+        }
+    ],
+    "devices": [
+        {
+            "dhcp": false,
+            "dns": "",
+            "gateway": "10.48.1.1",
+            "id": 1,
+            "ip": "10.48.1.10",
+            "modules": 0,
+            "name": "Редакция",
+            "power": true,
+            "prefix": 24,
+            "services": {},
+            "type": "pc",
+            "x": -336,
+            "y": 0,
+            "ipv6": {
+                "forward": false,
+                "ports": [
+                    {
+                        "advertise": 0,
+                        "dns": "",
+                        "first": 256,
+                        "gateway": "2001:db8:48:1::1",
+                        "index": 0,
+                        "ip": "2001:db8:48:1::10",
+                        "last": 511,
+                        "lifetime": 3600,
+                        "mode": 2,
+                        "prefix": 64
+                    }
+                ],
+                "routes": []
+            }
+        },
+        {
+            "dhcp": false,
+            "dns": "",
+            "gateway": "10.48.2.1",
+            "id": 2,
+            "ip": "10.48.2.10",
+            "modules": 0,
+            "name": "Архив",
+            "power": true,
+            "prefix": 24,
+            "services": {
+                "http": true,
+                "page": "Архив доступен по двум туннелям."
+            },
+            "type": "server",
+            "x": 336,
+            "y": 0,
+            "ipv6": {
+                "forward": false,
+                "ports": [
+                    {
+                        "advertise": 0,
+                        "dns": "",
+                        "first": 256,
+                        "gateway": "2001:db8:48:2::1",
+                        "index": 0,
+                        "ip": "2001:db8:48:2::10",
+                        "last": 511,
+                        "lifetime": 3600,
+                        "mode": 2,
+                        "prefix": 64
+                    }
+                ],
+                "routes": []
+            }
+        },
+        {
+            "config": "hostname R3\ninterface Gi0/0\n ip address 10.48.1.1 255.255.255.0\n no shutdown\n exit\ninterface Gi0/1\n ip address 192.0.2.1 255.255.255.252\n no shutdown\n exit\ninterface Gi0/2\n ip address 203.0.113.1 255.255.255.252\n no shutdown\n exit\ninterface Gi0/3\n shutdown\n exit\ntunnel 1 routed-gre 192.0.2.1 198.51.100.2 10.48.51.1/30 10.48.51.2/30 481 keepalive 1 3 mtu 1472 flags 1 1\ninterface Tunnel1\n ip ospf cost 5\n ip ospf hello-interval 1\n ip ospf dead-interval 4\n ip ospf retransmit-interval 1\n no shutdown\n exit\ntunnel 2 routed-gre 203.0.113.1 203.0.113.6 10.48.52.1/30 10.48.52.2/30 482 keepalive 1 3 mtu 1472 flags 1 1\ninterface Tunnel2\n ip ospf cost 30\n ip ospf hello-interval 1\n ip ospf dead-interval 4\n ip ospf retransmit-interval 1\n no shutdown\n exit\nip route 198.51.100.2 255.255.255.255 192.0.2.2\nip route 203.0.113.6 255.255.255.255 203.0.113.2\nrouter ospf 48\n router-id 10.255.48.3\n network 10.48.0.0 0.0.255.255 area 0\n passive-interface Gi0/0\n exit\nend\n",
+            "id": 3,
+            "modules": 0,
+            "name": "R3",
+            "power": true,
+            "type": "router",
+            "x": -173,
+            "y": 0,
+            "ipv6": {
+                "forward": true,
+                "ports": [
+                    {
+                        "advertise": 0,
+                        "dns": "",
+                        "first": 256,
+                        "gateway": "",
+                        "index": 0,
+                        "ip": "2001:db8:48:1::1",
+                        "last": 511,
+                        "lifetime": 3600,
+                        "mode": 2,
+                        "prefix": 64
+                    },
+                    {
+                        "advertise": 0,
+                        "dns": "",
+                        "first": 256,
+                        "gateway": "",
+                        "index": 4,
+                        "ip": "2001:db8:48:51::0",
+                        "last": 511,
+                        "lifetime": 3600,
+                        "mode": 2,
+                        "prefix": 127
+                    },
+                    {
+                        "advertise": 0,
+                        "dns": "",
+                        "first": 256,
+                        "gateway": "",
+                        "index": 5,
+                        "ip": "2001:db8:48:52::0",
+                        "last": 511,
+                        "lifetime": 3600,
+                        "mode": 2,
+                        "prefix": 127
+                    }
+                ],
+                "routes": [],
+                "ospf": {
+                    "lines": [
+                        {
+                            "area": "0",
+                            "cost": 1,
+                            "dead": 4,
+                            "hello": 1,
+                            "index": 0,
+                            "instance": 0,
+                            "passive": true,
+                            "point": false,
+                            "priority": 1,
+                            "retry": 1
+                        },
+                        {
+                            "area": "0",
+                            "cost": 5,
+                            "dead": 4,
+                            "hello": 1,
+                            "index": 4,
+                            "instance": 0,
+                            "passive": false,
+                            "point": true,
+                            "priority": 1,
+                            "retry": 1
+                        },
+                        {
+                            "area": "0",
+                            "cost": 30,
+                            "dead": 4,
+                            "hello": 1,
+                            "index": 5,
+                            "instance": 0,
+                            "passive": false,
+                            "point": true,
+                            "priority": 1,
+                            "retry": 1
+                        }
+                    ],
+                    "process": 48,
+                    "routerId": "10.255.48.3"
+                }
+            }
+        },
+        {
+            "config": "hostname R4\nip access-list extended BREAK-GRE\n 10 deny gre any any\n 20 permit ip any any\n exit\ninterface Gi0/0\n ip address 192.0.2.2 255.255.255.252\n no shutdown\n exit\ninterface Gi0/1\n ip address 198.51.100.1 255.255.255.252\n no shutdown\n exit\ninterface Gi0/2\n shutdown\n exit\ninterface Gi0/3\n shutdown\n exit\nend\n",
+            "id": 4,
+            "modules": 0,
+            "name": "R4",
+            "power": true,
+            "type": "router",
+            "x": 0,
+            "y": -150
+        },
+        {
+            "config": "hostname R5\ninterface Gi0/0\n ip address 203.0.113.2 255.255.255.252\n no shutdown\n exit\ninterface Gi0/1\n ip address 203.0.113.5 255.255.255.252\n no shutdown\n exit\ninterface Gi0/2\n shutdown\n exit\ninterface Gi0/3\n shutdown\n exit\nend\n",
+            "id": 5,
+            "modules": 0,
+            "name": "R5",
+            "power": true,
+            "type": "router",
+            "x": 0,
+            "y": 150
+        },
+        {
+            "config": "hostname R6\ninterface Gi0/0\n ip address 10.48.2.1 255.255.255.0\n no shutdown\n exit\ninterface Gi0/1\n ip address 198.51.100.2 255.255.255.252\n no shutdown\n exit\ninterface Gi0/2\n ip address 203.0.113.6 255.255.255.252\n no shutdown\n exit\ninterface Gi0/3\n shutdown\n exit\ntunnel 1 routed-gre 198.51.100.2 192.0.2.1 10.48.51.2/30 10.48.51.1/30 481 keepalive 1 3 mtu 1472 flags 1 1\ninterface Tunnel1\n ip ospf cost 5\n ip ospf hello-interval 1\n ip ospf dead-interval 4\n ip ospf retransmit-interval 1\n no shutdown\n exit\ntunnel 2 routed-gre 203.0.113.6 203.0.113.1 10.48.52.2/30 10.48.52.1/30 482 keepalive 1 3 mtu 1472 flags 1 1\ninterface Tunnel2\n ip ospf cost 30\n ip ospf hello-interval 1\n ip ospf dead-interval 4\n ip ospf retransmit-interval 1\n no shutdown\n exit\nip route 192.0.2.1 255.255.255.255 198.51.100.1\nip route 203.0.113.1 255.255.255.255 203.0.113.5\nrouter ospf 48\n router-id 10.255.48.6\n network 10.48.0.0 0.0.255.255 area 0\n passive-interface Gi0/0\n exit\nend\n",
+            "id": 6,
+            "modules": 0,
+            "name": "R6",
+            "power": true,
+            "type": "router",
+            "x": 173,
+            "y": 0,
+            "ipv6": {
+                "forward": true,
+                "ports": [
+                    {
+                        "advertise": 0,
+                        "dns": "",
+                        "first": 256,
+                        "gateway": "",
+                        "index": 0,
+                        "ip": "2001:db8:48:2::1",
+                        "last": 511,
+                        "lifetime": 3600,
+                        "mode": 2,
+                        "prefix": 64
+                    },
+                    {
+                        "advertise": 0,
+                        "dns": "",
+                        "first": 256,
+                        "gateway": "",
+                        "index": 4,
+                        "ip": "2001:db8:48:51::1",
+                        "last": 511,
+                        "lifetime": 3600,
+                        "mode": 2,
+                        "prefix": 127
+                    },
+                    {
+                        "advertise": 0,
+                        "dns": "",
+                        "first": 256,
+                        "gateway": "",
+                        "index": 5,
+                        "ip": "2001:db8:48:52::1",
+                        "last": 511,
+                        "lifetime": 3600,
+                        "mode": 2,
+                        "prefix": 127
+                    }
+                ],
+                "routes": [],
+                "ospf": {
+                    "lines": [
+                        {
+                            "area": "0",
+                            "cost": 1,
+                            "dead": 4,
+                            "hello": 1,
+                            "index": 0,
+                            "instance": 0,
+                            "passive": true,
+                            "point": false,
+                            "priority": 1,
+                            "retry": 1
+                        },
+                        {
+                            "area": "0",
+                            "cost": 5,
+                            "dead": 4,
+                            "hello": 1,
+                            "index": 4,
+                            "instance": 0,
+                            "passive": false,
+                            "point": true,
+                            "priority": 1,
+                            "retry": 1
+                        },
+                        {
+                            "area": "0",
+                            "cost": 30,
+                            "dead": 4,
+                            "hello": 1,
+                            "index": 5,
+                            "instance": 0,
+                            "passive": false,
+                            "point": true,
+                            "priority": 1,
+                            "retry": 1
+                        }
+                    ],
+                    "process": 48,
+                    "routerId": "10.255.48.6"
+                }
+            }
+        }
+    ],
+    "format": "nettracer",
+    "lesson": {},
+    "notes": [],
+    "title": "Два туннеля через провайдеров",
+    "version": 1,
+    "walls": []
+}

@@ -48,6 +48,10 @@ int main(int argc,char** argv){
     EXPECT(str(visit(dest+"/missing"),"status")=="404");
     EXPECT(str(visit(dest),"state")=="ok");EXPECT(!flag(visit("other.test"),"verified"));
     EXPECT(num(state(2),"requests")==3);
+    auto unchanged=visit("portal.test/");
+    EXPECT(str(unchanged,"status")=="304"&&flag(unchanged,"verified")&&flag(unchanged,"cached")&&b.webPage(1)==body);
+    EXPECT(str(unchanged,"headers").contains("ETag: ")&&!wireHas("TLS","If-None-Match"));
+    EXPECT(num(unchanged,"bodyBytes")==body.toUtf8().size());
     EXPECT(initial==b.snapshot());
     for(int cert:{1,2,3}){
         EXPECT(setup({{"certificate",cert}}));
@@ -76,11 +80,13 @@ int main(int argc,char** argv){
     EXPECT(!b.events("SSH",0).empty());EXPECT(!wireHas("SSH","ipconfig"));
     b.execute(1,"whoami");b.advance(SEC);EXPECT(b.output(1).contains("student"));
     b.execute(1,"exit");b.advance(SEC);EXPECT(!flag(terminal(),"active"));
+    start(true);EXPECT(flag(terminal(),"known")&&flag(terminal(),"ready")&&!flag(terminal(),"ask"));
+    b.execute(1,"exit");b.advance(SEC);
     start(false);EXPECT(flag(terminal(),"ready"));b.execute(1,"ipconfig");b.advance(SEC);
-    EXPECT(b.output(1).contains(dest));EXPECT(wireHas("Telnet","ipconfig"));
+    EXPECT(b.output(1).contains(dest));EXPECT(b.output(1).count("ipconfig")==1);EXPECT(wireHas("Telnet","ipconfig"));
     EXPECT(wireHas("Telnet","2406"));EXPECT(!b.output(1).contains("2406"));
     b.execute(1,"exit");b.advance(SEC);EXPECT(!flag(terminal(),"active"));
-    EXPECT(!b.history(1).contains("2406"));EXPECT(num(state(2),"logins")==2);
+    EXPECT(!b.history(1).contains("2406"));EXPECT(num(state(2),"logins")==3);
     auto file=[&](int id,QString name,QString value){return b.configure(id,{{"op","file"},{"name",name},{"text",value}});};
     auto ftp=[&](QString action,QString name="",QString pin="2406"){
         return b.configure(1,{{"op","apps"},{"action",action},{"address",dest},{"username","student"},{"pin",pin},{"file",name}});
@@ -91,6 +97,8 @@ int main(int argc,char** argv){
     EXPECT(wireHas("FTP","EPSV"));EXPECT(wireHas("FTP-DATA","empty.txt"));
     EXPECT(ftp("get","book.txt"));b.advance(2*SEC);EXPECT(flag(transfer(),"success"));
     EXPECT(str(b.fileData(1,"book.txt"),"text")==payload);
+    EXPECT(wireHas("FTP","SIZE book.txt"));EXPECT(wireHas("FTP","213 65536"));
+    EXPECT(num(state(2),"sent")==1);
     EXPECT(ftp("get","empty.txt"));b.advance(SEC);EXPECT(flag(transfer(),"success"));
     EXPECT(num(b.fileData(1,"empty.txt"),"size",-1)==0);
     EXPECT(file(1,"local.txt","Сеть работает"));EXPECT(ftp("put","local.txt"));b.advance(SEC);
@@ -100,6 +108,7 @@ int main(int argc,char** argv){
     EXPECT(ftp("get","absent.txt"));b.advance(SEC);EXPECT(!flag(transfer(),"success"));
     EXPECT(ftp("list","","3000"));b.advance(SEC);EXPECT(!flag(transfer(),"success"));
     auto dataBefore=num(b.events("FTP-DATA",0).value(0).toMap(),"serial");
+    int alreadySent=num(state(2),"sent");
     EXPECT(file(1,"book.txt","old"));EXPECT(ftp("get","book.txt"));
     bool someData=false;
     for(int i=0;i<2000;++i){
@@ -108,7 +117,7 @@ int main(int argc,char** argv){
     }
     EXPECT(someData);EXPECT(flag(transfer(),"busy"));EXPECT(b.configure(wire,{{"op","line"},{"enabled",false}}));
     b.advance(45*SEC);EXPECT(!flag(transfer(),"success"));EXPECT(!flag(transfer(),"busy"));
-    EXPECT(str(b.fileData(1,"book.txt"),"text")=="old");
+    EXPECT(str(b.fileData(1,"book.txt"),"text")=="old");EXPECT(num(state(2),"sent")==alreadySent);
     EXPECT(b.configure(wire,{{"op","line"},{"enabled",true}}));
     QTemporaryDir tmp;auto url=QUrl::fromLocalFile(tmp.filePath("apps.ntt"));
     auto snap=b.snapshot();EXPECT(b.save(url));EXPECT(b.open(url));EXPECT(b.snapshot()==snap);

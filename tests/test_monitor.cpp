@@ -68,6 +68,8 @@ int main(int argc,char** argv){
     EXPECT(query("1.3.6.1.2.1.1.6.0",0,2,"wrong").empty());
     EXPECT(num(monitor(2),"filtered")==2&&!flag(monitor(),"good"));
     EXPECT(!b.events("SNMP",0).empty());EXPECT(b.snapshot()==snap);
+    auto names=query("1.3.6.1.2.1.2.2.1.2",3);EXPECT(names.size()==10&&str(names.value(9).toMap(),"name")=="ifDescr.10");
+    EXPECT(settings(2,{{"inform",true}}));
     start(2);EXPECT(flag(monitor(),"polling")&&flag(now(),"ok"));
     EXPECT(num(now(),"ports")==10&&num(now(),"oper")==1&&str(now(),"name")=="Fa0/2");
     auto rx=now()["rx"].toULongLong();EXPECT(b.probe(1,3));b.advance(SEC);
@@ -75,6 +77,7 @@ int main(int argc,char** argv){
     EXPECT(turn(line,false));b.advance(2*SEC);
     EXPECT(num(now(),"oper")==2&&num(now(),"admin")==1);
     EXPECT(num(notices().value(0).toMap(),"kind")==3&&str(notices().value(0).toMap(),"port")=="Fa0/2");
+    EXPECT(flag(notices().value(0).toMap(),"inform")&&num(monitor(2),"confirmed")>=1);
     EXPECT(turn(line,true));b.advance(2*SEC);EXPECT(num(notices().value(0).toMap(),"kind")==4);
     EXPECT(turn(control,false));b.advance(4*SEC);EXPECT(!flag(now(),"ok")&&num(monitor(),"lost")>0);
     EXPECT(turn(control,true));b.advance(40*SEC);EXPECT(flag(now(),"ok"));
@@ -91,7 +94,7 @@ int main(int argc,char** argv){
     b.advance(40*SEC);EXPECT(query("1.3.6.1.2.1.1.6.0").size()==1);
     QTemporaryDir tmp;auto url=QUrl::fromLocalFile(tmp.filePath("monitor.ntt"));
     snap=b.snapshot();EXPECT(b.save(url));EXPECT(b.open(url));EXPECT(snap==b.snapshot());b.advance(35*SEC);
-    EXPECT(num(monitor(2),"vlan")==9);start(1);EXPECT(flag(now(),"ok"));
+    EXPECT(num(monitor(2),"vlan")==9&&flag(monitor(2),"inform"));start(1);EXPECT(flag(now(),"ok"));
     EXPECT(b.configure(2,{{"op","power"}}));b.advance(4*SEC);EXPECT(!flag(now(),"ok"));
     EXPECT(b.configure(2,{{"op","power"}}));b.advance(37*SEC);EXPECT(flag(now(),"ok"));
     EXPECT(b.example(-1));b.add("pc",0,0);b.add("router",160,0);
@@ -100,6 +103,8 @@ int main(int argc,char** argv){
     EXPECT(b.connectPorts(1,"",2,"Gi0/0","auto",8)>0);
     EXPECT(settings(2,{{"enabled",true}}));start(1);
     EXPECT(flag(now(),"ok")&&str(now(),"name")=="Gi0/0");
+    b.execute(2,"enable\nconf t\ninterface Gi0/0\nip mtu 1024\nend");b.advance(2*SEC);
+    EXPECT(num(now(),"mtu")==1024);
     std::cout<<checks<<" SNMP and SVI checks, "<<failures<<" failures\n";
     return failures?1:0;
 }

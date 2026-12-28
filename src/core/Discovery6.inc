@@ -7,31 +7,50 @@ void Stack::duplicate(int i,Unicast& a){
     if(log)log(node.decision);
     if(a.origin==Lease&&a.ip==p.client.ip)start(i,9);
 }
-void Stack::learn(int i,Address a,Mac mac,bool reply,bool isRouter,bool replace){
+void Stack::learn(int i,Address a,Mac mac,bool reply,bool isRouter,bool replace,bool advertisement){
     auto& p=ports.at(i);
     if(!a.usable()||mac.isZero()||mac.isMulticast()||p.owns(a)||
        (!p.cache.count(a)&&p.cache.size()>=1024))return;
     auto& c=p.cache[a];
     if(!replace&&c.mac!=mac&&c.state!=Incomplete){
-        if(c.state==Reachable)c.state=Stale;
+        if(c.state==Reachable){c.state=Stale;c.deadline=now()+1200*SEC;delayUntil(c.deadline);}
         return;
     }
+    if(c.router&&advertisement&&!isRouter){p.routers.erase(a);p.preferences.erase(a);c.router=false;}
     if(!reply&&c.mac==mac&&c.state!=Incomplete){
         if(isRouter)c.router=true;
         return;
     }
-    if(c.router&&reply&&!isRouter)p.routers.erase(a);
-    c.mac=mac;c.state=reply?Reachable:Stale;c.tries=0;c.router=isRouter;
-    c.deadline=now()+(reply?(15+(rd32(mac.b.data()+2)%31))*SEC:1200*SEC);
+    c.mac=mac;c.state=reply?Reachable:Stale;c.tries=0;c.router=isRouter||(!advertisement&&c.router);
+    auto random=phy::mix((uint64_t(rd32(mac.b.data()+2))<<32)^rd32(node.ports[i]->mac.b.data()+2)^(now()/(3*3600*SEC)));
+    auto reachable=Ns(p.reachableMs)*MS;
+    c.deadline=now()+(reply?reachable/2+random%(reachable+1):1200*SEC);
     while(!c.held.empty()){
-        send(i,mac,c.held.front());
+        const auto& held=c.held.front();
+        const auto& packet=held.packet;
+        // Measure the initial resolution at release of this very Echo
+        // Request, not from all NS/NA activity visible in a capture.
+        if(ping.waiting&&ping.egress==i&&!ping.nd){
+            auto h=Header::parse(packet.data(),packet.size());
+            if(h&&h->src==ping.source&&h->dst==ping.destination){
+                auto chain=Chain::walk(packet.data(),packet.size(),Chain::Decode,true);
+                if(chain.ok()&&chain.next==ICMP&&chain.at+8<=packet.size()){
+                    auto p=packet.data()+chain.at;
+                    if(p[0]==128&&rd16(p+4)==0x4e54&&rd16(p+6)==ping.seq)
+                        ping.nd=now()-ping.since;
+                }
+            }
+        }
+        Node::Release release(node,held.parent,now()-held.since,true);
+        send(i,mac,packet);
         c.held.pop_front();
     }
     delayUntil(c.deadline);
 }
 void Stack::resolve(int i,Address target,Neighbor& n){
     solicit(i,target,n.state==Probe?n.mac:Mac{});
-    n.deadline=now()+SEC;n.tries++;arm(SEC);
+    auto wait=Ns(ports.at(i).retransmitMs)*MS;
+    n.deadline=now()+wait;n.tries++;arm(wait);
 }
 static void linkOption(Bytes& b,Mac mac,bool target=false){
     b.push_back(target?2:1);b.push_back(1);b.insert(b.end(),mac.b.begin(),mac.b.end());
@@ -42,29 +61,50 @@ void Stack::solicit(int i,Address target,Mac dest,bool dad){
     if(src.empty()&&!dad)src=p.link();
     Address dst=dest.isZero()?target.solicited():target;
     Bytes b(24);b[0]=135;target.write(b.data()+8);
-    if(!dad)linkOption(b,node.ports[i]->mac);
+    if(!dad&&!tunnel(i))linkOption(b,node.ports[i]->mac);
     send(i,dest.isZero()?dst.groupMac():dest,Header{src,dst,ICMP,255}.packet(b));
 }
 void Stack::routerAdvertisement(int i){
     auto& p=ports.at(i);auto& cfg=p.cfg;
-    if(!p.owns(cfg.ip)||p.link().empty()||!forwarding){
+    bool delegated=!cfg.pdFrom.empty(),provide=delegated&&activeLan(p,now());
+    if((!delegated&&!p.owns(cfg.ip))||p.link().empty()||!forwarding){
         p.raDue=now()+3*SEC;return;
     }
     Bytes b(16);b[0]=134;b[4]=64;
     if(cfg.advertise==Stateful)b[5]=0xc0;
     if(cfg.advertise==Stateless)b[5]=0x40;
-    wr16(b.data()+6,1800);
-    linkOption(b,node.ports[i]->mac);
-    b.insert(b.end(),{5,1,0,0});add32(b,1500);
-    b.insert(b.end(),{3,4,64,uint8_t(cfg.advertise==Stateful?0x80:0xc0)});
-    add32(b,7200);add32(b,3600);add32(b,0);
-    auto net=cfg.ip.network(64);b.insert(b.end(),net.b.begin(),net.b.end());
+    auto valid=provide?secondsLeft(now(),p.lan.valid,5400):0u;
+    auto preferred=provide?secondsLeft(now(),p.lan.preferred,2700):0u;
+    unsigned life=delegated?(p.routed?std::min(2700u,valid):0u):cfg.routerLife;
+    if(life)b[5]|=cfg.preference>0?8:cfg.preference<0?24:0;
+    wr16(b.data()+6,uint16_t(life));
+    wr32(b.data()+8,cfg.reachableMs);wr32(b.data()+12,cfg.retransmitMs);
+    if(!tunnel(i))linkOption(b,node.ports[i]->mac);
+    b.insert(b.end(),{5,1,0,0});add32(b,p.mtu);
+    auto pio=[&](Address net,unsigned end,unsigned pref){
+        b.insert(b.end(),{3,4,64,uint8_t(cfg.advertise==Stateful?0x80:0xc0)});
+        add32(b,end);add32(b,pref);add32(b,0);
+        b.insert(b.end(),net.b.begin(),net.b.end());
+    };
+    if(!delegated)pio(cfg.ip.network(64),7200,3600);
+    else{
+        if(provide){
+            pio(p.lan.network,valid,std::min(valid,preferred));
+            auto& inUse=advertised[{p.lan.network,64}];
+            inUse=std::max(inUse,now()+seconds(valid));
+        }
+        for(auto& [network,end]:p.withdrawn)if(end>now())pio(network,0,0);
+    }
     if(!cfg.dns.empty()&&cfg.advertise==Slaac){
-        b.insert(b.end(),{25,3,0,0});add32(b,1200);b.insert(b.end(),cfg.dns.b.begin(),cfg.dns.b.end());
+        b.insert(b.end(),{25,3,0,0});add32(b,delegated?std::min(valid,1200u):1200u);b.insert(b.end(),cfg.dns.b.begin(),cfg.dns.b.end());
     }
     send(i,all.groupMac(),Header{p.link(),all,ICMP,255}.packet(b));
     p.raLast=now();
-    p.raDue=now()+(14+uint32_t(node.ports[i]->mac.b[5]+p.raLast/SEC)%7)*SEC;
+    auto jitter=phy::mix(uint64_t(rd32(node.ports[i]->mac.b.data()+2))^p.raLast);
+    // Initial announcements are bounded by MAX_INITIAL_RTR_ADVERT_INTERVAL.
+    // Later multicast RAs use MaxRtrAdvInterval=200 s and Min=~1/3.
+    ++p.announcements;
+    p.raDue=now()+(p.announcements<3?3*SEC+jitter%(13*SEC):67*SEC+jitter%(133*SEC));
 }
 void Stack::discovery(int i,const Header& h,const uint8_t* b,size_t n,Mac src){
     auto& p=ports.at(i);
@@ -90,29 +130,29 @@ void Stack::discovery(int i,const Header& h,const uint8_t* b,size_t n,Mac src){
             if(h.src.empty()&&(mac||h.dst!=target.solicited()))return;
             if(!mine||mine->state==Duplicate)return;
             if(mine->state==Tentative){
-                if(h.src.empty()&&src!=node.ports[i]->mac)duplicate(i,*mine);
+                if(h.src.empty()&&(tunnel(i)||src!=node.ports[i]->mac))duplicate(i,*mine);
                 return;
             }
             if(mac&&!h.src.empty())learn(i,h.src,*mac,false,false);
             Bytes reply(24);reply[0]=136;
             reply[4]=(forwarding?0x80:0)|(h.src.empty()?0:0x40)|0x20;
-            target.write(reply.data()+8);linkOption(reply,node.ports[i]->mac,true);
+            target.write(reply.data()+8);if(!tunnel(i))linkOption(reply,node.ports[i]->mac,true);
             auto dst=h.src.empty()?all:h.src;
             send(i,h.src.empty()?all.groupMac():src,Header{target,dst,ICMP,255}.packet(reply));
-            node.decision=h.src.empty()?"NDP · сообщаем, что адрес уже занят.":"NDP · отправлен MAC владельца адреса.";
+            node.decision=h.src.empty()?"NDP · сообщаем, что адрес уже занят.":tunnel(i)?"NDP · сосед подтвердил адрес.":"NDP · отправлен MAC владельца адреса.";
         }else{
             bool solicited=b[4]&0x40;
             if(h.src.empty()||(solicited&&h.dst.multicast()))return;
             if(mine&&mine->state==Tentative){duplicate(i,*mine);return;}
             if(!p.cache.count(target))return;
             if(!mac&&p.cache.at(target).state==Incomplete)return;
-            learn(i,target,mac.value_or(p.cache.at(target).mac),solicited,b[4]&0x80,b[4]&0x20);
+            learn(i,target,mac.value_or(p.cache.at(target).mac),solicited,b[4]&0x80,b[4]&0x20,true);
             node.decision="NDP · получен сосед "+target.str()+".";
         }
     }else if(type==133&&forwarding&&p.cfg.advertise){
         if(h.src.empty()&&mac)return;
         if(mac)learn(i,h.src,*mac,false,false);
-        auto due=now()+MS*(5+node.ports[i]->mac.b[5]);
+        auto due=now()+1+phy::mix(now()^rd32(node.ports[i]->mac.b.data()+2))%(500*MS);
         if(p.raLast)due=std::max(due,p.raLast+3*SEC);
         if(!p.raDue||p.raDue>due)p.raDue=due;
         delayUntil(p.raDue);
@@ -121,8 +161,14 @@ void Stack::discovery(int i,const Header& h,const uint8_t* b,size_t n,Mac src){
         p.rsDue=0;p.managed=b[5]&0x80;p.other=b[5]&0x40;
         if(mac)learn(i,h.src,*mac,false,true);
         uint16_t lifetime=rd16(b+6);
-        if(!lifetime)p.routers.erase(h.src);
-        else if(p.routers.size()<32||p.routers.count(h.src))p.routers[h.src]=now()+seconds(lifetime);
+        if(!lifetime){p.routers.erase(h.src);p.preferences.erase(h.src);}
+        else if(p.routers.size()<32||p.routers.count(h.src)){
+            p.routers[h.src]=now()+seconds(lifetime);
+            auto pref=(b[5]>>3)&3;p.preferences[h.src]=pref==1?1:pref==3?-1:0;
+        }
+        auto reachable=rd32(b+8),retransmit=rd32(b+12);
+        if(reachable&&reachable<=3600000)p.reachableMs=reachable;
+        if(retransmit)p.retransmitMs=retransmit;
         for(size_t off=16;off<n;off+=8*b[off+1]){
             auto option=b+off;
             if(option[0]==3&&option[1]==4&&option[2]<=128){
@@ -135,7 +181,7 @@ void Stack::discovery(int i,const Header& h,const uint8_t* b,size_t n,Mac src){
                     else if(p.onlink.size()<32||p.onlink.count(key))p.onlink[key]=until(now(),valid);
                 }
                 if((option[3]&0x40)&&prefix==64&&preferred<=valid&&p.cfg.mode==Automatic){
-                    auto ip=subnet.eui(node.ports[i]->mac);
+                    auto ip=derive(i,subnet);
                     if(!ip.usable())continue;
                     auto old=p.find(ip);
                     auto end=until(now(),valid);
@@ -145,6 +191,9 @@ void Stack::discovery(int i,const Header& h,const uint8_t* b,size_t n,Mac src){
                     }
                     if(valid||old)add(i,ip,64,Autoconf,until(now(),preferred),end);
                 }
+            }else if(option[0]==5&&option[1]==1){
+                auto mtu=rd32(option+4);
+                if(mtu>=1280&&mtu<=p.cfg.mtu){p.raMtu=mtu;p.mtu=linkMtu(i);}
             }else if(option[0]==25&&option[1]>=3&&option[1]%2){
                 auto secondsLeft=rd32(option+4);
                 auto dns=Address::read(option+8);
@@ -152,10 +201,12 @@ void Stack::discovery(int i,const Header& h,const uint8_t* b,size_t n,Mac src){
             }
         }
         auto& c=p.client;
-        if(!c.released&&!c.operation){
+        if(!c.released&&!c.operation&&p.cfg.pdName.empty()){
             if((p.managed||p.cfg.mode==Managed)&&c.ip.empty())start(i,1);
             else if(p.other&&!p.managed&&p.cfg.mode!=Managed&&!c.infoRefresh)start(i,11);
         }
+        if(!p.cfg.pdName.empty()&&p.managed&&p.cfg.mode==Automatic&&!c.released&&!c.requestAddress&&
+           (c.operation==0||c.operation==1))start(i,c.expires?5:1);
         node.decision="RA · получены сведения о сети. "+std::string(p.managed?"Адрес выдаёт сервер DHCPv6.":"Проверяем префикс для SLAAC.");
         arm(MS);
     }

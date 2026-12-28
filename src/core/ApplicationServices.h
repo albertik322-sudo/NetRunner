@@ -21,13 +21,17 @@ public:
     std::function<void(const String&)> log;
     std::unique_ptr<secure::Keys> webKeys,shellKeys;
     struct Terminal {
-        String history,prompt,proof,algorithm,state;
+        String history,prompt,proof,algorithm,state,previous;
+        bool verified=false;
         bool active=false,ready=false,ask=false,encryption=false;
         Ipv4 peer;
         std::weak_ptr<Stream> socket;
         unsigned version=0;
         std::vector<String> commands;
     } terminal;
+    // Volatile, per workstation. The simulated server's key also lives
+    // only as long as that device, never in the saved project.
+    std::map<uint32_t,String> knownHosts;
     struct Transfer {
         String state,reply,action,name;
         bool busy=false,success=false;
@@ -42,7 +46,9 @@ public:
     void restart();
     bool apply(Settings config);
     String fingerprint()const{return shellKeys?shellKeys->proof():String{};}
-    void browse(Ipv4 dst,uint16_t port,const String& host,const String& path,Result callback);
+    void browse(Ipv4 dst,uint16_t port,const String& host,const String& path,Result callback,http::Options options={},
+                StreamHub* native=nullptr,uint32_t opened=0);
+    void serveNative(StreamHub& native);
     bool login(Ipv4 dst,bool encrypted,const String& user,const String& pin);
     bool verifyHost(bool accept);
     bool line(const String& text);

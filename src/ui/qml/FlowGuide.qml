@@ -7,9 +7,14 @@ Column {
     property var hop:app.currentHop
     property var probe:app.probeResult
     property string pair:(app.probeFrom.name||"")+"  →  "+(app.probeTo.name||"")
-    property bool completed:!!probe.received && (app.simulation || (!app.board.flights.length&&!app.board.queue.length) || !Theme.motion)
+    // A busy trunk can have a permanent animation queue. RTT and success
+    // are determined only by the reply received in the simulated stack.
+    readonly property bool completed:!!probe.received
+    readonly property bool six:probe.family===6
+    readonly property bool busy:six&&!!probe.running
+    readonly property bool available:app.probeFamilies.includes(app.probeFamily)||!app.probeFamily&&app.canProbe
     property bool lost:!!probe.sent&&!probe.received&&!probe.running
-    property bool havePath:app.canProbe && (app.hasProbe || sample)
+    property bool havePath:app.hasProbe||app.canProbe&&sample
     property bool sample:sim.devices.length===7&&sim.info(1).ip==="192.168.10.11"&&sim.info(6).ip==="192.168.20.10"
     property bool detailed:app.fullPanel||app.simulation
     spacing:12
@@ -17,50 +22,74 @@ Column {
         width:parent.width
         Rectangle {width:8;height:8;radius:4;color:sim.running?Theme.green:Theme.amber}
         Txt {text:sim.running?(app.stream?"Контроль связи":"Пакеты в сети"):"На паузе";color:sim.running?Theme.green:Theme.amber;strong:true;font.pixelSize:13;Layout.fillWidth:true}
-        Btn {visible:guide.havePath&&!app.simulation;symbol:app.stream?"pause":"play";compact:true;text:app.stream?"Остановить":"Повторять";outline:true;onClicked:app.toggleProbe(app.sourceProbe,app.targetProbe)}
+        Btn {visible:guide.havePath&&!app.simulation;enabled:app.stream||guide.available&&!guide.busy;symbol:app.stream?"pause":"play";compact:true;text:app.stream?"Остановить":"Повторять";outline:true;onClicked:app.toggleProbe(app.sourceProbe,app.targetProbe)}
     }
     RowLayout{
         visible:guide.havePath;width:parent.width
         Txt {text:guide.pair;strong:true;elide:Text.ElideRight;Layout.fillWidth:true}
         Btn {compact:true;symbol:"cursor-click";help:"Выбрать другую пару узлов на схеме";onClicked:app.startProbeTool()}
     }
+    RowLayout{
+        visible:guide.havePath&&(app.probeFamilies.length>1||guide.six)
+        width:parent.width;spacing:5
+        Btn {objectName:"probeV4";visible:app.probeFamilies.includes(4);compact:true;text:"IPv4";active:!guide.six
+            help:"Повторить измерение через IPv4 на тех же портах";onClicked:app.repeatProbe(app.simulation,4)}
+        Btn {objectName:"probeV6";visible:app.probeFamilies.includes(6);compact:true;text:"IPv6";active:guide.six;enabled:!guide.busy
+            help:"Измерить ping через IPv6 на тех же портах";onClicked:app.repeatProbe(app.simulation,6)}
+        Item {Layout.fillWidth:true}
+        Btn {objectName:"probeDetail6";visible:guide.six;compact:true;outline:true;text:"Трассировка";symbol:"arrow-up-right"
+            help:"Открыть IPv6 на исходящем порту. Здесь можно изменить размер пакета и проследить маршрут."
+            onClicked:app.openProbe6()}
+    }
     Para {
+        objectName:"probeTime"
         visible:guide.havePath
-        text:(app.stream?"Ping каждые 6 с. ":"")+(guide.completed?"Ответ за "+Theme.nsLabel(guide.probe.rttNs)+".":guide.lost?"Время ожидания истекло. Проверьте адреса и доступность портов.":app.hasProbe?"Ждём эхо-ответ.":"Выберите действие.")
+        text:(app.stream?"Ping каждые 6 с. ":"")+(guide.completed?"Ответ за "+Theme.nsLabel(guide.probe.rttNs)+".":guide.lost?guide.probe.reason||"Время ожидания истекло. Проверьте адреса и доступность портов.":app.hasProbe?"Ждём эхо-ответ.":"Выберите действие.")
         color:guide.lost?Theme.red:guide.completed?Theme.green:Theme.sub
     }
     Para {
-        visible:guide.havePath&&guide.completed&&(!!guide.probe.arpNs||!!guide.probe.previousNs)
+        objectName:"probeDiscovery"
+        visible:guide.havePath&&guide.completed&&(!!guide.probe.pathTiming?.lookupNs||!!guide.probe.arpNs||!!guide.probe.ndNs||!!guide.probe.previousRttNs)
         text:{
             if(!visible)return ""
-            const q=guide.probe,delta=q.echoNs-q.previousNs
-            let note=q.arpNs?"Поиск MAC через ARP занял "+Theme.nsLabel(q.arpNs)+". Сам обмен ICMP занял "+Theme.nsLabel(q.echoNs)+". ":""
-            if(q.previousNs)note+=delta?"Без начального ARP обмен на "+Theme.nsLabel(Math.abs(delta))+(delta>0?" дольше, чем в прошлый раз.":" быстрее, чем в прошлый раз."):"Время без начального ARP не изменилось."
+            const q=guide.probe,t=q.pathTiming
+            const protocol=t?.arpNs&&t.ndNs?"ARP и NDP":t?.ndNs?"NDP":t?.arpNs?"ARP":guide.six?"NDP":"ARP"
+            const lookup=t?t.lookupNs:q.ndNs||q.arpNs
+            let note=""
+            if(lookup){
+                const where=!t?" на отправителе":t.lookups>1?" по пути":""
+                note="На поиск MAC через "+protocol+where+" ушло "+Theme.nsLabel(lookup)+". "
+            }
+            if(q.previousRttNs){
+                const delta=q.rttNs-q.previousRttNs
+                note+=!delta?"Столько же, сколько в прошлый раз.":"На "+Theme.nsLabel(Math.abs(delta))+(delta>0?" дольше, чем в прошлый раз.":" быстрее, чем в прошлый раз.")
+            }else if(lookup&&t)note+="Повторите ping, пока адреса в памяти."
             return note
         }
         small:true
     }
+    ProbeTiming {id:timing;app:guide.app;probe:guide.probe}
     Btn {width:parent.width;outline:true;visible:guide.lost;symbol:"stethoscope";text:"Проверить сеть";onClicked:app.diagnose()}
     Rectangle {
-        width:parent.width;implicitHeight:route.height+26;radius:6;color:Theme.desk
+        visible:!timing.expanded;width:parent.width;implicitHeight:route.height+26;radius:6;color:Theme.desk
         Column {
             id:route;x:13;y:13;width:parent.width-26;spacing:9
             RowLayout {
                 width:parent.width
-                Txt {text:guide.hop.proto||"ICMP";strong:true;color:Theme.protocol(text);font.pixelSize:15}
+                Txt {text:guide.hop.proto||(guide.six?"ICMPv6":"ICMP");strong:true;color:Theme.protocol(text);font.pixelSize:15}
                 Txt {text:guide.hop.serial?"Кадр "+guide.hop.serial:"";muted:true;small:true;Layout.fillWidth:true;horizontalAlignment:Text.AlignRight}
             }
             Para {text:guide.hop.serial?guide.hop.from+"  →  "+guide.hop.to:guide.pair;strong:true;muted:false}
-            Para {text:guide.hop.summary||((app.probeFrom.ip||"")+" → "+(app.probeResult.ip||app.probeTo.ip||""));mono:true;font.pixelSize:13}
+            Para {text:guide.hop.summary||((guide.probe.sourceIp||(guide.six?app.probeFrom.ip6:app.probeFrom.ip)||"")+" → "+(guide.probe.ip||app.probeTo.ip||""));mono:true;font.pixelSize:13}
             Rule {}
             Para {visible:guide.hop.metres!==undefined;small:true;strong:true;color:Theme.accent
-                text:visible?Theme.distanceLabel(guide.hop.metres)+"  ·  Сигнал в кабеле "+Theme.nsLabel(guide.hop.propagationNs):""}
+                text:visible?Theme.distanceLabel(guide.hop.metres)+(guide.hop.radio?"  ·  Сигнал в эфире ":guide.hop.transitNs?"  ·  С провайдером ":"  ·  Сигнал в кабеле ")+Theme.nsLabel(guide.hop.propagationNs):""}
             Para {text:guide.hop.decision||"Выберите пакет на линии, чтобы увидеть его заголовки."}
             Btn {visible:!!guide.hop.serial;width:parent.width;text:"Разобрать по слоям";symbol:"stack";compact:true;outline:true;onClicked:app.showPacket(guide.hop.serial)}
         }
     }
-    Btn {width:parent.width;primary:true;symbol:app.simulation?"pulse":"steps";text:app.simulation?"Продолжить в реальном времени":"Разобрать ping по шагам";visible:guide.havePath;height:39;onClicked:app.simulation?app.beginSimulation(false):app.sendProbe(app.sourceProbe,app.targetProbe,true)}
-    Btn {visible:guide.havePath&&(!app.stream||app.simulation);width:parent.width;symbol:"envelope-simple";text:"Отправить ещё один ping";outline:true;onClicked:app.sendProbe(app.sourceProbe,app.targetProbe,app.simulation)}
+    Btn {objectName:"probeSteps";enabled:app.simulation||guide.available&&!guide.busy;width:parent.width;primary:true;symbol:app.simulation?"pulse":"steps";text:app.simulation?"Продолжить в реальном времени":"Разобрать ping по шагам";visible:guide.havePath;height:39;onClicked:app.simulation?app.beginSimulation(false):app.repeatProbe(true)}
+    Btn {objectName:"probeAgain";enabled:guide.available&&!guide.busy;visible:guide.havePath&&(!app.stream||app.simulation);width:parent.width;symbol:"envelope-simple";text:"Отправить ещё один ping";outline:true;onClicked:app.repeatProbe(app.simulation)}
     RowLayout {
         width:parent.width;visible:app.simulation
         Btn {Layout.fillWidth:true;symbol:sim.running?"pause":"play";text:sim.running?"Пауза":"Пуск";outline:true;onClicked:sim.play(!sim.running,sim.speed)}

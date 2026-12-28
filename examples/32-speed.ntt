@@ -1,0 +1,209 @@
+{
+    "cables": [
+        {
+            "a": 1,
+            "b": 4,
+            "id": 7,
+            "kind": "straight",
+            "length": 7,
+            "pa": "eth0",
+            "pb": "Fa0/1"
+        },
+        {
+            "a": 3,
+            "b": 4,
+            "id": 8,
+            "kind": "cross",
+            "length": 7,
+            "pa": "Gi0/0",
+            "pb": "Fa0/2"
+        },
+        {
+            "a": 4,
+            "b": 5,
+            "id": 9,
+            "kind": "straight",
+            "length": 7,
+            "pa": "Gi0/1",
+            "pb": "Gi0/0"
+        },
+        {
+            "a": 5,
+            "b": 6,
+            "id": 10,
+            "kind": "cross",
+            "length": 7,
+            "pa": "Gi0/1",
+            "pb": "eth0",
+            "physical": {
+                "berExponent": 0,
+                "checkReach": true,
+                "queueLimit": 96,
+                "queuePolicy": 2,
+                "speedMbps": 10
+            }
+        }
+    ],
+    "devices": [
+        {
+            "dhcp": true,
+            "dns": "",
+            "gateway": "",
+            "id": 1,
+            "ip": "",
+            "modules": 0,
+            "name": "ПК1",
+            "power": true,
+            "prefix": 24,
+            "services": {},
+            "type": "pc",
+            "x": 0,
+            "y": 0
+        },
+        {
+            "dhcp": true,
+            "dns": "",
+            "gateway": "",
+            "id": 2,
+            "ip": "",
+            "modules": 0,
+            "name": "Ноутбук2",
+            "power": true,
+            "prefix": 24,
+            "radio": {
+                "auth": "wpa2",
+                "band": 0,
+                "channel": 6,
+                "enabled": true,
+                "guardNs": 800,
+                "key": "test-home-5",
+                "load": 10,
+                "powerDbm": 15,
+                "radius": 300,
+                "reflections": true,
+                "secure": true,
+                "ssid": "Home",
+                "streams": 1,
+                "width": 20,
+                "wifi6": false
+            },
+            "services": {},
+            "type": "laptop",
+            "x": 0,
+            "y": 262
+        },
+        {
+            "id": 3,
+            "modules": 0,
+            "name": "AP3",
+            "power": true,
+            "radio": {
+                "auth": "wpa2",
+                "band": 24,
+                "channel": 6,
+                "enabled": true,
+                "guardNs": 800,
+                "key": "test-home-5",
+                "load": 10,
+                "powerDbm": 18,
+                "radius": 372,
+                "reflections": true,
+                "secure": true,
+                "ssid": "Home",
+                "streams": 1,
+                "width": 20,
+                "wifi6": false
+            },
+            "type": "ap",
+            "x": 208,
+            "y": 262
+        },
+        {
+            "config": "hostname SW4\nspanning-tree priority 32768\ninterface Fa0/1\n switchport access vlan 1\n switchport mode access\n no shutdown\n exit\ninterface Fa0/2\n switchport access vlan 1\n switchport mode access\n spanning-tree portfast\n no shutdown\n exit\ninterface Fa0/3\n switchport access vlan 1\n switchport mode access\n no shutdown\n exit\ninterface Fa0/4\n switchport access vlan 1\n switchport mode access\n no shutdown\n exit\ninterface Fa0/5\n switchport access vlan 1\n switchport mode access\n no shutdown\n exit\ninterface Fa0/6\n switchport access vlan 1\n switchport mode access\n no shutdown\n exit\ninterface Fa0/7\n switchport access vlan 1\n switchport mode access\n no shutdown\n exit\ninterface Fa0/8\n switchport access vlan 1\n switchport mode access\n no shutdown\n exit\ninterface Gi0/1\n switchport access vlan 1\n switchport mode access\n no shutdown\n exit\ninterface Gi0/2\n switchport access vlan 1\n switchport mode access\n no shutdown\n exit\nend\n",
+            "id": 4,
+            "modules": 0,
+            "name": "SW4",
+            "power": true,
+            "type": "switch",
+            "x": 208,
+            "y": 0
+        },
+        {
+            "config": "hostname R5\nip access-list standard lan1\n permit 192.168.50.0 0.0.0.255\n exit\nip dhcp excluded-address 192.168.50.1 192.168.50.19\nip dhcp pool HOME\n network 192.168.50.0 255.255.255.0\n default-router 192.168.50.1\n dns-server 198.51.100.80\n exit\ninterface Gi0/0\n ip address 192.168.50.1 255.255.255.0\n ip nat inside\n no shutdown\n exit\ninterface Gi0/1\n ip address 198.51.100.2 255.255.255.0\n ip nat outside\n no shutdown\n exit\ninterface Gi0/2\n shutdown\n exit\ninterface Gi0/3\n shutdown\n exit\nip nat inside source list lan1 interface Gi0/1 overload\nend\n",
+            "id": 5,
+            "modules": 0,
+            "name": "R5",
+            "power": true,
+            "type": "router",
+            "x": 413,
+            "y": 0
+        },
+        {
+            "dhcp": false,
+            "dns": "",
+            "gateway": "",
+            "id": 6,
+            "ip": "198.51.100.80",
+            "iperf": true,
+            "modules": 0,
+            "name": "iPerf3",
+            "power": true,
+            "prefix": 24,
+            "services": {
+                "dnsOn": true,
+                "http": true,
+                "op": "services",
+                "page": "<h2>Сервер измерений</h2><p>На ПК или ноутбуке откройте «Инструменты» и выберите iPerf3. Мой адрес 198.51.100.80. Сравните скорость передачи в обе стороны.</p>",
+                "zone": "A speed.test 198.51.100.80"
+            },
+            "type": "server",
+            "x": 680,
+            "y": 0
+        }
+    ],
+    "format": "nettracer",
+    "lesson": {},
+    "notes": [
+        {
+            "h": 518,
+            "id": 12,
+            "text": "Квартира   /   192.168.50.0/24",
+            "w": 424,
+            "x": -105,
+            "y": -126
+        },
+        {
+            "h": 267,
+            "id": 13,
+            "text": "Канал 10 Мбит/с   /   RED + ECN",
+            "w": 286,
+            "x": 539,
+            "y": -126
+        },
+        {
+            "h": 0,
+            "id": 14,
+            "text": "Шлюз с PAT",
+            "w": 0,
+            "x": 352,
+            "y": -105
+        }
+    ],
+    "title": "Скорость сети под нагрузкой",
+    "version": 1,
+    "walls": [
+        {
+            "db24": 3,
+            "db5": 5,
+            "db6": 6,
+            "id": 11,
+            "material": "drywall",
+            "rough": 0.45,
+            "title": "Гипсокартон",
+            "x": 100,
+            "x2": 100,
+            "y": 100,
+            "y2": 354
+        }
+    ]
+}

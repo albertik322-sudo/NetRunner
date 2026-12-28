@@ -1,4 +1,7 @@
 {
+    c.add({"ip","nat","hairpin"},"доступ к внешним адресам NAT из своей сети",[&r](Args& a,Cli&)->std::string{
+        r.nat.hairpin=a.front()!="no";return {};
+    },true,configs);
     c.add({"ip","nat","inside","source","static","<локальный>","<глобальный>"},"двусторонняя трансляция адреса",[&r](Args& a,Cli&)->std::string{
         auto from=Ipv4::parse(a[a.size()-2]),to=Ipv4::parse(a.back());
         if(!from||!to||!r.nat.publish(*from,*to,0,0,0,a.front()=="no"))return "% Проверьте адреса и конфликты с другими правилами NAT.\n";
@@ -49,12 +52,76 @@
     c.add({"ip","nat","inside","source","list","<ACL>","interface","<порт>","overload"},"PAT через адрес внешнего порта",dynamic,true,configs);
     c.add({"ip","nat","inside","source","list","<ACL>","pool","<имя>"},"SNAT с адресом из пула",dynamic,true,configs);
     c.add({"ip","nat","inside","source","list","<ACL>","pool","<имя>","overload"},"PAT с адресами из пула",dynamic,true,configs);
+    auto policy=[&r](Args& a,Cli&)->std::string{
+        auto& n=r.nat;bool off=a.front()=="no";
+        auto field=a[3+int(off)];
+        auto now=r.eng?r.eng->now():0;
+        n.age(now);
+        if(field=="filtering"){
+            if(!off&&a.back()==field)return invalid;
+            n.filtering=off||a.back()=="endpoint-independent"?Nat::Independent:
+                        a.back()=="address-dependent"?Nat::Address:Nat::Endpoint;
+        }else if(field=="max-entries"){
+            int limit=off?8192:integer(a.back(),1,8192);
+            if(limit<1)return "% Лимит динамических записей от 1 до 8192.\n";
+            n.maxEntries=unsigned(limit);
+        }else if(field=="port-timeout"){
+            if(a.size()<7)return invalid;
+            int port=integer(a[5+int(off)],1,65535);
+            int seconds=off?0:integer(a.back(),1,604800);
+            if(!n.setService(a[4+int(off)]=="tcp"?6:17,port,seconds))return invalid;
+        }else if(field=="preserve-port")n.preservePort=!off;
+        else if(field=="parity")n.parity=!off;
+        else if(field=="paired-pool")n.paired=!off;
+        else if(!n.setTimer(field,off?0:integer(a.back(),1,604800)))return "% Интервал от 1 до 604800 секунд.\n";
+        n.age(now);return {};
+    };
+    for(auto timer:r.nat.timers()){
+        c.add({"ip","nat","translation",timer.name,"<секунды>"},"срок хранения трансляции при простое",policy,true,configs);
+        c.add({"ip","nat","translation",timer.name},"с no вернуть стандартное время",policy,true,configs);
+    }
+    for(auto proto:{"tcp","udp"}){
+        c.add({"ip","nat","translation","port-timeout",proto,"<порт>","<секунды>"},"таймер конкретной внешней службы",policy,true,configs);
+        c.add({"ip","nat","translation","port-timeout",proto,"<порт>"},"с no снять таймер для порта",policy,true,configs);
+    }
+    c.add({"ip","nat","translation","max-entries","<1-8192>"},"лимит динамических записей",policy,true,configs);
+    c.add({"ip","nat","translation","max-entries"},"с no снять ограничение числа трансляций",policy,true,configs);
+    for(auto type:{"endpoint-independent","address-dependent","address-port-dependent"})
+        c.add({"ip","nat","translation","filtering",type},"выбор фильтра входящих TCP и UDP в PAT",policy,true,configs);
+    c.add({"ip","nat","translation","filtering"},"с no разрешить все источники для действующей записи PAT",policy,true,configs);
+    c.add({"ip","nat","translation","preserve-port"},"пытаться сохранить свободный порт от 1024",policy,true,configs);
+    c.add({"ip","nat","translation","parity"},"сохранять чётность при замене порта UDP",policy,true,configs);
+    c.add({"ip","nat","translation","paired-pool"},"выдавать одному узлу один и тот же адрес пула PAT",policy,true,configs);
+    c.add({"show","zone","security"},"зоны и привязка портов",[&r](Args&,Cli&){
+        std::ostringstream o;
+        o<<"Зонный экран  "<<(r.firewall.enabled?"включён":"выключен")<<"\n";
+        for(int i=0;i<int(r.ports.size());++i)o<<r.ports.at(i)->name<<"    "<<fw::name(r.securityZone(i))<<"\n";
+        return o.str();
+    });
+    c.add({"show","policy-map","type","inspect","zone-pair","sessions"},"сеансы между зонами и оставшееся время",[&r](Args&,Cli&){
+        auto& f=r.firewall;auto now=r.eng?r.eng->now():0;f.expire(now);
+        std::ostringstream o;
+        o<<"Сеансы  "<<f.sessions.size()<<" / "<<f.maxSessions<<"    Истекло  "<<f.expired
+         <<"    Передачи TFTP  "<<f.relatedTransfers<<"\n";
+        for(auto& [key,s]:f.sessions)
+            o<<fw::name(key.src.zone)<<" → "<<fw::name(key.dst.zone)<<"    № "<<s.rule+1<<"    "<<key.text()<<"    "
+             <<s.text()<<"    "<<s.sent<<" / "<<s.received<<"    "<<(s.expires-now+SEC-1)/SEC<<" с\n";
+        return o.str();
+    });
+    c.add({"show","ip","nat","translations","verbose"},"внешние узлы, состояние и время до удаления",[&r](Args&,Cli&){
+        auto now=r.eng?r.eng->now():0;r.nat.age(now);return r.nat.report(now);
+    });
     c.add({"show","ip","nat","translations"},"таблица NAT",[&r](Args&,Cli&){if(r.eng)r.nat.age(r.eng->now());return r.nat.translationsStr();});
     c.add({"show","ip","nat","statistics"},"статистика NAT",[&r](Args&,Cli&){
         if(r.eng)r.nat.age(r.eng->now());
         return "Статических правил  "+std::to_string(r.nat.staticNat.size()+r.nat.forwards.size())+
                "\nДинамических записей  "+std::to_string(r.nat.table.size())+
+               " / "+std::to_string(r.nat.maxEntries)+"   Сеансов  "+std::to_string(r.nat.flowCount())+
+               "\nСоздано  "+std::to_string(r.nat.created)+"   Истекло  "+std::to_string(r.nat.expired)+
+               "\nФильтр PAT  "+r.nat.filterName(r.nat.filtering)+"   Отклонено  "+std::to_string(r.nat.rejected)+
+               "\nFIN или RST без сеанса  "+std::to_string(r.nat.orphaned)+
                "\nSNAT  "+std::to_string(r.nat.outgoing)+"   DNAT  "+std::to_string(r.nat.incoming)+
+               "\nHairpin NAT  "+(r.nat.hairpin?"включён":"выключен")+"   Пакетов  "+std::to_string(r.nat.reflected)+
                "\nИсчерпан пул  "+std::to_string(r.nat.exhausted)+"\n";
     });
     c.add({"clear","ip","nat","translation","*"},"очистить динамические записи NAT",[&r](Args&,Cli&)->std::string{

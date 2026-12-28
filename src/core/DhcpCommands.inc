@@ -1,3 +1,56 @@
+    c.add({"ip","address","dhcp"},"получать IPv4 и маршруты от провайдера",[&r](Args& a,Cli& cl)->std::string{
+        int i=cl.configIfIndex;
+        if(a.front()=="no"){
+            if(r.wan.count(i)){r.setIp(i,{},0);r.refreshRoutingLinks();}
+            return {};
+        }
+        if(!r.wanPort(i))return "% DHCP-клиенту нужен порт Ethernet в общей таблице или подынтерфейс с тегом VLAN.\n";
+        if(r.ifaces[i].helper.v)return "% Снимите ip helper-address на этом порту.\n";
+        if(r.ifaces[i].relayTrusted)return "% Снимите ip dhcp relay information trusted на порту клиента.\n";
+        if(!r.useDhcp(i))return invalid;
+        return {};
+    },true,onlyIf);
+    auto dhcpDistance=[&r](Args& a,Cli& cl)->std::string{
+        int i=cl.configIfIndex;
+        if(!r.wanPort(i))return invalid;
+        int d=a.front()=="no"?254:integer(a.back(),1,254);
+        if(d<=0)return invalid;
+        r.ifaces[i].leaseDistance=d;
+        if(auto it=r.wan.find(i);it!=r.wan.end()&&it->second.client.usable())
+            r.installLease(i,it->second.client.offered,it->second.client.prefixLen);
+        return {};
+    };
+    c.add({"ip","dhcp","client","default-router","distance","<AD>"},"дистанция путей DHCP от 1 до 254",dhcpDistance,true,onlyIf);
+    c.add({"ip","dhcp","client","default-router","distance"},"no возвращает дистанцию 254",dhcpDistance,true,onlyIf);
+    c.add({"show","dhcp","lease"},"аренды адресов на интерфейсах этого устройства",[&r](Args&,Cli&){return r.showLeases();});
+    for(auto verb:{"renew","release"})c.add({verb,"dhcp","<порт>"},
+        verb==std::string("renew")?"запросить адрес или продлить аренду":"вернуть полученный адрес провайдеру",
+        [&r](Args& a,Cli&)->std::string{
+            int i=portIndex(r,a.back());
+            if(!r.wan.count(i))return "% Выберите интерфейс с ip address dhcp.\n";
+            if(!r.leaseAction(i,a.front()=="renew"))return "% Нет связи. Проверьте кабель и состояние порта.\n";
+            return {};
+        },false,1<<int(Mode::PrivExec));
+    c.add({"option","121","hex","<данные>"},"маршруты RFC 3442 в шестнадцатеричном виде",[&r](Args& a,Cli& cl)->std::string{
+        if(!r.pools.count(cl.context))return invalid;
+        auto& p=r.pools.at(cl.context);
+        auto rows=DhcpRoute::unhex(a.back());
+        if(!rows)return "% Проверьте содержимое опции 121. Укажите до 64 маршрутов.\n";
+        p.routes=std::move(*rows);return {};
+    },false,onlyPool);
+    c.add({"option","121"},"удалить маршруты командой no option 121",[&r](Args& a,Cli& cl)->std::string{
+        if(a.front()!="no"||!r.pools.count(cl.context))return invalid;
+        r.pools.at(cl.context).routes.clear();return {};
+    },true,onlyPool);
+    c.add({"ip","dhcp","relay","information","option"},"добавлять номер порта и MAC в опцию 82 при пересылке DHCP",[&r](Args& a,Cli&)->std::string{
+        r.relayInformation=a.front()!="no";return {};
+    },true,configs);
+    c.add({"ip","dhcp","relay","information","trusted"},"принимать опцию 82 от коммутатора на этом порту",[&r](Args& a,Cli& cl)->std::string{
+        int i=cl.configIfIndex;
+        if(i<0||i>=int(r.ifaces.size())||r.ifaces[i].loopback)return invalid;
+        if(a.front()!="no"&&r.wan.count(i))return "% На этом порту уже работает клиент DHCP.\n";
+        r.ifaces[i].relayTrusted=a.front()!="no";return {};
+    },true,onlyIf);
     c.add({"ip","dhcp","pool","<имя>"},"настроить пул адресов",[&r](Args& a,Cli& cl)->std::string{
         if(a.front()=="no"){r.pools.erase(a.back());cl.mode=Mode::Config;return {};}
         if(r.pools.size()>=128&&!r.pools.count(a.back()))return invalid;
@@ -53,7 +106,9 @@
     c.add({"lease","<сутки>","<часы>","<минуты>"},"дни, часы и минуты",lease,false,onlyPool);
     c.add({"ip","helper-address","<адрес>"},"сервер для DHCP Relay",[&r](Args& a,Cli& cl)->std::string{
         auto ip=Ipv4::parse(a.back());if(!ip)return invalid;
+        if(a.front()!="no"&&r.ifaces[cl.configIfIndex].loopback)return "% Для DHCP Relay нужен порт со стороны клиентов.\n";
         if(a.front()!="no"&&!r.ifaces[cl.configIfIndex].vrf.empty())return "% Для DHCP Relay нужен интерфейс в общей таблице.\n";
+        if(a.front()!="no"&&r.wan.count(cl.configIfIndex))return "% На этом порту уже работает клиент DHCP.\n";
         r.ifaces[cl.configIfIndex].helper=a.front()=="no"?Ipv4():*ip;return {};
     },true,onlyIf);
     c.add({"show","ip","dhcp","binding"},"выданные адреса",[&r](Args&,Cli&){

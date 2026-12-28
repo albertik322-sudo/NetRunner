@@ -164,6 +164,28 @@ int main(int argc,char** argv){
     checkScript("addresses({services:{zone:'A 10.0.0.1 10.0.0.1\\nAAAA student.test 2001:db8::1'}}).length===0");
     checkScript("numberOf('10.2.256.4')===-1&&numberOf('10.02.1.4')===-1&&numberOf('10.2.3')===-1");
     checkScript("sharedFile(i=>({files:i===2?[{name:'plan.txt',size:5},{name:'my-map.txt',size:24}]:[{name:'my-map.txt',size:24}]}))==='my-map.txt'");
+    // Inspect the same live DUAL table that appears next to the lesson.
+    expect(b.example(43),"branch lab");
+    auto reserve=guide.call({43}).toVariant().toMap()["steps"].toList().last().toMap();
+    auto hint=[&](){return str(live.call({js.toScriptValue(reserve),43,jsSim}).toVariant().toMap(),"feedback");};
+    for(int id:{3,4,5,6})b.execute(id,"enable\nconf t\nno router eigrp "+QString::number(id==5?210:120)+
+            "\nrouter eigrp 345\nnetwork 10.43.0.0 0.0.255.255\nend");
+    b.advance(5*SEC);
+    expect(hint().contains("28416")&&hint().contains("28672")&&hint().contains("10.43.4.2"),"live spare "+hint());
+    expect(b.configure(11,{{"op","physical"},{"speedMbps",100},{"queueLimit",128},
+            {"berExponent",0},{"checkReach",false}}),"limit only the alternate route");
+    b.advance(7*SEC);
+    expect(hint().contains("Нет готового резерва")&&hint().contains("28672"),"live cost change "+hint());
+    expect(b.example(8),"cache feedback lab");
+    auto site=b.info(2)["services"].toMap();
+    site["http"]=true;site["op"]="services";
+    expect(b.configure(2,site),"enable HTTP");
+    Map step{{"action","web"},{"id",1},{"options",Map{{"url","lab.local"},{"check","web"}}}};
+    for(QString status:{"200","304"}){
+        b.browse(1,"lab.local");b.advance(SEC);
+        auto copy=live.call({js.toScriptValue(step),8,jsSim}).toVariant().toMap();
+        expect(str(b.webStatus(1),"status")==status&&str(copy,"feedback").contains(status),"HTTP feedback "+status+" "+str(copy,"feedback"));
+    }
     expect(stepsChecked>=190,"all course steps checked");
     if(!all.empty())std::cout<<QJsonDocument::fromVariant(all).toJson(QJsonDocument::Compact).toStdString()<<"\n";
     else std::cout<<stepsChecked<<" steps, "<<checks<<" course checks, "<<failures<<" failures\n";

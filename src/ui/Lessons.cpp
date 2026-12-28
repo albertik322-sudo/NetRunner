@@ -50,7 +50,28 @@ List builtins(){
                   {"code",code},{"level",level},{"hintPrice",level==1?0:level==2?2:4}};
         const auto previous=QCryptographicHash::hash(QJsonDocument::fromVariant(n.lesson).toJson(QJsonDocument::Compact),QCryptographicHash::Sha256);
         courseGoals(code,n.lesson);
-        list<<Map{{"name",title},{"description",n.lesson["goal"]},{"level",level},{"previous",previous.toHex()},{"doc",n.snapshot()}};
+        // Keep the exact pre-1.6 edition for migrating existing drafts.
+        QByteArray prior;
+        if(code==6||code==39||code==40){
+            prior=QCryptographicHash::hash(QJsonDocument::fromVariant(n.lesson).toJson(QJsonDocument::Compact),QCryptographicHash::Sha256).toHex();
+            auto rows=n.lesson["rules"].toList();
+            int idx=code==6?0:code==39?2:1;auto row=rows.at(idx).toMap();
+            if(code==6){
+                n.lesson["theory"]="Обмен DORA похож на выдачу ключа в гостинице. DISCOVER ищет стойку, OFFER предлагает свободный номер, REQUEST просит именно его, ACK подтверждает выдачу. ПК ещё проверит через ARP, не занял ли кто-то адрес вручную. До конца проверки у него нет рабочего IPv4.";
+                row["hint"]="На ПК1 выберите автоматическую настройку DHCP и нажмите «Запросить адрес». Дождитесь трёх проб ARP и надписи «Аренда получена». В журнале сравните четыре сообщения DHCP.";
+            }else if(code==39){
+                // Model a real PMTUD black hole. The original GRE profile alone now recovers.
+                n.get(5)->router()->ifaces.at(1).unreachables=false;
+                auto task=n.lesson;n.lesson={};task["starter"]=n.snapshot();n.lesson=task;
+                n.lesson["theory"]="Короткий ping помещается в туннель. Для больших сегментов каталога места не хватает, а R5 молчит. Сервер повторяет тот же размер. Сравните TCP SYN на входе и выходе R3, затем на R5 введите show ip traffic. Может ли R5 сообщить серверу об ограничении?";
+                row["hint"]="На R3 откройте «Протоколы» → VPN → Tunnel1 → «Изменить» → «Параметры». Включите ограничение TCP MSS. Другой путь — на R5 в режиме настройки интерфейса Gi0/1 введите ip unreachables. Сервер получит сообщение ICMP и уменьшит пакеты сам.";
+            }else{
+                n.lesson["theory"]="ПК принимает первое предложение. DHCP Snooping блокирует ответы с недоверенных портов, но уже полученный адрес остаётся у клиента. Освободите его, запросите новый и проверьте журнал защиты.";
+                row["hint"]="На ПК1 обновите IPv4 кнопкой «Запросить адрес». В терминале для смены сервера введите ipconfig /release, затем ipconfig /renew. Одна команда /renew продлевает текущую аренду.";
+            }
+            rows[idx]=row;n.lesson["rules"]=rows;
+        }
+        list<<Map{{"name",title},{"description",n.lesson["goal"]},{"level",level},{"previous",previous.toHex()},{"prior",prior},{"doc",n.snapshot()}};
     };
     auto ping=[](int a,int b){return rule("ping",a,QString::number(b),"Доставьте ping от узла "+QString::number(a)+" к узлу "+QString::number(b),"Проверьте оба направления. В терминале отправителя введите ping и IPv4 получателя.");};
     auto ip=[](int id,QString addr){return rule("inSubnet",id,"192.168.1.0/24","Выберите свободный адрес для ПК"+QString::number(id)+" из 192.168.1.0/24","Например, "+addr+" с префиксом 24. Адреса двух компьютеров должны различаться.");};
@@ -225,8 +246,17 @@ static List checkSnapshot(const Map& doc,int code,QString& error){
     bool tree=false;
     for(auto& [_,c]:trial.cables)if(trial.get(c.a)->sw()&&trial.get(c.b)->sw())tree=true;
     int warmup=tree?42:5;
+    // Probe only after a real lease and ARP conflict checking. Behind
+    // classic STP the 4+8+16 s retry may precede the forwarding state.
+    // Leave room for the next retry, backoff jitter and one DECLINE.
+    for(auto& [_,device]:trial.devices)if(auto h=device.host();h&&h->powered)
+        for(int i=0;i<h->adapterCount();++i)if(h->adapter(i).dhcpClientOn)
+            warmup=std::max(warmup,tree?85:24);
     for(auto& [_,device]:trial.devices)if(auto r=device.router()){
-        for(auto& [key,g]:r->standby)warmup=std::max(warmup,(tree?42:2)+g.hold*4+g.hello);
+        for(auto& [key,g]:r->standby){
+            int elections=int((4*g.lifetimeNs()+g.periodNs()+SEC-1)/SEC);
+            warmup=std::max(warmup,(tree?42:2)+elections);
+        }
     }
     if(!trial.engine.runUntil(warmup*SEC,300000)){error="Проверка превысила лимит событий. Проверьте петли и настройки.";return {};}
     std::set<std::tuple<uint32_t,uint32_t,int>> blocked;
@@ -285,6 +315,26 @@ static List checkSnapshot(const Map& doc,int code,QString& error){
         }
     }
     if(!trial.engine.runUntil(trial.engine.now()+6*SEC,300000)){error="Слишком много событий при проверке.";return {};}
+    // Wait for this PC's own Echo Reply or its actual timeout event.
+    // A cold ARP exchange on a long-haul circuit may itself take longer
+    // than a short failover probe. Do not warm caches or issue a retry.
+    auto confirmedEcho=[&](Network& lab,Host* sender,Host* target){
+        if(!sender||!target||!sender->powered||!target->powered||!sender->ip.v||
+           !target->ip.v||sender->ip==target->ip||!error.isEmpty())return false;
+        const auto ident=sender->nextIdent;
+        sender->ping(target->ip,1);
+        if(sender->nextIdent==ident)return false;
+        for(int budget=30000;budget>0;--budget){
+            if(!lab.engine.step())return false;
+            auto it=sender->pings.find(ident);
+            if(it==sender->pings.end())return false;
+            const auto& job=it->second;
+            if(job.received)return job.sent==1&&job.received==1&&job.dst==target->ip;
+            if(!job.running)return false;
+        }
+        error="Слишком много событий при проверке связи. Проверьте петли в сети.";
+        return false;
+    };
     // Look for a working pair in the student's own topology. No ID, order,
     // address range or particular access port is assumed. Probe real ICMP.
     auto lanBuild=[&](){
@@ -300,10 +350,8 @@ static List checkSnapshot(const Map& doc,int code,QString& error){
         for(auto& [sw,clients]:groups)for(size_t i=0;i<clients.size();++i)for(size_t j=0;j<i;++j){
             auto a=clients[i]->host(),b=clients[j]->host();
             if(a==b||a->ip==b->ip||a->prefixLen!=b->prefixLen||((a->ip.v^b->ip.v)&a->mask.v))continue;
-            int id=a->nextIdent;
-            a->ping(b->ip,1);
-            if(!trial.engine.runUntil(trial.engine.now()+SEC,30000))return false;
-            if(a->pings.count(id)&&a->pings.at(id).received>0)return true;
+            if(confirmedEcho(trial,a,b))return true;
+            if(!error.isEmpty())return false;
             if(++tries>=64)return false;
         }
         return false;
@@ -311,13 +359,13 @@ static List checkSnapshot(const Map& doc,int code,QString& error){
 #include "CheckEigrp.inc"
     auto gatewayFailover=[&](Device* source,Device* dest){
         if(!source||!source->host()||!dest||!dest->host()||!dest->host()->ip.v)return false;
-        int primary=0,backup=0,delay=0;
+        int primary=0,backup=0;
         auto gw=source->host()->gateway;if(!gw.v)return false;
         for(auto& [id,device]:trial.devices)if(auto r=device.router()){
             for(auto& [key,g]:r->standby)if(g.vip==gw){
                 if(g.state==hsrp::Active){
                     if(primary)return false;
-                    primary=id;delay=g.hold+2;
+                    primary=id;
                 }
                 if(g.state==hsrp::Standby)backup=id;
             }
@@ -327,14 +375,21 @@ static List checkSnapshot(const Map& doc,int code,QString& error){
         Network cut;
         if(!cut.restore(trial.snapshot())||!cut.engine.runUntil(warmup*SEC,300000))return false;
         auto pingWorks=[&](){
-            auto h=cut.get(source->id)->host();auto target=cut.get(dest->id)->host();
-            if(!h->ip.v||!target->ip.v||h->ip==target->ip||!target->powered||!h->powered)return false;
-            auto id=h->nextIdent;h->ping(target->ip,1);
-            return cut.engine.runUntil(cut.engine.now()+SEC,30000)&&h->pings.count(id)&&h->pings.at(id).received>0;
+            return confirmedEcho(cut,cut.get(source->id)->host(),cut.get(dest->id)->host());
         };
         if(!pingWorks())return false;
+        // The return LAN may have a different Hold interval. Wait through
+        // both actual expiry times, including in-flight Hello and its jitter.
+        auto targetGateway=cut.get(dest->id)->host()->gateway;
+        Ns delay=0;
+        for(auto& [_,device]:cut.devices)if(auto peer=device.router())
+            for(auto& [key,g]:peer->standby)if(g.vip==gw||g.vip==targetGateway){
+                auto lifetime=g.lifetimeNs();
+                delay=std::max(delay,lifetime+lifetime/20);
+                if(g.activeUntil>cut.engine.now())delay=std::max(delay,g.activeUntil-cut.engine.now());
+            }
         cut.get(primary)->power(false);cut.linksChanged(primary);
-        if(!cut.engine.runUntil(cut.engine.now()+delay*SEC,200000))return false;
+        if(!cut.engine.runUntil(cut.engine.now()+delay+2*SEC,200000))return false;
         if(!cut.get(backup)->router()->isOwnAddress(gw))return false;
         return pingWorks();
     };
@@ -347,8 +402,7 @@ static List checkSnapshot(const Map& doc,int code,QString& error){
             if(!left||!right||!left->portCfg[p].group||!left->selected(p)||!right->selected(q)||!p->up||!q->up)continue;
             if(++checked>8)return false;
             p->up=false;left->linksChanged();right->linksChanged();
-            auto host=source->host();int ident=host->nextIdent;host->ping(dest->host()->ip,1);
-            bool ok=trial.engine.runUntil(trial.engine.now()+500*MS,20000)&&host->pings.count(ident)&&host->pings.at(ident).received>0;
+            bool ok=confirmedEcho(trial,source->host(),dest->host());
             p->up=true;left->linksChanged();right->linksChanged();
             if(!ok||!trial.engine.runUntil(trial.engine.now()+3*SEC,30000))return false;
         }
@@ -373,7 +427,7 @@ static List checkSnapshot(const Map& doc,int code,QString& error){
                 for(auto& [_,other]:trial.devices)if(other.host()&&other.host()!=h&&other.host()->ip==h->ip)ok=false;
             }
             if(k=="gateway"&&h)ok=v==ipText(h->gateway);
-            if(k=="dhcp"&&h)ok=h->dhcpClientOn&&h->dhcpClient.state==DhcpClient::State::Bound;
+            if(k=="dhcp"&&h)ok=h->dhcpClientOn&&h->dhcpClient.usable();
             if(k=="dns"||k=="http")ok=responses[current];
             if((k=="ntp"||k=="syslog")&&h){
                 auto target=trial.get(v.toInt());
@@ -477,10 +531,12 @@ static List checkSnapshot(const Map& doc,int code,QString& error){
             }
             if(k=="hsrp"&&r&&p){
                 auto index=r->ifIndexOf(*p);
-                for(auto& [key,g]:r->standby)if(key.first==index&&g.vip==address(v)&&g.state==hsrp::Standby&&g.active.v&&!g.disagreement.v){
+                for(auto& [key,g]:r->standby)if(key.first==index&&g.vip==address(v)&&g.state==hsrp::Standby&&g.active.v&&!g.disagreement.v&&!g.mismatch.v){
                     for(auto& [_,other]:trial.devices)if(auto peer=other.router();peer&&peer!=r){
                         for(auto& [remote,group]:peer->standby)
-                            if(group.vip==g.vip&&remote.second==key.second&&group.state==hsrp::Active&&peer->ifaces[remote.first].ip==g.active)ok=true;
+                            if(group.vip==g.vip&&remote.second==key.second&&group.state==hsrp::Active&&
+                               peer->ifaces[remote.first].standbyVersion==r->ifaces[index].standbyVersion&&
+                               peer->ifaces[remote.first].ip==g.active)ok=true;
                     }
                 }
             }
@@ -532,6 +588,7 @@ static List checkSnapshot(const Map& doc,int code,QString& error){
                     qs(route.net.str())+"/"+QString::number(route.prefixLen())==v&&route.origin==(k=="eigrp"?'D':k=="rip"?'R':k=="ospf"?'O':'S')&&!route.connected;
             }
         }
+        if(!error.isEmpty())return {};
         results<<ok;
     }
     return results;

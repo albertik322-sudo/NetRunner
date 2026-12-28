@@ -24,11 +24,11 @@ Column {
         let t=kinds.indexOf(d.icmp||"")
         customType.value=t<0?d.icmp:""
         type.currentIndex=t<0?kinds.length:t
-        code.value=d.code||""
+        code.value=d.code||"";dscp.value=d.dscp||""
         fromPort.fill(d,"sport");toPort.fill(d,"dport")
         established.checked=!!d.established;logIt.checked=!!d.log
         order.value=d.sequence?String(d.sequence):""
-        details=!!(d.log||d.established||d.sportOp||d.code)
+        details=!!(d.log||d.established||d.sportOp||d.code||d.dscp)
         note.value=d.remark||""
     }
     function commit(){
@@ -37,7 +37,7 @@ Column {
         let v={action:"save",sequence:draft.sequence||0,before:draft.text||"",order:order.value,remark:isNote?note.value:"",
                source:source.value,destination:destination.value,permit:action.currentIndex===0,protocol:proto,
                dportOp:toPort.op,dport:toPort.first,dportEnd:toPort.last,sportOp:fromPort.op,sport:fromPort.first,sportEnd:fromPort.last,
-               established:established.checked,icmp:icmp,code:code.value,log:logIt.checked,otherwise:rest.visible&&rest.checked}
+               established:established.checked,dscp:dscp.value,icmp:icmp,code:code.value,log:logIt.checked,otherwise:rest.visible&&rest.checked}
         if(pane.change(v))pane.open(0)
     }
     RowLayout {
@@ -75,6 +75,7 @@ Column {
         PortCondition {id:fromPort;visible:form.transport;label:"Порт отправителя"}
         Check {id:established;width:parent.width;visible:form.proto==="tcp";text:"Только TCP с ACK или RST";help:"Так работает established в ACL. Оно проверяет флаг в сегменте и не хранит состояние соединения."}
         ConfigField {id:code;visible:type.visible&&type.currentIndex>0;label:"Код ICMP";placeholder:"Любой код";hint:"От 0 до 255. Например, код 3 у сообщения недоступности означает недоступный порт."}
+        ConfigField {id:dscp;visible:form.extended&&action.currentIndex!==2;label:"Метка DSCP";placeholder:"Любая";hint:"Сравнить метку пакета. Введите число от 0 до 63, EF для голоса, AF41 для видео или precedence 5 для всей группы 40–47."}
         Check {id:logIt;visible:action.currentIndex!==2;width:parent.width;text:"Отмечать в журнале";help:"Писать в CLI и на сервер Syslog, если он задан. Не чаще одного сообщения за пять секунд на правило."}
     }
     Btn {primary:true;objectName:"saveAclRule";width:parent.width;symbol:"check";text:form.draft.sequence?"Сохранить":"Добавить";onClicked:form.commit()}

@@ -55,7 +55,7 @@ Column {
         }
         let via=host+range(entry.sportOp,entry.sport,entry.sportEnd)+" → "+target+range(entry.dportOp,entry.dport,entry.dportEnd)
         let extra=({"echo":"Эхо-запрос","echo-reply":"Эхо-ответ","unreachable":"Адрес недоступен","time-exceeded":"Время истекло","redirect":"Перенаправление"})[entry.icmp]||entry.icmp
-        return via+(extra?"\n"+extra+(entry.code?"   ·   код "+entry.code:""):"")+(entry.established?"   ·   ACK или RST":"")
+        return via+(extra?"\n"+extra+(entry.code?"   ·   код "+entry.code:""):"")+(entry.established?"   ·   ACK или RST":"")+(entry.dscp?"   ·   "+(entry.dscp.startsWith("precedence ")?entry.dscp:"DSCP "+entry.dscp.toUpperCase()):"")
     }
     Component.onCompleted:{
         selected=panel.app.desiredAcl

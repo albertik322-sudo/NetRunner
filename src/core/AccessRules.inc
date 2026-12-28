@@ -60,6 +60,8 @@ inline std::string aclLine(const AclEntry& e,bool extended){
         if(e.established)o<<" established";
         if(e.icmpType>=0)o<<" "<<aclIcmp(e.icmpType);
         if(e.icmpCode>=0)o<<" "<<e.icmpCode;
+        if(e.dscp>=0)o<<" dscp "<<ds::name(e.dscp);
+        if(e.precedence>=0)o<<" precedence "<<e.precedence;
     }
     if(e.log)o<<" log";
     return o.str();
@@ -138,13 +140,22 @@ inline bool parseRule(Acl& acl,Args& a,size_t pos){
     if(!address(e.src,e.srcWild))return false;
     if(acl.extended&&(!port(e.srcPortOp,e.srcPort,e.srcPort2)||!address(e.dst,e.dstWild)||!port(e.dstPortOp,e.dstPort,e.dstPort2)))return false;
     if(e.proto==PROTO_TCP&&pos<a.size()&&lower(a[pos])=="established"){++pos;e.established=true;}
-    if(e.proto==PROTO_ICMP&&pos<a.size()&&lower(a[pos])!="log"){
+    auto qualifier=[&](){
+        if(pos>=a.size())return true;
+        auto s=lower(a[pos]);return s=="log"||s=="dscp"||s=="precedence";
+    };
+    if(e.proto==PROTO_ICMP&&!qualifier()){
         e.icmpType=aclIcmpNumber(take());
         if(e.icmpType<0)return false;
-        if(pos<a.size()&&lower(a[pos])!="log"){
+        if(!qualifier()){
             e.icmpCode=integer(take(),0,255);
             if(e.icmpCode<0)return false;
         }
+    }
+    if(acl.extended&&pos<a.size()){
+        auto name=lower(a[pos]);
+        if(name=="dscp"){++pos;e.dscp=ds::parse(take());if(e.dscp<0)return false;}
+        if(name=="precedence"){++pos;e.precedence=ds::precedence(take());if(e.precedence<0)return false;}
     }
     if(pos<a.size()&&lower(a[pos])=="log"){e.log=true;++pos;}
     return pos==a.size()&&acl.insert(e);

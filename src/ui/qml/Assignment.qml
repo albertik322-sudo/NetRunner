@@ -42,7 +42,7 @@ Column {
         if(!n.power)return "Питание выключено. Откройте корпус и включите устройство."
         let port=(n.ports||[]).find(p=>p.name===s.port)
         if(port&&!port.up)return s.port+" выключен. Включите порт и примените настройки."
-        if(port&&!port.used&&!port.sub)return s.port+" свободен. Проверьте подключение кабеля."
+        if(port&&!port.used&&!port.sub&&!port.loopback&&!port.gre)return s.port+" свободен. Проверьте подключение кабеля."
         if(s.type==="vlan"&&port)return "Сейчас на "+s.port+" "+(port.trunk?"Trunk":"VLAN "+port.vlan)+". Сравните с условием."
         if(s.type==="inSubnet")return "Проверьте сеть и префикс. Адрес должен быть свободным. Можно выбрать любой подходящий."
         if(s.type==="vlanGateway")return "Сверьте тег с VLAN порта компьютера, а адрес подынтерфейса с его шлюзом."

@@ -1,4 +1,6 @@
 #include "Cli.h"
+#include "Throughput.h"
+#include "Ospf6.h"
 #include <iostream>
 using namespace net;
 static int checks=0,failures=0;
@@ -217,7 +219,166 @@ static void throughNat(vpn::Kind kind) {
     EXPECT(!clear&&!raw);
     lab.e.cancel(&copy);
 }
+static void mtuScenario(vpn::Kind kind){
+    Lab lab;Host a,b;Router l,m,r;
+    l.tunnelKeys=r.tunnelKeys=std::make_shared<vpn::Keyring>();
+    lab.pc(a,"10.0.0.5","10.0.0.1");lab.pc(b,"10.0.3.5","10.0.3.1");
+    lab.router(l,"10.0.0.1","192.0.2.1");lab.router(m,"192.0.2.2","198.51.100.1");lab.router(r,"198.51.100.2","10.0.3.1");
+    lab.wire(a,0,l,0);lab.wire(l,1,m,0);lab.wire(m,1,r,0);lab.wire(r,1,b,0);
+    l.addStaticRoute(Ipv4(),0,m.ifaces[0].ip);r.addStaticRoute(Ipv4(),0,m.ifaces[1].ip);
+    a.wireStacks();b.wireStacks();
+    vpn::Config c;c.kind=kind;c.id=1;c.source=l.ifaces[1].ip;c.endpoint=r.ifaces[0].ip;
+    c.local={ip("10.0.0.0"),24};c.remote={ip("10.0.3.0"),24};c.mtu=1390;c.pair=42;
+    if(kind==vpn::Kind::Ipsec)c.listen=c.port=500;
+    auto d=c.mirror(2);EXPECT(l.setTunnel(c).empty());EXPECT(r.setTunnel(d).empty());
+    auto& t=l.tunnels.at(1);auto& s=t.state;
+    auto test=[&](int size,bool df,bool success){
+        auto id=a.nextIdent;a.ping(b.ip,1,size,df);
+        EXPECT(lab.e.runUntil(lab.e.now()+2*SEC,100000));
+        EXPECT(a.pings.at(id).received==int(success));return a.pings.at(id).reportedMtu;
+    };
+    bool wg=kind==vpn::Kind::WireGuard||kind==vpn::Kind::AwgModel;
+    uint64_t frames=0,broken=0,fragments=0;
+    lab.cables[2]->observe=[&](const FrameSight& s){
+        auto p=s.frame->data()+14;auto n=s.frame->size()-14;
+        if(rd16(p-2)!=ETH_IPV4)return;
+        auto h=Ipv4Hdr::parse(p,n);EXPECT(h);
+        if(!h)return;
+        EXPECT(h->totalLen<=m.ipMtu(1)||s.dir);
+        if(h->src==a.ip||h->dst==b.ip||h->src==b.ip||h->dst==a.ip)++broken;
+        if(ip4::fragmented(*h))++fragments;
+        ++frames;
+    };
+    EXPECT(test(32,false,true)==0);
+    if(wg)EXPECT(s.wirePadding==4);
+    EXPECT(test(1362,true,true)==0);EXPECT(test(1363,true,false)==1390);
+    EXPECT(s.dfDrops==1&&!s.innerFragments);
+    EXPECT(test(1363,false,true)==0);EXPECT(s.innerFragments==2&&b.fragments.completed==1);
+    EXPECT(test(9000,false,true)==0);
+    EXPECT(b.fragments.completed==2&&a.fragments.completed==2);
+    EXPECT(s.innerFragments==9&&!fragments&&!broken);
+    l.ifaces[1].ipMtu=1119;
+    auto ceiling=l.tunnelMtu(t);
+    EXPECT(ceiling==(kind==vpn::Kind::Ipsec?1116:1119)-c.overhead());
+    EXPECT(test(ceiling-28,true,true)==0);EXPECT(test(ceiling-27,true,false)==ceiling);
+    EXPECT(test(3401,false,true)==0&&s.innerFragments>9);
+    l.ifaces[1].ipMtu=1500;
+    m.ifaces[1].ipMtu=1012;
+    if(!wg){
+        EXPECT(test(1300,false,false)==0);
+        EXPECT(s.mtuUpdates==1&&l.tunnelOuterMtu(t)==1012&&l.tunnelMtu(t)==1012-c.overhead());
+        EXPECT(test(1300,true,false)==1012-c.overhead());
+        EXPECT(test(1300,false,true)==0&&!fragments);
+        m.ifaces[1].ipMtu=1500;
+        EXPECT(lab.e.runUntil(lab.e.now()+601*SEC,100000));
+        EXPECT(l.tunnelMtu(t)==1390);
+        EXPECT(test(1300,true,true)==0);
+    }else{
+        EXPECT(test(1300,false,true)==0&&fragments>=2&&r.fragments.completed>0);
+    }
+    m.ifaces[1].ipMtu=1500;
+    r.tunnels.at(2).cfg.mtu=1030;
+    auto reverse=r.tunnels.at(2).state.innerFragments;
+    EXPECT(test(1300,true,true)==0);
+    EXPECT(r.tunnels.at(2).state.innerFragments==reverse+2);
+    EXPECT(!broken&&frames>8);
+}
+static void marking(vpn::Kind kind,bool nat,int outer=-1){
+    Lab lab;Host a,b;Router l,m,r;
+    l.tunnelKeys=r.tunnelKeys=std::make_shared<vpn::Keyring>();
+    lab.pc(a,"10.0.0.5","10.0.0.1");lab.pc(b,"10.0.3.5","10.0.3.1");
+    lab.router(l,"10.0.0.1","192.0.2.1");lab.router(m,"192.0.2.2","198.51.100.1");lab.router(r,"198.51.100.2","10.0.3.1");
+    lab.wire(a,0,l,0);lab.wire(l,1,m,0);lab.wire(m,1,r,0);lab.wire(r,1,b,0);
+    l.addStaticRoute(Ipv4(),0,m.ifaces[0].ip);
+    r.addStaticRoute(Ipv4(),0,m.ifaces[1].ip);
+    if(nat){
+        m.natInside.insert(0);m.natOutside.insert(1);m.nat.insideGlobal=m.ifaces[1].ip;
+    }
+    a.wireStacks();b.wireStacks();
+    vpn::Config c;c.kind=kind;c.id=1;c.source=l.ifaces[1].ip;c.endpoint=r.ifaces[0].ip;
+    c.local={ip("10.0.0.0"),24};c.remote={ip("10.0.3.0"),24};c.mtu=1390;c.pair=42;
+    c.dscp=outer;
+    if(nat)c.publicIp=m.ifaces[1].ip;
+    if(kind==vpn::Kind::Ipsec)c.listen=c.port=500;
+    auto d=c.mirror(2);EXPECT(l.setTunnel(c).empty());EXPECT(r.setTunnel(d).empty());
+    auto& t=l.tunnels.at(1);auto& u=r.tunnels.at(2);
+    // Data before the first handshake. A service packet must never borrow
+    // the mark of a queued datagram. Vary all six DSCP bits independently.
+    std::vector<uint8_t> in,out;
+    lab.cables[2]->observe=[&](const FrameSight& s){
+        auto ip=s.frame->data()+14;
+        if(!s.dir&&rd16(ip-2)==ETH_IPV4){
+            auto h=Ipv4Hdr::parse(ip,s.frame->size()-14);
+            EXPECT(h.has_value());if(!h)return;
+            bool body=h->proto==47||h->proto==50||
+                (kind==vpn::Kind::Ipsec&&h->proto==17&&rd16(ip+22)==4500&&h->totalLen>=36&&rd32(ip+28));
+            if(!body)EXPECT(!(h->tos>>2));
+            if(c.diffserv()?body:h->tos!=0)out.push_back(h->tos);
+        }
+    };
+    lab.cables[3]->observe=[&](const FrameSight& s){
+        auto ip=s.frame->data()+14;
+        if(!s.dir&&rd16(ip-2)==ETH_IPV4){
+            auto h=Ipv4Hdr::parse(ip,s.frame->size()-14);
+            EXPECT(h&&h->src==a.ip&&h->dst==b.ip);
+            if(h)in.push_back(h->tos);
+        }
+    };
+    EXPECT(b.udp.bind(3137,b.ip));
+    auto make=[&](int i){
+        auto pl=Router::udpPacket(a.ip,b.ip,25314,3137,{uint8_t(i),12,33});
+        Router::Bytes all(20);all.insert(all.end(),pl.begin(),pl.end());
+        Ipv4Hdr h;h.src=a.ip;h.dst=b.ip;h.proto=17;h.tos=uint8_t((46-i*9)*4+i);h.id=uint16_t(i+1);
+        h.totalLen=uint16_t(all.size());h.write(all.data());return all;
+    };
+    for(int i:{2,0,1,3})l.tunnelSend(t,make(i));
+    EXPECT(lab.e.runUntil(lab.e.now()+SEC,100000));
+    EXPECT(t.state.ecnOuter==3&&t.state.pendingDs.empty()&&u.state.ipReceived==4);
+    if(!c.diffserv())EXPECT(out==std::vector<uint8_t>({2,1,3}));
+    else if(outer==-1)EXPECT(out==std::vector<uint8_t>({114,184,149,79}));
+    else EXPECT(out==std::vector<uint8_t>({uint8_t(outer*4+2),uint8_t(outer*4),uint8_t(outer*4+1),uint8_t(outer*4+3)}));
+    EXPECT(in==std::vector<uint8_t>({114,184,149,79}));
+    auto invalid=make(0);
+    r.tunnelDeliver(u,invalid.data(),invalid.size(),ecn::Ce);
+    EXPECT(u.state.ecnRejected==1&&u.state.ipReceived==4);
+    lab.cables[2]->observe={};lab.cables[3]->observe={};
+    // RED on the provider link can signal congestion to the TCP sender
+    // inside the tunnel, independently of encryption and NAT.
+    auto& profile=lab.cables[2]->profile;
+    profile.speedMbps=10;profile.queueLimit=96;profile.queuePolicy=phy::RedEcn;
+    StreamHub left(a),right(b);
+    perf::Meter tx(left,a.udp),rx(right,b.udp);
+    perf::Config options;options.bytes=512u<<10;
+    EXPECT(rx.listen(true)&&tx.start(b.ip,options));
+    EXPECT(lab.e.runUntil(lab.e.now()+5*SEC,500000));
+    EXPECT(tx.state==perf::Meter::Complete&&tx.received().bytes==options.bytes);
+    EXPECT(tx.sent().ecn&&tx.sent().reductions>0&&tx.received().marks>0);
+    EXPECT(tx.received().marks==u.state.ecnRelayed&&u.state.ecnRelayed==m.ports[1]->ceMarks);
+    EXPECT(!t.state.ecnRejected&&u.state.ecnRejected==1);
+    std::cout<<vpn::type(kind)<<(nat?" PAT ":" native ")<<tx.received().mbps()<<" Mbps, CE "
+             <<tx.received().marks<<", cwnd reductions "<<tx.sent().reductions<<"\n";
+}
+static void table(){
+    // RFC 6040 Figure 4, columns Not-ECT, ECT(1), ECT(0), CE in wire order.
+    int result[][4]={{0,0,0,-1},{1,1,1,3},{2,1,2,3},{3,3,3,3}};
+    for(unsigned i=0;i<256;++i)for(unsigned j=0;j<4;++j){
+        auto ds=uint8_t(i);int want=result[i&3][j];
+        auto ok=ecn::decapsulate(ds,ecn::Code(j));
+        EXPECT(ok==(want>=0)&&(!ok||ds==uint8_t((i&252)|want)));
+    }
+}
+#include "GreWire.inc"
 int main(){
+    for(auto k:{'S','O','D','B','R'})greRouting(k);
+    greLiveness();greProtection();greCli();greTrafficClass();greV6(false);greV6(true);
+    table();marking(vpn::Kind::Gre,false);marking(vpn::Kind::Gre,false,0);marking(vpn::Kind::Gre,false,46);
+    if(vpn::wireAvailable){
+        marking(vpn::Kind::Ipsec,true,0);marking(vpn::Kind::Ipsec,false,34);
+        for(auto kind:{vpn::Kind::WireGuard,vpn::Kind::AwgModel,vpn::Kind::Ipsec})marking(kind,false);
+        for(auto kind:{vpn::Kind::WireGuard,vpn::Kind::Ipsec})marking(kind,true);
+    }
+    mtuScenario(vpn::Kind::Gre);
+    if(vpn::wireAvailable)for(auto k:{vpn::Kind::WireGuard,vpn::Kind::AwgModel,vpn::Kind::Ipsec})mtuScenario(k);
     tunnels(vpn::Kind::Gre);
     if(vpn::wireAvailable){tunnels(vpn::Kind::WireGuard);tunnels(vpn::Kind::AwgModel);tunnels(vpn::Kind::Ipsec);
         throughNat(vpn::Kind::Ipsec);throughNat(vpn::Kind::WireGuard);}

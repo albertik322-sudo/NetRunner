@@ -2,7 +2,10 @@
 struct OspfEditor {
     Router& r;
     void settings(Map& out)const{
-        List stubs,ranges;
+        List stubs,ranges;Map nssa;
+        for(auto& [area,cfg]:r.nssaAreas)nssa[QString::number(area)]=
+            Map{{"noSummary",cfg.noSummary},{"defaultRoute",cfg.defaultRoute},{"always",cfg.always}};
+        out["nssa"]=nssa;
         for(auto area:r.stubAreas)stubs<<QString::number(area);
         for(auto& [key,visible]:r.ospfRanges){
             auto [area,prefix]=key;
@@ -20,7 +23,8 @@ struct OspfEditor {
             QStringList history;
             for(auto& item:nb.history)history<<qs(Router::ospfStateName(item.second));
             peers<<Map{{"port",qs(r.ports.at(key.first)->name)},{"ip",ipText(nb.address)},{"state",qs(Router::ospfStateName(nb.state))},
-                {"note",qs(Ipv4(key.second).str())+"   ·   "+role},{"role",role},{"priority",nb.priority},
+                {"note",qs(Ipv4(key.second).str())+"   ·   "+role+
+                   (nb.peerMtu&&nb.peerMtu!=r.ipMtu(key.first)?"   ·   MTU "+QString::number(r.ipMtu(key.first))+" / "+QString::number(nb.peerMtu):QString())},{"role",role},{"priority",nb.priority},
                 {"hold",std::max(0,in.deadInterval-int((now-nb.seen)/SEC))},{"dead",in.deadInterval},
                 {"requests",int(nb.requests.size())},{"pending",int(nb.pending.size())},{"history",history.join(" → ")}};
         }
@@ -34,26 +38,48 @@ struct OspfEditor {
                 {"wait",line.waiting&&r.eng&&line.waitUntil>r.eng->now()?int((line.waitUntil-r.eng->now()+SEC-1)/SEC):0}};
         }
         out["interfaces"]=interfaces;
+        List translators;
+        for(auto& [area,t]:r.translators){
+            if(!r.nssaAreas.count(area))continue;
+            auto remain=r.eng&&t.holdUntil>r.eng->now()?(t.holdUntil-r.eng->now()+SEC-1)/SEC:0;
+            translators<<Map{{"area",QString::number(area)},{"active",t.translating},{"winner",qs(Ipv4(t.winner).str())},
+                {"always",r.nssaAreas.at(area).always},{"seconds",int(remain)}};
+        }
+        out["translators"]=translators;
         out["lsa"]=int(r.database.size());out["spf"]=qint64(r.ospfStats.spf);
         out["retries"]=qint64(r.ospfStats.retries);out["neighborsTotal"]=int(r.neighbors.size());
         out["lastSpf"]=double(r.ospfStats.lastSpf)/SEC;
     }
-    Map database()const{
-        List records;int total=0;
+    Map database(int filter=0,int page=0,std::optional<uint32_t> area={})const{
+        constexpr int perPage=96;
+        int matched=0;
+        auto accepts=[&](auto& key){return (!filter||std::get<1>(key)==filter)&&(!area||std::get<0>(key)==*area);};
+        std::set<uint32_t> ids;
+        for(auto& [key,l]:r.database){ids.insert(std::get<0>(key));if(accepts(key))++matched;}
+        if(area)ids.insert(*area);
+        QStringList areas;for(auto id:ids)areas<<QString::number(id);
+        page=std::clamp(page,0,std::max(0,(matched-1)/perPage));
+        List records;int seen=0;
         for(auto& [key,l]:r.database){
-            ++total;if(records.size()>=96)continue;
+            if(!accepts(key))continue;
+            if(seen++<page*perPage)continue;
+            if(records.size()>=perPage)break;
             auto [a,type,src,id]=key;auto p=l.raw.data();
             QString detail;
             if(type==1){
                 detail="Связей  "+QString::number(rd16(p+22));
                 if(p[20]&1)detail+="   ·   ABR";
                 if(p[20]&2)detail+="   ·   ASBR";
+                if(p[20]&16)detail+="   ·   Nt";
             }else if(type==2)detail="Узлов  "+QString::number((l.raw.size()-24)/4);
             else{
                 auto mask=rd32(p+20);
                 if(type!=4)detail=qs(Ipv4(id&mask).str())+"/"+QString::number(maskLength(Ipv4(mask)))+"   ·   ";
                 if(type==5)detail+=p[24]&128?"E2   ":"E1   ";
+                if(type==7)detail+=p[24]&128?"N2   ":"N1   ";
                 detail+="Метрика  "+QString::number(rd32(p+24)&0xffffff);
+                if(type==7)detail+=(p[2]&8)?"   ·   P=1":"   ·   P=0";
+                if((type==5||type==7)&&rd32(p+28))detail+="\nЧерез  "+qs(Ipv4(rd32(p+28)).str());
             }
             records<<Map{{"number",type},{"type",qs(Router::ospfLsaName(type))},{"area",QString::number(a)},{"source",ipText(Ipv4(src))},
                 {"mine",src==r.rid()},{"id",qs(Ipv4(id).str())},{"age",r.ospfAge(l)},{"detail",detail},
@@ -61,7 +87,8 @@ struct OspfEditor {
         }
         auto& st=r.ospfStats;List sent;
         for(int i=1;i<=5;++i)sent<<qint64(st.sent[i]);
-        Map result{{"records",records},{"total",total},{"sent",sent},{"received",qint64(st.received)}};
+        Map result{{"records",records},{"total",int(r.database.size())},{"matched",matched},{"page",page},{"areas",areas},
+                   {"pages",std::max(1,(matched+perPage-1)/perPage)},{"sent",sent},{"received",qint64(st.received)}};
         overview(result);return result;
     }
     QString change(const Map& v){

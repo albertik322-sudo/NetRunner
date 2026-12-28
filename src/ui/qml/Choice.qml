@@ -3,6 +3,7 @@ import QtQuick.Controls
 ComboBox {
     id: c
     property string help:""
+    property real listWidth:width
     onActivated:{incident.control(c,"choice");uiAudio.play("select")}
     hoverEnabled:true
     Accessible.description:help
@@ -15,12 +16,12 @@ ComboBox {
     contentItem: Txt {text: c.displayText;font.pixelSize: 13;elide: Text.ElideRight}
     background: Rectangle {radius: 5;border.color: c.visualFocus ? Theme.accent : Theme.edge;color: c.hovered ? Theme.hover : Theme.desk}
     delegate: ItemDelegate {
-        width: c.width; height: 34
+        width: c.listWidth-6; height: 34
         contentItem: Txt {text:c.textAt(index);font.pixelSize: 13;elide: Text.ElideRight}
         background: Rectangle {color: parent.hovered || c.highlightedIndex===index ? Theme.hover : Theme.paper}
     }
     popup: Popup {
-        y: c.height+3; width: c.width; padding: 3
+        x: c.width-c.listWidth; y: c.height+3; width: c.listWidth; padding: 3
         implicitHeight: Math.min(contentItem.implicitHeight+6,270)
         margins: 8
         contentItem: ListView {clip: true;implicitHeight: contentHeight; model: c.popup.visible ? c.delegateModel : null;currentIndex: c.highlightedIndex;ScrollIndicator.vertical: ScrollIndicator {}}

@@ -4,6 +4,33 @@ Canvas {
     required property var graph
     property var theme:Theme.dark
     property int sizePx:Math.min(11,Math.max(3,graph.zoom*32))
+    // Build world coordinates only when a cable, node or theme changes.
+    // Panning a campus redraws the cached geometry without rebuilding a
+    // 2,000-entry position table and walking the cables three times.
+    readonly property var scene:{
+        if(!visible)return null
+        const coords={},groups={},selected={},normal=[],down=[],byId={}
+        const offsets=graph.offsets
+        for(let id of graph.app.selection)selected[id]=true
+        for(let n of graph.points){
+            let p=offsets[n.id]||n
+            coords[n.id]=p
+            let ink=String(selected[n.id]?Theme.accent:n.power?Theme.device(n.type):Theme.red)
+            let key=ink+(Theme.routing(n.type)||n.type==="switch"?"a":"b")
+            if(!groups[key])groups[key]={ink:ink,wide:key.endsWith("a"),xy:[]}
+            groups[key].xy.push(p.x,p.y)
+        }
+        for(let c of graph.wires){
+            let a=coords[c.a],b=coords[c.b]
+            if(!a||!b)continue
+            let edge=[a.x,a.y,b.x,b.y]
+            byId[c.id]=edge
+            let lines=c.left==="down"?down:normal
+            lines.push(a.x,a.y,b.x,b.y)
+        }
+        return {normal:normal,down:down,edges:byId,items:Object.values(groups)}
+    }
+    onSceneChanged:if(visible)requestPaint()
     onVisibleChanged:if(visible)requestPaint()
     onThemeChanged:if(visible)requestPaint()
     Connections {
@@ -11,12 +38,8 @@ Canvas {
         function onPanXChanged(){if(layer.visible)layer.requestPaint()}
         function onPanYChanged(){if(layer.visible)layer.requestPaint()}
         function onZoomChanged(){if(layer.visible)layer.requestPaint()}
-        function onWiresChanged(){if(layer.visible)layer.requestPaint()}
-        function onPointsChanged(){if(layer.visible)layer.requestPaint()}
         function onActiveChanged(){if(layer.visible)layer.requestPaint()}
-        function onOffsetsChanged(){if(layer.visible)layer.requestPaint()}
     }
-    Connections {target:layer.graph.app; function onSelectionChanged(){if(layer.visible)layer.requestPaint()}}
     function nearest(x,y){
         let near=null,dist=100
         for(let d of graph.points){
@@ -28,29 +51,29 @@ Canvas {
     onPaint:{
         if(!visible)return
         let ctx=getContext("2d");ctx.reset()
-        let nodes=graph.points,links=graph.wires,z=graph.zoom,left=graph.panX,top=graph.panY
-        let size=sizePx,loc={},chosen={},offsets=graph.offsets
-        for(let id of graph.app.selection)chosen[id]=true
-        for(let n of nodes){let a=offsets[n.id]||n;loc[n.id]=[left+z*a.x,top+z*a.y]}
-        let background=Theme.dark?"#667887":"#a1b3c2"
-        for(let pass=0;pass<3;pass++){
-            ctx.beginPath();ctx.strokeStyle=pass===0?background:pass===1?Theme.red:Theme.green;ctx.lineWidth=pass===2?3:1
-            for(let c of links){
-                if((c.id===graph.active.wire?2:c.left==="down"?1:0)!==pass)continue
-                let a=loc[c.a],b=loc[c.b]
-                if(!a||!b)continue
-                ctx.moveTo(a[0],a[1]);ctx.lineTo(b[0],b[1])
+        let view=scene
+        if(!view)return
+        const z=graph.zoom,left=graph.panX,top=graph.panY,sz=sizePx
+        function stroke(xy,ink,weight){
+            if(!xy||!xy.length)return
+            ctx.beginPath();ctx.strokeStyle=ink;ctx.lineWidth=weight
+            for(let i=0;i<xy.length;i+=4){
+                ctx.moveTo(left+z*xy[i],top+z*xy[i+1])
+                ctx.lineTo(left+z*xy[i+2],top+z*xy[i+3])
             }
             ctx.stroke()
         }
-        let colors={}
-        for(let n of nodes){
-            let a=loc[n.id],x=a[0],y=a[1]
-            if(x< -size||y< -size||x>width+size||y>height+size)continue
-            if(!colors[n.type])colors[n.type]=String(Theme.device(n.type))
-            ctx.fillStyle=chosen[n.id]?Theme.accent:n.power?colors[n.type]:Theme.red
-            let w=(Theme.routing(n.type)||n.type==="switch"?1.55:1)*size
-            ctx.fillRect(x-w/2,y-w/2,w,w)
+        stroke(view.normal,Theme.dark?"#667887":"#a1b3c2",1)
+        stroke(view.down,Theme.red,1)
+        stroke(view.edges[graph.active.wire],Theme.green,3)
+        const right=width+sz,bottom=height+sz
+        for(let g of view.items){
+            const xy=g.xy,w=g.wide?1.55*sz:sz
+            ctx.fillStyle=g.ink
+            for(let i=0;i<xy.length;i+=2){
+                const x=left+z*xy[i],y=top+z*xy[i+1]
+                if(x>=-sz&&y>=-sz&&x<=right&&y<=bottom)ctx.fillRect(x-w/2,y-w/2,w,w)
+            }
         }
     }
     Rectangle {

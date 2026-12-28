@@ -6,6 +6,8 @@
 // таймеры hello 2с / max age 20с / forward delay 15с.
 // Семантика проверена по jfnetworker stp.rs/stp98.rs (MIT).
 #pragma once
+#include <sstream>
+#include <tuple>
 #include "Node.h"
 #include "L2Control.h"
 #include "Dhcp.h"
@@ -36,6 +38,8 @@ struct StpBpdu {
     uint8_t type = 0;            // 0x00 config, 0x80 TCN
     bool tcAck = false;
     bool tc = false;
+    bool proposal=false,agreement=false,learn=false,forward=false;
+    uint8_t role=0; // 802.1w alternate/backup 1, root 2, designated 3
     uint64_t rootId = 0;         // priority(16) + mac(48)
     uint32_t rootPathCost = 0;
     uint64_t bridgeId = 0;
@@ -51,6 +55,7 @@ struct StpBpdu {
         out[2] = version;
         out[3] = type;
         out[4] = (tcAck ? 0x80 : 0) | (tc ? 0x01 : 0);
+        if(version==2)out[4]|=(proposal?2:0)|((role&3)<<2)|(learn?16:0)|(forward?32:0)|(agreement?64:0);
         // rootId и bridgeId: priority big-endian + mac
         for (int i = 0; i < 8; i++) out[5 + i] = uint8_t(rootId >> (56 - 8 * i));
         wr32(&out[13], rootPathCost);
@@ -69,6 +74,10 @@ struct StpBpdu {
         b.type = p[3];
         b.tcAck = p[4] & 0x80;
         b.tc = p[4] & 0x01;
+        if(b.version==2){
+            b.proposal=p[4]&2;b.role=(p[4]>>2)&3;
+            b.learn=p[4]&16;b.forward=p[4]&32;b.agreement=p[4]&64;
+        }
         for (int i = 0; i < 8; i++) b.rootId = (b.rootId << 8) | p[5 + i];
         b.rootPathCost = rd32(p + 13);
         for (int i = 0; i < 8; i++) b.bridgeId = (b.bridgeId << 8) | p[17 + i];
@@ -89,7 +98,35 @@ struct VlanInfo {
     std::string name;
 };
 
-class SwitchL2 : public Node {
+// Instance zero denotes a common tree. In PVST+ the primary instance
+// covers VLAN 1 and the other VLANs own independent state and timers.
+struct TreeInstance {
+    struct TreePort {
+        bool legacy=false,proposed=false,agreed=false,received=false;
+        uint64_t proposalRoot=0;
+        uint32_t proposalCost=0;
+        Ns holdStart=0;
+        unsigned sent=0;
+    };
+    uint16_t vid=0;
+    uint64_t rootId=0,topologyCount=0,localId=0;
+    std::map<uint64_t,Ns> retired;
+    uint32_t rootPathCost=0;
+    Port* rootPort=nullptr;
+    Ns lastTopology=0,changedUntil=0,helloDue=0;
+    bool notify=false,tcnPending=false;
+    std::map<Port*,TreePort> tree;
+    std::map<Port*,StpPortState> stpState;
+    std::map<Port*,StpBpdu> bestBpdu;
+    std::map<Port*,Ns> bpduAge,stateSince;
+    explicit TreeInstance(uint16_t vlan=0):vid(vlan){}
+    void forget(Port* p){
+        bestBpdu.erase(p);bpduAge.erase(p);tree.erase(p);stateSince.erase(p);
+        stpState[p]=StpPortState::Disabled;
+    }
+};
+
+class SwitchL2 : public Node, public TreeInstance {
 public:
     Engine* eng = nullptr;
 
@@ -108,9 +145,11 @@ public:
         std::set<Mac> learned;
         unsigned violations=0;
         uint16_t voice=0,group=0;
-        uint32_t stormPps=0;
+        uint32_t stormPps=0,dhcpPps=0;
+        int daiPps=-1; // interface default, 0 means no limit
         bool dhcpTrusted=false,arpTrusted=false,sourceGuard=false;
-        bool nonegotiate=false;
+        bool nonegotiate=false,lacpFast=false;
+        uint16_t lacpPriority=32768;
         std::string dynamic,channelMode;
         std::set<uint16_t> trunkAllowed;        // пусто = все
     };
@@ -123,40 +162,40 @@ public:
 
     // ---------- STP ----------
     bool stpEnabled = true;
-    bool rapid = false;
+    bool rapid=false,perVlan=false;
+    std::map<uint16_t,uint16_t> priorities;
+    std::map<Port*,std::map<uint16_t,uint32_t>> treeCosts;
+    std::map<uint16_t,TreeInstance> extraTrees;
+    std::map<std::pair<Port*,uint16_t>,Ns> inconsistencies;
     bool edge(Port* p) const {
         return carrier(*p) && p->link->end[1-p->linkEnd]->owner->kind!=Kind::Switch;
     }
+    void carrierChange() override {linksChanged();}
     void linksChanged() {
         controlLinksChanged();
         if(!bindings.empty()||!requests.empty())expireBindings();
         for(auto& pp:ports){
             auto p=pp.get();
             if(!carrier(*p)) {
-                bestBpdu.erase(p); stpState[p]=StpPortState::Disabled;
+                forgetAll(p);
             }
         }
         macTable.clear();
         recompute();
     }
     uint16_t bridgePriority = 32768;
-    std::map<Port*, uint32_t> portCost;         // по умолчанию из скорости
-    // состояние автомата
-    uint64_t rootId = 0;                        // текущий известный корень
-    uint32_t rootPathCost = 0;
-    Port* rootPort = nullptr;
-    std::map<Port*, StpPortState> stpState;
-    std::map<Port*, StpBpdu> bestBpdu;          // лучший BPDU на порту
-    std::map<Port*, Ns> bpduAge;                // когда получен
-    std::map<Port*, Ns> stateSince;             // для listening->learning->forwarding
-    uint32_t stpEpoch = 0;
-    uint32_t tcEpoch = 0;
-    Ns changedUntil=0;
-    void topologyChanged(){
-        macTable.clear();
-        if(eng)changedUntil=eng->now()+Ns(2*helloTimeS)*SEC;
+    // IEEE short path costs use operational speed, including negotiation.
+    uint32_t portCost(Port* p,uint16_t vlan=0)const {
+        auto cfg=treeCosts.find(p);
+        if(cfg!=treeCosts.end()){
+            auto cost=cfg->second.find(vlan);
+            if(cost==cfg->second.end())cost=cfg->second.find(0);
+            if(cost!=cfg->second.end())return cost->second;
+        }
+        auto speed=aggregateRate(p)/1'000'000;
+        return speed>=20000?1:speed>=10000?2:speed>=2000?3:speed>=1000?4:speed>=700?5:
+            speed>=600?6:speed>=500?7:speed>=400?8:speed>=300?9:speed>=200?12:speed>=100?19:100;
     }
-
     uint16_t helloTimeS = 2, maxAgeS = 20, forwardDelayS = 15;
 
     std::function<void(const std::string&)> log;
@@ -171,20 +210,20 @@ public:
         portCfg[p] = {};
         members[p] = {};
         stpState[p] = StpPortState::Disabled;
-        // стоимость порта по 802.1D: 19 для 100Мбит, 4 для 1Гбит, 2 для 10Гбит
-        if (speed >= 10'000'000'000ull) portCost[p] = 2;
-        else if (speed >= 1'000'000'000ull) portCost[p] = 4;
-        else if (speed >= 100'000'000ull) portCost[p] = 19;
-        else portCost[p] = 100;
         return p;
     }
 
-    uint64_t bridgeId() const {
+    uint16_t priorityFor(uint16_t vlan)const{
+        auto it=priorities.find(vlan);
+        return it==priorities.end()?bridgePriority:it->second;
+    }
+    uint64_t bridgeId()const{return bridgeId(vid);}
+    uint64_t bridgeId(uint16_t vlan) const {
         // priority + системный MAC (младший MAC коммутатора)
         uint64_t mac48 = 0;
         if (!ports.empty())
             for (int i = 0; i < 6; i++) mac48 = (mac48 << 8) | ports[0]->mac.b[i];
-        return (uint64_t(bridgePriority) << 48) | mac48;
+        return (uint64_t(priorityFor(vlan)|vlan) << 48) | mac48;
     }
 
     static uint64_t macKey(uint16_t vlan, Mac mac) {
@@ -195,10 +234,15 @@ public:
 
 #include "Inspection.inc"
 #include "Aggregation.inc"
+#include "TreeInstances.inc"
+#include "TreeControl.inc"
     bool clockActive=false;
     void boot(Engine& e) override {
         eng = &e;
         clockActive=false;
+        resetTrees();++tcEpoch;
+        for(auto& [p,_]:faults)p->up=true;
+        faults.clear();dhcpMeter.clear();arpMeter.clear();
         expireBindings(true);
         members.clear();pendingVtp.clear();vtpPorts.clear();nextVtp=0;
         for(auto& pp:ports){members[pp.get()]={};stpState[pp.get()]=StpPortState::Disabled;}
@@ -207,176 +251,10 @@ public:
             if(hasBundles||!vtpDomain.empty())scheduleStateMachine();
             return;
         }
-        rootId = bridgeId(); // изначально считаем себя корнем — как в жизни
-        for (auto& pp : ports) {
-            if (carrier(*pp) && logical(pp.get())==pp.get()) {
-                stpState[pp.get()] = (edge(pp.get())||portCfg[pp.get()].portfast) ? StpPortState::Forwarding : StpPortState::Listening;
-                stateSince[pp.get()] = e.now();
-            }
-        }
+        rootId=bridgeId();
         recompute();
         scheduleHello();
         scheduleStateMachine();
-    }
-
-    // ---------- периодические процессы STP ----------
-    void scheduleHello() {
-        if (!eng) return;
-        uint32_t ep = ++stpEpoch;
-        eng->scheduleEpochFor(this, helloTimeS * SEC, &stpEpoch, ep, [this]() {
-            if (stpEnabled && rootId == bridgeId()) {
-                // корень шлёт hello из всех designated портов — мы корень, шлём везде
-                for (auto& pp : ports)
-                    if (pp->up && pp->link) sendBpdu(pp.get());
-            } else if (stpEnabled) {
-                // не корень: ретранслируем hello в designated порты
-                for (auto& pp : ports)
-                    if (pp->up && pp->link && isDesignated(pp.get())) sendBpdu(pp.get());
-            }
-            scheduleHello();
-        });
-    }
-
-    void scheduleStateMachine() {
-        if (!eng) return;
-        clockActive=true;
-        uint32_t ep = ++tcEpoch;
-        eng->scheduleEpochFor(this, 1 * SEC, &tcEpoch, ep, [this]() {
-            stpTick();
-            scheduleStateMachine();
-        });
-    }
-
-    void stpTick() {
-        if (!eng || !powered) return;
-        controlTick();
-        Ns now = eng->now();
-        for(auto i=macTable.begin();i!=macTable.end();)
-            if(now-i->second.learnedAt>=agingTime) i=macTable.erase(i); else ++i;
-        recompute();
-        for (auto& pp : ports) {
-            Port* p = pp.get();
-            if(logical(p)!=p)continue;
-            // старение BPDU: max age истёк — пересмотр роли порта
-            auto it = bestBpdu.find(p);
-            if (it != bestBpdu.end() && now - bpduAge[p] > maxAgeS * SEC) {
-                bestBpdu.erase(it);
-                recompute();
-            }
-            // продвижение listening -> learning -> forwarding
-            auto st = stpState[p];
-            Ns since = stateSince[p];
-            if (st == StpPortState::Listening && now - since >= (rapid?1:forwardDelayS) * SEC) {
-                stpState[p] = StpPortState::Learning;
-                stateSince[p] = now;
-            } else if (st == StpPortState::Learning && now - since >= (rapid?1:forwardDelayS) * SEC) {
-                stpState[p] = StpPortState::Forwarding;
-                if(!edge(p)&&!portCfg[p].portfast)topologyChanged();
-                stateSince[p] = now;
-                if (log) log(p->name + ": переходит в forwarding");
-            }
-        }
-        reflectMembers();
-    }
-
-    bool isDesignated(Port* p) const {
-        // порт designated если наш мост даёт лучший путь к корню для этого сегмента
-        auto it = bestBpdu.find(p);
-        if (it == bestBpdu.end()) return true;
-        if(rootId!=it->second.rootId) return rootId<it->second.rootId;
-        uint64_t theirBridge = it->second.bridgeId;
-        uint32_t theirCost = it->second.rootPathCost;
-        if (rootPathCost < theirCost) return true;
-        if (rootPathCost == theirCost && bridgeId() < theirBridge) return true;
-        return false;
-    }
-
-    void recompute() {
-        // выбор корня: лучший из себя и полученных BPDU
-        uint64_t bestRoot = bridgeId();
-        uint32_t bestCost = 0;
-        Port* bestPort = nullptr;
-        for (auto& [p, bp] : bestBpdu) {
-            if (!carrier(*p)||logical(p)!=p) continue;
-            uint32_t costVia = bp.rootPathCost + portCost[p];
-            if (bp.rootId < bestRoot ||
-                (bp.rootId == bestRoot && bestPort && (costVia < bestCost || (costVia==bestCost && bpduBetter(bp,bestBpdu.at(bestPort))))) ||
-                (bp.rootId == bestRoot && !bestPort && bp.rootId != bridgeId())) {
-                if (bp.rootId != bridgeId() || bp.rootId < bestRoot) {
-                    bestRoot = bp.rootId;
-                    bestCost = costVia;
-                    bestPort = p;
-                }
-            }
-        }
-        if(rootId!=bestRoot||rootPort!=bestPort)topologyChanged();
-        rootId = bestRoot;
-        if (bestPort) {
-            rootPathCost = bestCost;
-            rootPort = bestPort;
-        } else {
-            rootPathCost = 0;
-            rootPort = nullptr;
-        }
-        // состояния портов
-        for (auto& pp : ports) {
-            Port* p = pp.get();
-            if (!carrier(*p)||logical(p)!=p) { stpState[p] = StpPortState::Disabled; continue; }
-            if(stpState[p]==StpPortState::Disabled) {
-                stpState[p]=(edge(p)||portCfg[p].portfast)?StpPortState::Forwarding:StpPortState::Listening;
-                stateSince[p]=eng?eng->now():0;
-            }
-            if (p == rootPort) {
-                if (stpState[p] == StpPortState::Blocking) {
-                    stpState[p] = StpPortState::Listening;
-                    stateSince[p] = eng ? eng->now() : 0;
-                }
-            } else if (!isDesignated(p)) {
-                if(stpState[p]==StpPortState::Forwarding)topologyChanged();
-                stpState[p] = StpPortState::Blocking;
-                stateSince[p] = eng ? eng->now() : 0;
-            } else {
-                if (stpState[p] == StpPortState::Blocking) {
-                    stpState[p] = StpPortState::Listening;
-                    stateSince[p] = eng ? eng->now() : 0;
-                }
-            }
-        }
-        reflectMembers();
-    }
-
-    // сравнение векторов приоритета BPDU (RFC 802.1D 9.2.5 упрощённо)
-    bool bpduBetter(const StpBpdu& a, const StpBpdu& b) {
-        if (a.rootId != b.rootId) return a.rootId < b.rootId;
-        if (a.rootPathCost != b.rootPathCost) return a.rootPathCost < b.rootPathCost;
-        if (a.bridgeId != b.bridgeId) return a.bridgeId < b.bridgeId;
-        return a.portId < b.portId;
-    }
-
-    void sendBpdu(Port* p) {
-        if(logical(p)!=p||!carrier(*p))return;
-        StpBpdu b;
-        b.tc = eng&&eng->now()<changedUntil;
-        b.rootId = rootId;
-        b.rootPathCost = rootPathCost;
-        b.bridgeId = bridgeId();
-        for(size_t i=0;i<ports.size();++i) if(ports[i].get()==p) b.portId=uint16_t(0x8001+i);
-        if(rapid){b.version=2;b.type=2;}
-        if(rootPort && bestBpdu.count(rootPort)){
-            auto age=bestBpdu.at(rootPort).messageAge+256u;
-            if(age>=maxAgeS*256u)return;
-            b.messageAge=uint16_t(age);
-        }
-        b.maxAge = maxAgeS * 256;
-        b.helloTime = helloTimeS * 256;
-        b.forwardDelay = forwardDelayS * 256;
-        std::vector<uint8_t> pl;
-        // LLC SNAP заголовок для STP: dsap 0x42 ssap 0x42 control 0x03
-        b.write(pl);
-        pl.insert(pl.begin(), {0x42, 0x42, 0x03});
-        if(rapid) pl.push_back(0);
-        Frame f = makeFrame(stpMulticast(), p->mac, uint16_t(pl.size()), pl); // len-поле вместо ethertype (802.3)
-        if (eng) sendFrame(*eng, *p, std::move(f));
     }
 
     // ---------- главная логика пересылки ----------
@@ -389,43 +267,17 @@ public:
         if(receiveControl(&physical,frame,*eth))return;
         auto member=logical(&physical);
         if(!member){decision="EtherChannel. Порт ожидает согласования с соседом.";return;}
-        if(rateLimited(&physical,*eth))return;
         Port& port=*member;
-        // BPDU — всегда принимаем, даже в blocking (802.1D)
-        if (eth->dst == stpMulticast()) {
-            decision="BPDU обрабатывается локально для выбора дерева STP.";
-            if(portCfg[&physical].guard){
-                ++blocked[&physical].guard;
-                guardNote("BPDU Guard",physical,0,"На клиентском порту появился BPDU. Порт отключён.");
-                physical.up=false;linksChanged();return;
-            }
-            const uint8_t* pl = frame.data() + EthHdr::LEN;
-            if (frame.size() >= EthHdr::LEN + 3 + 35 && rd16(pl)==0x4242 && pl[2]==3) {
-                auto bp = StpBpdu::parse(pl + 3, frame.size() - EthHdr::LEN - 3);
-                if (bp && stpEnabled && !bp->protocolId && bp->messageAge<bp->maxAge && (bp->type==0||bp->type==2)) {
-                    if(bp->tc){
-                        for(auto pos=macTable.begin();pos!=macTable.end();)
-                            if(pos->second.port!=&port&&!edge(pos->second.port))pos=macTable.erase(pos);else ++pos;
-                    }
-                    bool isNew = !bestBpdu.count(&port) || bpduBetter(*bp, bestBpdu[&port]) ||
-                                 bestBpdu[&port].rootId != bp->rootId || bestBpdu[&port].rootPathCost != bp->rootPathCost;
-                    if (isNew) {
-                        bestBpdu[&port] = *bp;
-                        bpduAge[&port] = eng ? eng->now() : 0;
-                        recompute();
-                    } else {
-                        bpduAge[&port] = eng ? eng->now() : 0;
-                    }
-                }
-            }
-            return; // BPDU никогда не пересылаются
+        if(treeInput(&physical,member,frame,*eth))return;
+        // IEEE 802.1Q reserved bridge group addresses are confined to this segment.
+        const auto& d=eth->dst.b;
+        if(d[0]==1&&d[1]==0x80&&d[2]==0xc2&&!d[3]&&!d[4]&&d[5]<16){
+            decision="Служебный адрес ближайшего моста. Пересылка запрещена.";return;
         }
-
-        // STP: порт в blocking/listening не пересылает и не учит;
-        // learning — учит, но не пересылает (802.1D)
-        auto st = stpEnabled ? stpState[&port] : StpPortState::Forwarding;
-        if (st == StpPortState::Blocking || st == StpPortState::Listening ||
-            st == StpPortState::Disabled) {decision="STP не разрешает пересылку через этот порт.";return;}
+        if(eth->src.isMulticast()||eth->src.isZero()){
+            decision="Недопустимый индивидуальный MAC отправителя.";return;
+        }
+        if(rateLimited(&physical,*eth))return;
 
         // --- разбор VLAN-тега (802.1Q) ---
         uint16_t vlan = 0;
@@ -441,31 +293,45 @@ public:
         PortCfg& cfg = portCfg[&port];
 
         decision="Кадр отклонён настройками VLAN.";
-        if(cfg.secure && !eth->src.isMulticast()) {
-            if(!cfg.learned.count(eth->src) && (int)cfg.learned.size()>=cfg.maximum) {
-                guardNote("Port Security",port,vlan,"Превышен лимит MAC-адресов.");
-                if(cfg.violation!="protect") ++cfg.violations;
-                if(cfg.violation=="shutdown") {port.up=false;linksChanged();}
-                return;
-            }
-            cfg.learned.insert(eth->src);
-        }
         // ingress-правила 802.1Q
         if (cfg.mode == PortMode::Access) {
             if (vlan != 0 && vlan != cfg.accessVlan && vlan != cfg.voice) return;
-            if(!vlan) // тегированный кадр на access — отброс
-            vlan = cfg.accessVlan;
+            if(!vlan)vlan=cfg.accessVlan; // untagged and priority-only frames
         } else {
             // trunk: нетегированный — native vlan
             if (vlan == 0) vlan = cfg.nativeVlan;
             if (!cfg.trunkAllowed.empty() && !cfg.trunkAllowed.count(vlan)) return;
         }
-        if (!vlans.count(vlan)) return; // несуществующий vlan — в никуда
+        if (!vlans.count(vlan)) return;
+        // The same trunk can be alternate in one VLAN and root in another.
+        auto st=portState(&port,vlan);
+        if(st!=StpPortState::Forwarding&&st!=StpPortState::Learning){
+            decision=inconsistent(&port,vlan)?
+                "PVID-inconsistent. Сверьте native VLAN и режимы портов.":
+                "STP не разрешает пересылку через этот порт в VLAN "+std::to_string(vlan)+".";
+            return;
+        }
 
         Ns now = eng ? eng->now() : 0;
 
+        RelayAction relay;
         if((snooping||cfg.sourceGuard||!inspectVlans.empty())&&st==StpPortState::Forwarding&&
-           !inspectIngress(port,vlan,*eth,ethertype,frame.data()+hdrLen,frame.size()-hdrLen))return;
+           !inspectIngress(port,vlan,*eth,ethertype,frame,hdrLen,relay))return;
+        // Neither a disallowed VLAN nor failed inspection may occupy a secure slot.
+        if(cfg.secure){
+            bool moved=false;
+            for(auto& [other,entry]:portCfg)if(other!=&port&&entry.secure&&entry.learned.count(eth->src)&&
+                (entry.mode==PortMode::Trunk||entry.accessVlan==vlan||entry.voice==vlan)){moved=true;break;}
+            if(moved||(!cfg.learned.count(eth->src)&&int(cfg.learned.size())>=cfg.maximum)){
+                if(cfg.violation!="protect"){
+                    ++cfg.violations;
+                    guardNote("Port Security",port,vlan,moved?"Этот MAC уже закреплён за другим портом.":"Превышен лимит MAC-адресов.");
+                }else decision="Port Security. Кадр отброшен в режиме protect.";
+                if(cfg.violation=="shutdown")disableGuard(&port,vlan,"psecure-violation");
+                return;
+            }
+            cfg.learned.insert(eth->src);
+        }
         // обучение per-VLAN — только в learning/forwarding
         if (!eth->src.isMulticast() && !eth->src.isZero()) {
             macTable[macKey(vlan, eth->src)] = {&port, now};
@@ -473,6 +339,20 @@ public:
 
         decision="VLAN "+std::to_string(vlan)+". MAC отправителя изучен.";
         if (st == StpPortState::Learning) return;
+
+        // Send a locally stamped request only toward trusted ports. Its
+        // reply goes back to the circuit recorded before forwarding it.
+        if(relay.upstream){
+            decision+=" DHCP Snooping. В опции 82 указаны VLAN, номер порта и MAC коммутатора.";
+            ++floodStamp;
+            for(auto& out:ports)if(out.get()!=&port&&portCfg.at(out.get()).dhcpTrusted)
+                forwardOut(out.get(),port,relay.edited,vlan,ethertype,hdrLen);
+            return;
+        }
+        if(relay.target){
+            decision+=" DHCP Snooping. Опция 82 проверена и снята. Ответ уходит на "+relay.target->name+".";
+            forwardOut(relay.target,port,relay.edited,vlan,ethertype,hdrLen);return;
+        }
 
         if(managementInput&&managementInput(vlan,*eth,ethertype,frame,hdrLen)){
             decision+=" Получатель — интерфейс управления.";return;
@@ -483,7 +363,7 @@ public:
                        !macTable.count(macKey(vlan, eth->dst));
         if (!isFlood) {
             auto& e = macTable[macKey(vlan, eth->dst)];
-            if(!carrier(*e.port)||(stpEnabled&&stpState[e.port]!=StpPortState::Forwarding)){
+            if(!carrier(*e.port)||portState(e.port,vlan)!=StpPortState::Forwarding){
                 macTable.erase(macKey(vlan,eth->dst));
                 floodFrame(port,frame,vlan,ethertype,hdrLen);return;
             }
@@ -505,7 +385,7 @@ public:
                     uint16_t ethertype, size_t inHdrLen) {
         if (!eng || !out->up || !out->link||logical(out)!=out) return;
         if (stpEnabled) {
-            auto st = stpState[out];
+            auto st = portState(out,vlan);
             if (st != StpPortState::Forwarding) return;
         }
         PortCfg& oc = portCfg[out];
@@ -519,7 +399,9 @@ public:
             f.bytes.resize(EthHdr::LEN + 4 + frame.size() - payloadOff);
             EthHdr hdr{eth->dst, eth->src, ETH_VLAN};
             hdr.write(f.data());
-            wr16(f.data() + EthHdr::LEN, vlan);
+            // Preserve PCP and DEI while mapping a priority tag (VID 0) to the PVID.
+            const uint16_t priority=inHdrLen==18?rd16(frame.data()+EthHdr::LEN)&0xf000:0;
+            wr16(f.data()+EthHdr::LEN,uint16_t(priority|vlan));
             wr16(f.data() + EthHdr::LEN + 2, ethertype);
             std::copy(frame.data() + payloadOff, frame.data() + frame.size(),
                       f.data() + EthHdr::LEN + 4);
@@ -541,6 +423,7 @@ public:
 
     void floodFrame(Port& ingress, const Frame& frame, uint16_t vlan,
                     uint16_t ethertype, size_t hdrLen) {
+        ++floodStamp;
         for (auto& p : ports) {
             if (p.get() == &ingress||logical(p.get())!=p.get()) continue;
             // лавина только в порты того же VLAN
@@ -562,10 +445,12 @@ public:
     void setAccess(Port* p, uint16_t vlan) {
         portCfg[p].dynamic.clear();portCfg[p].mode = PortMode::Access;
         portCfg[p].accessVlan = vlan;
-        if (!vlans.count(vlan)) vlanCreate(vlan); // как в IOS: VLAN создаётся автоматически
+        if (!vlans.count(vlan)) vlanCreate(vlan);
+        if(perVlan&&clockActive)recompute();
     }
     void setTrunk(Port* p) {
         portCfg[p].dynamic.clear();portCfg[p].mode = PortMode::Trunk;
+        if(perVlan&&clockActive)recompute();
     }
 
     std::string macTableStr() const {
@@ -598,22 +483,42 @@ public:
         return out;
     }
 
-    std::string stpStr() {
-        std::string out = "Spanning tree (IEEE 802.1D)\n";
-        char buf[128];
-        snprintf(buf, sizeof buf, "  Корень: приоритет %llu, MAC %02x:%02x:%02x:%02x:%02x:%02x%s\n",
-                 (unsigned long long)(rootId >> 48),
-                 uint8_t(rootId >> 40), uint8_t(rootId >> 32), uint8_t(rootId >> 24),
-                 uint8_t(rootId >> 16), uint8_t(rootId >> 8), uint8_t(rootId),
-                 rootId == bridgeId() ? " (этот мост — корень)" : "");
-        out += buf;
-        out += "  Стоимость до корня: " + std::to_string(rootPathCost) + "\n";
-        for (auto& p : ports) {
-            out += "  " + p->name + ": " + stpStateName(stpState.count(p.get()) ? stpState.at(p.get()) : StpPortState::Disabled);
-            if(auto group=portCfg[p.get()].group)out+=" (Po"+std::to_string(group)+")";
-            if (p.get() == rootPort) out += " (root)";
-            else if (isDesignated(p.get())) out += " (designated)";
-            out += "\n";
+    std::string stpStr(uint16_t vlan=0)const{
+        if(vlan&&!vlans.count(vlan))return "% VLAN не создана. Проверьте show vlan.\n";
+        if(!perVlan||vlan){
+            const auto* s=instance(vlan);
+            return s?treeText(*s):"% Дерево пока не запущено.\n";
+        }
+        auto out=treeText(*this);
+        for(auto& [_,s]:extraTrees)out+=treeText(s);
+        return out;
+    }
+    std::string treeText(const TreeInstance& s)const{
+        std::string out=perVlan?"VLAN "+std::to_string(s.vid)+(rapid?" · Rapid PVST+":" · PVST+"):
+            rapid?"Rapid spanning tree (IEEE 802.1w)":"Spanning tree (IEEE 802.1D)";
+        const auto id=s.rootId;
+        char buf[192];
+        snprintf(buf,sizeof buf,"\n  Корень: приоритет %u, MAC %02x:%02x:%02x:%02x:%02x:%02x%s\n",
+            unsigned(id>>48),uint8_t(id>>40),uint8_t(id>>32),uint8_t(id>>24),uint8_t(id>>16),uint8_t(id>>8),uint8_t(id),
+            id==bridgeId(s.vid)?" (этот мост — корень)":"");
+        out+=buf;
+        if(perVlan)out+="  Приоритет моста "+std::to_string(priorityFor(s.vid))+"   sys-id-ext "+std::to_string(s.vid)+"\n";
+        out+="  Стоимость до корня: "+std::to_string(s.rootPathCost)+"\n";
+        for(auto& pp:ports){
+            auto p=pp.get();
+            if(!treeMember(p,s.vid))continue;
+            out+="  "+p->name+": "+stpStateName(portState(p,s.vid));
+            if(auto group=portCfg.at(p).group)out+=" (Po"+std::to_string(group)+")";
+            auto main=logical(p);
+            if(main&&carrier(*main)){
+                if(inconsistent(main,s.vid))out+=" (PVID-inconsistent)";
+                else if(main==s.rootPort)out+=" (root)";
+                else if(isDesignated(s,main))out+=" (designated)";
+                else out+=" (alternate)";
+                if(rapid&&!rapidOn(s,main))out+=" STP";
+                out+="   cost "+std::to_string(portCost(main,s.vid));
+            }
+            out+="\n";
         }
         return out;
     }

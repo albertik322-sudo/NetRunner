@@ -91,7 +91,10 @@ static void bundle(std::string l,std::string r,bool up){
     x.cfg(x.ac,"interface range Fa0/2-3\nno channel-group 1");
     EXPECT(!x.a.hasBundles);
     if(l!="on"){
-        x.advance(5*SEC);EXPECT(!x.b.selected(x.b.ports[1].get()));
+        // Physical carrier is intact. Loss of control frames is observed
+        // using the negotiated long timeout, not an administrative shutdown.
+        x.advance(5*SEC);EXPECT(x.b.selected(x.b.ports[1].get()));
+        x.advance((SwitchL2::ieee(l)?90:105)*SEC);EXPECT(!x.b.selected(x.b.ports[1].get()));
     }
 }
 static void trunk(std::string l,std::string r,bool up){
@@ -118,6 +121,123 @@ static void vtp(){
     x.roundtrip(x.bc);
     x.cfg(x.bc,"vtp mode transparent\nvlan 333");
     x.cfg(x.ac,"vlan 444");x.advance(2*SEC);EXPECT(!x.b.vlans.count(444));EXPECT(x.b.vlans.count(333));
+}
+static void controlTimers(){
+    Lab x(1);
+    auto a=x.a.ports[1].get(),b=x.b.ports[1].get();
+    x.cfg(x.ac,"interface Fa0/2\nswitchport mode dynamic desirable");
+    x.cfg(x.bc,"interface Fa0/2\nswitchport mode dynamic auto");
+    x.advance(4*SEC);auto exchanges=x.counters[l2::dtp];EXPECT(exchanges>1);
+    EXPECT(x.b.portCfg[b].mode==SwitchL2::PortMode::Trunk);
+    x.advance(22*SEC);EXPECT(x.counters[l2::dtp]==exchanges);
+    x.advance(7*SEC);EXPECT(x.counters[l2::dtp]>=exchanges+2);
+    // Keep carrier while suppressing all further DTP from one end.
+    x.cfg(x.ac,"interface Fa0/2\nswitchport mode trunk\nswitchport nonegotiate");
+    x.advance(296*SEC);EXPECT(x.b.portCfg[b].mode==SwitchL2::PortMode::Trunk);
+    x.advance(4*SEC);EXPECT(x.b.portCfg[b].mode==SwitchL2::PortMode::Access);
+    EXPECT(x.a.portCfg[a].mode==SwitchL2::PortMode::Trunk);
+    Lab y(1);
+    y.cfg(y.ac,"vtp mode server\nvtp domain UNI\nvlan 128\ninterface Fa0/2\nswitchport mode trunk");
+    y.cfg(y.bc,"vtp mode client\nvtp domain UNI\ninterface Fa0/2\nswitchport mode trunk");
+    y.advance(12*SEC);
+    auto target=y.b.ports[1].get();
+    EXPECT(y.b.vlans.count(128));
+    auto announcements=y.counters[l2::vtp];
+    y.advance(278*SEC);EXPECT(y.counters[l2::vtp]==announcements);
+    y.advance(15*SEC);EXPECT(y.counters[l2::vtp]==announcements+2);
+    // Lost database followed by a newer periodic summary, then a missing
+    // subset. A request over the existing trunk must repair both states.
+    auto summary=[&](uint8_t parts){
+        l2::Vtp m;m.domain="UNI";m.revision=y.a.vtpRevision;
+        auto raw=m.header(1,parts);
+        y.b.receiveVtp(target,{l2::vtp,raw.data(),raw.size()});
+    };
+    --y.b.vtpRevision;y.b.vlans.erase(128);summary(0);
+    EXPECT(y.b.members[target].vtpRetry>y.e.now());
+    y.advance(50*MS);EXPECT(y.b.vlans.count(128)&&!y.b.members[target].vtpRetry);
+    --y.b.vtpRevision;y.b.vlans.erase(128);summary(2);
+    y.advance(4*SEC);EXPECT(!y.b.vlans.count(128));
+    y.advance(3*SEC);EXPECT(y.b.vlans.count(128)&&y.b.pendingVtp.empty());
+    l2::Vtp db;db.domain="UNI";
+    auto request=db.request(173);auto decoded=l2::Vtp::decode({l2::vtp,request.data(),request.size()});
+    EXPECT(request.size()==38&&decoded&&decoded->code==3&&decoded->startValue==173);
+    request[2]=1;EXPECT(!l2::Vtp::decode({l2::vtp,request.data(),request.size()}));
+}
+static void lacpTimers(){
+    Lab x(1);
+    auto a=x.a.ports[1].get(),b=x.b.ports[1].get();
+    x.cfg(x.ac,"interface Fa0/2\nchannel-group 1 mode active\nlacp rate fast");
+    x.cfg(x.bc,"interface Fa0/2\nchannel-group 4 mode passive");
+    x.advance(2*SEC);EXPECT(!x.a.selected(a)&&!x.b.selected(b));
+    x.advance(3*SEC);
+    auto& local=x.a.members[a];auto& remote=x.b.members[b];
+    EXPECT(local.synced&&local.collecting&&local.distributing&&x.ping());
+    EXPECT(x.a.actorOn(a).flags==0x3f&&x.b.actorOn(b).flags==0x3c);
+    auto id=x.a.actorOn(a);auto tx=local.tx,rx=local.rx;
+    x.advance(10*SEC);
+    EXPECT(local.tx==tx&&local.rx==rx+10); // partner honors A's request
+    EXPECT(remote.tx==local.rx&&remote.rx==local.tx);
+    EXPECT(x.ac.execute("do show lacp internal").find("fast")!=std::string::npos);
+    EXPECT(x.ac.execute("do show lacp counters").find("Fa0/2")!=std::string::npos);
+    x.roundtrip(x.ac);
+    x.cfg(x.bc,"no channel-group 4");
+    auto remaining=local.expires-x.e.now();
+    EXPECT(remaining<=3*SEC&&remaining>0);
+    x.advance(remaining-1);EXPECT(x.a.selected(a));
+    x.advance(1);EXPECT(!x.a.selected(a)&&local.expired&&local.timeouts==1);
+    EXPECT((x.a.actorOn(a).flags&0xf8)==0x80);
+    x.advance(3*SEC);EXPECT(!local.expired&&!local.peer.present());
+    EXPECT((x.a.actorOn(a).flags&0xf8)==0x40);
+    x.cfg(x.bc,"channel-group 4 mode active");
+    x.advance(5*SEC);EXPECT(x.a.selected(a)&&x.ping());
+    // An actor echoing the wrong key or port priority must not distribute.
+    auto bad=id;bad.key=7;
+    auto inject=[&](l2::Endpoint back){
+        auto f=l2::Exchange{x.b.actorOn(b),back}.encode(b->mac,true);
+        x.a.receiveChannel(a,l2::parse(*EthHdr::parse(f),f));
+    };
+    inject(bad);EXPECT(!local.distributing&&!x.a.selected(a));
+    bad=id;bad.portPriority=100;inject(bad);EXPECT(!local.synced);
+    x.advance(4*SEC);EXPECT(x.ping());
+    x.cfg(x.ac,"int Fa0/2\nno lacp rate");
+    x.advance(4*SEC);EXPECT(!x.a.portCfg.at(a).lacpFast);
+    EXPECT(local.expires-x.e.now()>80*SEC);
+}
+static void lacpMinimum(){
+    Lab x(3);
+    x.cfg(x.ac,"lacp system-priority 100\ninterface range Fa0/2-4\nchannel-group 10 mode active\n"
+               "lacp rate fast\ninterface Fa0/4\nlacp port-priority 10\ninterface port-channel 10\n"
+               "port-channel min-links 2\nlacp max-bundle 2");
+    x.cfg(x.bc,"interface range Fa0/2-4\nchannel-group 20 mode passive\ninterface port-channel 20\n"
+               "port-channel min-links 2\nlacp max-bundle 2");
+    x.advance(6*SEC);
+    auto has=[&](SwitchL2& s,int i){return s.selected(s.ports[i].get());};
+    auto p=x.a.ports[1].get(),q=x.a.ports[2].get(),r=x.a.ports[3].get();
+    EXPECT(x.a.systemPriority==100&&x.b.members[x.b.ports[3].get()].peer.systemPriority==100);
+    EXPECT(has(x.a,1)&&!has(x.a,2)&&has(x.a,3));
+    EXPECT(has(x.b,1)&&!has(x.b,2)&&has(x.b,3));
+    EXPECT(x.a.members[q].standby&&x.ac.execute("do show etherchannel summary").find("Fa0/3(H)")!=std::string::npos);
+    EXPECT(x.a.aggregateRate(p)==200'000'000&&x.a.portCost(p)==12);
+    EXPECT(x.ping());
+    EXPECT(!x.ac.execute("port-channel min-links 3").empty());
+    EXPECT(!x.ac.execute("lacp max-bundle 1").empty());
+    EXPECT(!x.ac.execute("lacp rate longer").empty());
+    EXPECT(!x.ac.execute("lacp port-priority 0").empty());
+    x.roundtrip(x.ac);x.roundtrip(x.bc);
+    x.cfg(x.ac,"interface Fa0/2\nshutdown");x.b.linksChanged();x.advance(4*SEC);
+    EXPECT(!has(x.a,1)&&has(x.a,2)&&has(x.a,3)&&x.ping());
+    x.cfg(x.ac,"interface Fa0/3\nshutdown");x.b.linksChanged();x.advance(2*SEC);
+    EXPECT(!has(x.a,3)&&x.a.memberStatus(r)=="MinLinks"&&!x.ping());
+    x.cfg(x.ac,"interface port-channel 10\nno port-channel min-links");
+    x.cfg(x.bc,"interface port-channel 20\nno port-channel min-links");
+    x.advance(4*SEC);
+    EXPECT(has(x.a,3)&&x.a.portCost(r)==19&&x.ping());
+    x.cfg(x.ac,"interface range Fa0/2-3\nno shutdown");x.b.linksChanged();x.advance(6*SEC);
+    EXPECT(has(x.a,1)&&!has(x.a,2)&&has(x.a,3)&&x.ping());
+    x.cfg(x.ac,"interface port-channel 10\nno lacp max-bundle");
+    x.cfg(x.bc,"interface port-channel 20\nno lacp max-bundle");
+    x.advance(4*SEC);EXPECT(has(x.a,2)&&x.a.portCost(q)==9&&x.ping());
+    x.cfg(x.ac,"no channel-group 10");EXPECT(!x.a.hasBundles&&x.a.maximumLinks.empty()&&x.a.minimumLinks.empty());
 }
 static void rate(){
     Lab x(1);
@@ -161,7 +281,7 @@ int main(){
     bundle("active","desirable",false);
     trunk("dynamic auto","dynamic desirable",true);trunk("dynamic auto","dynamic auto",false);
     trunk("trunk","dynamic auto",true);
-    rate();vtp();
+    rate();vtp();controlTimers();lacpTimers();lacpMinimum();
     std::cout<<checks<<" checks, "<<failures<<" failures\n";return failures?1:0;
 }
 
