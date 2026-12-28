@@ -14,11 +14,25 @@ if(QCoreApplication::arguments().contains("--tree-check")){
     expect(item("stpPriority")&&item("perVlanTree")&&item("treeVlan"),"switching panel");
     if(!item("treeVlan")){frame("missing");return 7;}
     auto choose=[&](QString name,int index){
-        click(name);settle(180);key(Qt::Key_Home,"");
-        for(int i=0;i<index;++i)key(Qt::Key_Down,"");
-        key(Qt::Key_Return,"\r");settle(180);
-        auto p=item(name);
-        expect(p&&p->property("currentIndex").toInt()==index,name+" choice "+QString::number(index));
+        // Wait for the popup to highlight the requested row before Return.
+        // Selecting a VLAN queues a priority refresh via Qt.callLater.
+        auto waitChoice=[&](auto ready){
+            for(int step=0;step<=30;++step){
+                if(auto p=item(name);p&&ready(p))return true;
+                if(step<30)settle(16);
+            }
+            return false;
+        };
+        click(name);
+        bool ready=waitChoice([](auto p){return p->property("highlightedIndex").toInt()>=0;});
+        for(int row=0;ready&&row<=index;++row){
+            key(row?Qt::Key_Down:Qt::Key_Home,"");
+            ready=waitChoice([&](auto p){return p->property("highlightedIndex").toInt()==row;});
+        }
+        key(ready?Qt::Key_Return:Qt::Key_Escape,ready?"\r":"");settle(30);
+        expect(ready&&waitChoice([&](auto p){
+            return p->property("highlightedIndex").toInt()==-1&&p->property("currentIndex").toInt()==index;
+        }),name+" choice "+QString::number(index));
     };
     auto role=[&](){auto p=item("treeRole");return p?p->property("text").toString():QString();};
     choose("treeVlan",2);center("treeRole");settle(140);

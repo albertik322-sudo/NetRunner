@@ -16,6 +16,7 @@ Rectangle {
                 width:44;height:app.viewHeight<710?31:app.viewHeight<790?37:44;radius:6
                 color:app.tool===modelData?Theme.tint:drag.containsMouse?Theme.hover:"transparent"
                 DeviceMark {
+                    hoverArea:drag
                     kind:entry.modelData;size:app.viewHeight<710?28:32;anchors.centerIn:parent
                     scale:Theme.motion?(drag.pressed?0.93:drag.containsMouse?1.1:1):1
                     Behavior on scale {enabled:Theme.motion;NumberAnimation {duration:drag.pressed?65:155;easing.type:Easing.OutCubic}}

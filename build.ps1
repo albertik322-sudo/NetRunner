@@ -7,10 +7,14 @@ param(
     [ValidateRange(1,32)][int]$Jobs = 3,
     [switch]$CoreOnly,
     [switch]$NoTests,
-    [switch]$SamsungUi
+    [switch]$SamsungUi,
+    [switch]$FullUi,
+    [ValidateRange(1,3)][int]$UiJobs = 3
 )
 $ErrorActionPreference = 'Stop'
-if ($NoTests -and $SamsungUi) {throw 'The on-screen suite requires BUILD_TESTING.'}
+if (($NoTests -or $CoreOnly) -and ($SamsungUi -or $FullUi)) {
+    throw 'The on-screen suite requires a GUI build with BUILD_TESTING.'
+}
 $Qt = Join-Path $QtHome "$QtVersion\mingw_64"
 $Compiler = Join-Path $QtHome 'Tools\mingw1310_64\bin'
 $CMake = Join-Path $QtHome 'Tools\CMake_64\bin\cmake.exe'
@@ -33,19 +37,12 @@ try {
     & $CMake --build $BuildDirectory --parallel $Jobs
     if ($LASTEXITCODE) {throw 'Build failed.'}
     if (!$NoTests) {
-        & $CTest --test-dir $BuildDirectory --output-on-failure
+        & $CTest --test-dir $BuildDirectory --parallel ([Math]::Min(3, $Jobs)) --output-on-failure
         if ($LASTEXITCODE) {throw 'Test suite failed.'}
     }
-    if ($SamsungUi -and !$CoreOnly) {
-        $env:QT_FORCE_STDERR_LOGGING = '1'
-        $absolute = (Resolve-Path -LiteralPath $BuildDirectory).Path
-        foreach ($size in @('1500 870','1050 660')) {
-            $log = Join-Path $absolute ('ui-' + $size.Replace(' ','x') + '.log')
-            $proc = Start-Process -FilePath (Join-Path $absolute 'nettracer.exe') -ArgumentList "--samsung --test-ui --size $size" -PassThru -WindowStyle Hidden -RedirectStandardError $log
-            if (!$proc.WaitForExit(60000)) {$proc.Kill();throw 'UI suite timeout.'}
-            Get-Content -LiteralPath $log
-            if ($proc.ExitCode -ne 0) {throw "UI tests failed ($($proc.ExitCode)). Check the secondary Samsung S24E391."}
-        }
+    if ($SamsungUi -or $FullUi) {
+        $ui = Join-Path $PSScriptRoot 'tests\parallel_ui.ps1'
+        & $ui -BuildDirectory $BuildDirectory -Jobs $UiJobs -Full:$FullUi
     }
 } finally {
     $env:Path=$OriginalPath

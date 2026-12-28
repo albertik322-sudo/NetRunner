@@ -43,6 +43,7 @@ Rectangle {
                             anchors.fill:parent;anchors.leftMargin:7;anchors.rightMargin:4;spacing:app.compact?7:10
                             DeviceMark {
                                 id:mark;kind:unit.type;size:app.compact?29:33
+                                hoverArea:mouse;scrolling:scroll.moving
                                 scale:Theme.motion?(mouse.pressed?0.94:mouse.containsMouse?1.09:1):1
                                 Behavior on scale {enabled:Theme.motion;NumberAnimation {duration:mouse.pressed?65:155;easing.type:Easing.OutCubic}}
                             }
@@ -55,7 +56,13 @@ Rectangle {
                         MouseArea {
                             id:mouse;objectName:"palette"+unit.type;anchors.fill:parent;hoverEnabled:true;cursorShape:pressed?Qt.ClosedHandCursor:Qt.OpenHandCursor
                             property point down
-                            onPressed:function(e){down=Qt.point(e.x,e.y);if(unit.device)app.dragKind=unit.type}
+                            onPressed:function(e){
+                                // A scrolled Flickable can otherwise take a diagonal mouse drag
+                                // away from the palette row. Keep touch flicks and wheel scrolling.
+                                preventStealing=unit.device&&e.source===Qt.MouseEventNotSynthesized
+                                down=Qt.point(e.x,e.y)
+                                if(unit.device)app.dragKind=unit.type
+                            }
                             onPositionChanged:function(e){
                                 if(!pressed||!unit.device)return
                                 app.dragPoint=mapToItem(app.surface,e.x,e.y)
@@ -117,13 +124,16 @@ Rectangle {
                 required property var modelData
                 width:ListView.view.width-6;height:48;radius:5
                 color:app.selected===modelData.id?Theme.tint:hover.containsMouse?Theme.hover:Theme.paper
-                DeviceMark {kind:result.modelData.type;size:26;x:4;anchors.verticalCenter:parent.verticalCenter}
+                DeviceMark {
+                    kind:result.modelData.type;size:26;x:4;anchors.verticalCenter:parent.verticalCenter
+                    hoverArea:hover;scrolling:found.moving;powered:result.modelData.power!==false
+                }
                 Column {
                     x:36;width:parent.width-40;anchors.verticalCenter:parent.verticalCenter
                     Txt {text:result.modelData.name;strong:true;elide:Text.ElideRight;width:parent.width;font.pixelSize:13}
                     Txt {text:result.modelData.ip||Theme.labels[result.modelData.type]||"";muted:true;small:true;elide:Text.ElideRight;width:parent.width}
                 }
-                MouseArea {id:hover;anchors.fill:parent;cursorShape:Qt.PointingHandCursor;hoverEnabled:true;onClicked:pal.reveal(result.modelData)}
+                MouseArea {id:hover;objectName:"listed"+result.modelData.id;anchors.fill:parent;cursorShape:Qt.PointingHandCursor;hoverEnabled:true;onClicked:pal.reveal(result.modelData)}
             }
             Para {visible:!parent.count;text:"Устройство не найдено."}
         }

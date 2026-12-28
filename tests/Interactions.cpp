@@ -116,6 +116,7 @@ int runInteractions(QQuickWindow* w,Bridge* b){
         expect(flag(b->info(uid),"bound"),QString("lease usable on host %1").arg(uid));
     };
     #include "InteractionArrival.inc"
+    #include "InteractionHover.inc"
     #include "InteractionCanvas.inc"
     #include "InteractionChoices.inc"
     #include "InteractionPet.inc"
@@ -929,7 +930,18 @@ int runInteractions(QQuickWindow* w,Bridge* b){
         show("ospfPort");expect(item("fieldHello, с")&&item("ospfMedia"),"link parameters");
         fill("fieldDead, с","1");click("igpApply");expect(item("igpApply")&&num(state()["ports"].toList().value(1).toMap(),"dead")==8,"reject impossible timer");
         fill("fieldDead, с","10");click("igpApply");expect(item("ospfDatabase")&&num(state()["ports"].toList().value(1).toMap(),"dead")==10,"apply timer");
-        show("ospfRoutes");expect(item("igpRoutes")&&num(b->routingInfo(3,"ospf",true),"count")==1,"OSPF route");
+        show("ospfRoutes");
+        // Full adjacency precedes the updated Router-LSA. Allow the 5 s
+        // MinLSInterval and one more second for flooding and SPF.
+        for(int step=0;step<24&&num(b->routingInfo(3,"ospf",true),"count")==0;++step)
+            b->advance(250*MS);
+        b->play(false,5); // Publish the current table without waiting for the UI sampling timer.
+        expect(item("igpRoutes")&&num(b->routingInfo(3,"ospf",true),"count")==1,"OSPF route");
+        auto routePane=item("interiorPane");
+        const auto learned=routePane?routePane->property("live").toMap()["learned"].toList():QVariantList{};
+        const auto path=learned.value(0).toMap();
+        expect(routePane&&routePane->property("page").toInt()==2&&learned.size()==1
+               &&str(path,"prefix")=="10.0.2.0/24"&&str(path,"next")=="10.0.1.2","OSPF route shown via R4");
         if(!allowedDisplay)return 8;
         auto frame=[&](QString label){
             if(!QCoreApplication::arguments().contains("--ospf-images"))return;
@@ -2014,15 +2026,25 @@ int runInteractions(QQuickWindow* w,Bridge* b){
             ++lessons;
             click("Вопрос для себя");
             if(id==26){
-                center("answer1");
-                auto term=findItem(w->contentItem(),"quizTerm-mac");
+                // Scrolling can put the answer under the previous hover point.
+                // Enter it from outside once the text has laid out its fragments.
+                mouse(center("board"),QEvent::MouseMove,Qt::NoButton);
+                center("answer1");settle();
+                auto macTerm=[&](){
+                    auto answer=findItem(w->contentItem(),"answer1");
+                    return answer?findItem(answer,"quizTerm-mac"):nullptr;
+                };
+                auto term=macTerm();
                 expect(term,"underlined MAC in quiz");
                 if(term){
                     auto p=term->mapToScene(term->boundingRect().center());
                     mouse(p,QEvent::MouseMove,Qt::NoButton);
                     settle(350);
                     auto bubble=findItem(w->contentItem(),"termBubble");
-                    expect(bubble&&bubble->property("entry").toMap()["key"]=="mac","quiz hover still works");
+                    auto current=macTerm();
+                    expect(current&&current->contains(current->mapFromScene(p))&&bubble&&
+                           bubble->property("owner").value<QObject*>()==current&&
+                           bubble->property("entry").toMap()["key"]=="mac","MAC tooltip on second quiz answer");
                     clickAt(p);
                     expect(marked(1),"click directly on a term");
                     mouse(center("board"),QEvent::MouseMove,Qt::NoButton);

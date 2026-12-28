@@ -1,6 +1,6 @@
 import QtQuick
 
-// A short front-panel gesture on manual placement. This canvas is created
+// Manual placement and palette hover share this gesture. The canvas is created
 // on demand and dies with the panel or after the last animation frame.
 // Socket lamps, network state, hit testing and the event clock are untouched.
 Canvas {
@@ -10,10 +10,11 @@ Canvas {
     required property int nodeKey
     required property string kind
     required property int variant
-    objectName:"arrival"+nodeKey
+    readonly property bool miniature:graph===null
+    objectName:miniature?"paletteCue-"+kind:"arrival"+nodeKey
     enabled:false
     readonly property bool compact:!tile
-    readonly property real detail:compact?1:Math.max(1.5,Math.min(4,Math.ceil(graph.zoom*1.5)))
+    readonly property real detail:compact?1:miniature?2:Math.max(1.5,Math.min(4,Math.ceil(graph.zoom*1.5)))
     readonly property real unitWidth:tile?.width||0
     readonly property real unitHeight:tile?.height||0
     readonly property point pivot:compact?graph.pos(nodeKey):Qt.point(unitWidth*.5,unitHeight*.5)
@@ -22,7 +23,8 @@ Canvas {
     x:pivot.x-width*.5;y:pivot.y-height*.5
     scale:compact?1/graph.zoom:1/detail
     transformOrigin:Item.Center
-    visible:Theme.motion&&!!graph.nodes[nodeKey]?.power&&graph.nodes[nodeKey].type===kind&&graph.sparse===compact
+    visible:Theme.motion&&(miniature||
+            (!!graph.nodes[nodeKey]?.power&&graph.nodes[nodeKey].type===kind&&graph.sparse===compact))
     antialiasing:true
     property real progress
     NumberAnimation on progress {
@@ -43,7 +45,7 @@ Canvas {
         function ramp(x){x=clamp(x);return x*x*(3-2*x)}
         function windowAt(x){return ramp(x*5)*ramp((1-x)*2.1)}
         function stroke(ink,size,alpha){
-            c.globalAlpha=clamp(alpha);c.strokeStyle=ink;c.lineWidth=size;c.stroke()
+            c.globalAlpha=clamp(alpha);c.strokeStyle=ink;c.lineWidth=miniature?Math.max(size,Math.min(3.2,size*1.48)):size;c.stroke()
         }
         function line(x1,y1,x2,y2,ink,size,alpha){
             c.beginPath();c.moveTo(x1,y1);c.lineTo(x2,y2);stroke(ink,size,alpha)
@@ -81,9 +83,12 @@ Canvas {
                 const fade=windowAt(p)
                 if(!fade)continue
                 for(let side of [-1,1]){
-                    const off=v===0?0:v===1?side*14:side*25
-                    const x=mid+off,y=v===0?28:v===1?21:10
-                    const r=(v===0?20:8)+(v===0?49:v===1?50:43)*(1-Math.pow(1-p,1.52))
+                    // The wave stays inside the row, clear of the label and adjacent icons.
+                    const spread=1-Math.pow(1-p,1.52)
+                    const off=v===0?0:v===1?(miniature?9:14):(miniature?18:25)
+                    const x=mid+side*off,y=v===0?28:v===1?21:(miniature?13:10)
+                    const r=miniature?(v===0?14:v===1?10:6)+(v===0?23:v===1?20:16)*spread
+                                     :(v===0?20:8)+(v===0?49:v===1?50:43)*spread
                     const facing=-tau*.25+side*(v===0?.73:v===1?.92:1.04)
                     const span=v===0?.66:v===1?.69:.79
                     const a=facing-span,b=facing+span
@@ -197,7 +202,7 @@ Canvas {
             const x=12,y=16
             for(let i=0;i<2;++i){
                 const p=clamp((t-.34*i)/.66),a=windowAt(p)
-                const r=13+17*p
+                const r=miniature?9+12*p:13+17*p
                 const turn=v===0?0:v===1?-.22:.29
                 arc(x,y,r,Math.PI+turn,4.62+turn,signal,5,a*.17)
                 arc(x,y,r,Math.PI+turn,4.62+turn,signal,2.3,a)
