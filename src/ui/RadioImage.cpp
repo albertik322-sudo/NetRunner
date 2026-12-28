@@ -49,16 +49,16 @@ struct Plan {
     std::vector<Emitter> emitters;
     double returnEnergy=0.,clientPower=15.;
     double receiverZ=0.;
-    bool motion=true;
+    bool motion=true,roomBounces=false;
     std::vector<AngularGrid> bins;
     AngularGrid* grid(size_t i){return bins.empty()?nullptr:&bins[i];}
     bool parse(const QString& url){
         const auto parts=url.split('/');
         if(parts.size()<2)return false;
         const auto c=parts[0].split(',');
-        if(c.size()!=8&&c.size()!=10&&c.size()!=11)return false;
+        if(c.size()!=8&&c.size()!=10&&c.size()!=11&&c.size()!=13)return false;
         if(c.size()>=10){clientPower=std::clamp(c[8].toDouble(),-5.,32.);motion=c[9].toInt()!=0;}
-        if(c.size()==11){
+        if(c.size()>=11){
             int level=c[10].toInt();
             if(level<1||level>topStorey)return false;
             receiverZ=elevation(level);
@@ -68,6 +68,13 @@ struct Plan {
         software=options&1;air=options&2;heat=options&4;echoes=options&8;
         pulse=options&32;
         patch=options&64;
+        if(c.size()==13){
+            bool valid=false;
+            const auto height=c[11].toDouble(&valid);
+            if(!patch||!valid||!(height>=.1&&height<=2.9)||(c[12]!="0"&&c[12]!="1"))return false;
+            receiverZ+=(height-1.5)*10.;
+            roomBounces=c[12]=="1";
+        }
         if((pulse||patch)&&(software||heat||air))return false;
         if(pulse&&patch)return false;
         left=c[1].toDouble();top=c[2].toDouble();w=c[3].toDouble();h=c[4].toDouble();
@@ -342,7 +349,7 @@ QImage carrierPatch(const Plan& plan,QSize* size){
             const Point pos{plan.left+(x+.5)*stepX,plan.top+(y+.5)*stepY,plan.receiverZ};
             // Use the meter's full ray budget and material angles. The overview's
             // four-mirror shortlist can miss entire pairs of reflections here.
-            const auto path=receive(ap,pos,plan.walls);
+            const auto path=receive(ap,pos,plan.walls,-1.e9,8,nullptr,plan.roomBounces);
             auto& sample=samples[y*n+x];
             // Real part of E * exp(-j*w*t). Relative phases from the model use
             // exp(+j*w*t), hence the minus sign on every relative tap angle.

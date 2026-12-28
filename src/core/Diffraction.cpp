@@ -42,17 +42,22 @@ namespace {
 // The result is a field relative to the free-space ray without propagation
 // phase. The latter is restored by the excess delay in diffract().
 Phasor halfPlane(const Band& band,const Wall& wall,const Point& tip,const Point& tangent,
-                 const Point& source,const Point& receiver,double s1,double s2,double direct){
+                 const Point& source,const Point& receiver,double s1,double s2,double direct,double sinBeta){
     const auto a=scaled(source-tip,.1/s1);
     const auto b=scaled(receiver-tip,.1/s2);
-    const auto ca=std::clamp(dot(a,tangent),-1.,1.);
-    const auto cb=std::clamp(dot(b,tangent),-1.,1.);
+    // Wedge azimuths are measured in the plane normal to the edge. For
+    // the material response below, retain the actual 3-D incidence.
+    const auto ca=std::clamp(dot(a,tangent)/sinBeta,-1.,1.);
+    const auto cb=std::clamp(dot(b,tangent)/sinBeta,-1.,1.);
     // phi_1 = alpha, phi_2 = 2*pi - gamma for opposite faces.
     const double ua=std::sqrt(.5*(1.+ca)),va=std::sqrt(.5*(1.-ca));
     const double ub=std::sqrt(.5*(1.+cb)),vb=std::sqrt(.5*(1.-cb));
     const double minus=va*vb-ua*ub,plus=-ua*ub-va*vb;
     const double sinPlus=ua*vb-va*ub;
-    const double kL=2.*pi*band.frequency()*1.e6/c0*(s1*s2/(s1+s2));
+    // Sionna RT Technical Report (157-161). The 1/sin(beta) in the UTD
+    // coefficient cancels sqrt(sin^2(beta)) from F, leaving sin^2(beta)
+    // in the argument of the regularized transition.
+    const double kL=2.*pi*band.frequency()*1.e6/c0*(s1*s2/(s1+s2))*sinBeta*sinBeta;
     // At grazing the geometric ray is considered blocked, so use the
     // shadow-side limit (P.526-16, 102-105), not a 0/0 cotangent.
     auto signedTransition=[&](double cosine){
@@ -77,9 +82,8 @@ bool exposed(const Wall& screen,const Point& tip,const std::vector<Wall>& walls)
 
 void diffract(Path& path,const Site& ap,const Point& p,const std::vector<Wall>& walls,
               double floor,AngularGrid* grid){
-    // The lateral UTD approximation is for a vertical edge at equal heights.
-    // Do not create a shortcut around a slab using a 2-D construction.
-    if(path.metres<1.||p.z!=ap.at.z)return;
+    // No single-edge shortcut through a floor slab.
+    if(path.metres<1.||storeyAt(p.z)!=storeyAt(ap.at.z))return;
     std::vector<Hit> scratch;
     const double lambda=c0/(ap.band.frequency()*1.e6);
     // Keep at most the two strongest first-order lateral paths. A ray
@@ -98,9 +102,21 @@ void diffract(Path& path,const Site& ap,const Point& p,const std::vector<Wall>& 
         for(int side:{0,1}){
             auto tip=side?w.end:w.start;
             tip.z=ap.at.z;
+            double sinBeta=1.;
+            if(p.z!=ap.at.z){
+                // Fermat point on a vertical edge: both legs make the
+                // same angle to it (Keller cone, Sionna RT appendix C).
+                const double a=std::hypot(tip.x-ap.at.x,tip.y-ap.at.y);
+                const double b=std::hypot(tip.x-p.x,tip.y-p.y);
+                if(a+b<=0.)continue;
+                const double dz=p.z-ap.at.z;
+                tip.z+=dz*(a/(a+b));
+                if(!w.covers(tip.z))continue;
+                sinBeta=(a+b)/std::hypot(a+b,dz);
+            }
             const double s1=(tip-ap.at).length()*.1,s2=(tip-p).length()*.1;
             if(std::min(s1,s2)<lambda)continue;
-            const auto coefficient=halfPlane(ap.band,w,tip,side?scaled(axis,-1.):axis,ap.at,p,s1,s2,path.metres);
+            const auto coefficient=halfPlane(ap.band,w,tip,side?scaled(axis,-1.):axis,ap.at,p,s1,s2,path.metres,sinBeta);
             double power=std::norm(coefficient);
             if(power<1.e-14)continue;
             double loss=-dbm(power);

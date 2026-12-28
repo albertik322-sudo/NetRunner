@@ -18,7 +18,7 @@ Column {
         Txt {text:parent.label;muted:true;Layout.fillWidth:true;elide:Text.ElideRight;font.pixelSize:13}
         Txt {text:parent.value;mono:true;strong:true;color:parent.tint}
     }
-    Para {visible:!meter.graph.airPage;text:meter.graph.relief?"Чтобы выбрать другую точку, нажмите Esc и щёлкните на схеме.":meter.graph.locked?"Измеритель закреплён. Щёлкните на схеме для нового замера.":"Ведите курсор по схеме. Щелчок закрепит точку измерения."}
+    Para {visible:!meter.graph.airPage;text:meter.graph.relief?"Здесь показан замер на схеме на высоте 1,5 м. Щёлкните в 3D для отдельного замера. Esc вернёт к схеме.":meter.graph.locked?"Измеритель закреплён. Щёлкните на схеме для нового замера.":"Ведите курсор по схеме. Щелчок закрепит точку измерения."}
     Choice {
         width:parent.width
         objectName:"meterSource"

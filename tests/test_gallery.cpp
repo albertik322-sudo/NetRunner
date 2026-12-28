@@ -63,7 +63,7 @@ int main(int argc,char** argv){
     EXPECT(!b.openPreset("../01-campus")&&!b.openPreset("00-other"));
     EXPECT(b.previewPreset("01-campus/../../11-proxy").isEmpty());
     EXPECT(before==b.snapshot());
-    for(QString key:{"01-campus","02-coverage","03-reserve","04-lacp","05-assistant","07-cities","08-sites","09-incident","10-standby","11-proxy","12-home","13-dual","14-echo","16-screen","17-dualstack","18-access","19-watch","20-labels","21-vrf","22-ipsec","23-reflector","24-areas","25-natt","26-air","15-office","28-hidden","29-peering","30-vpnv4","31-ospf6","32-speed","33-pvst","34-relay6","35-filter6","36-half","37-nssa","38-mp6","39-zones","40-prefix","41-shares","42-cells","43-rip","44-quick","45-circuit","46-ports","47-call","48-gre","49-provider","50-native"}){
+    for(QString key:{"01-campus","02-coverage","03-reserve","04-lacp","05-assistant","07-cities","08-sites","09-incident","10-standby","11-proxy","12-home","13-dual","14-echo","16-screen","17-dualstack","18-access","19-watch","20-labels","21-vrf","22-ipsec","23-reflector","24-areas","25-natt","26-air","15-office","28-hidden","29-peering","30-vpnv4","31-ospf6","32-speed","33-pvst","34-relay6","35-filter6","36-half","37-nssa","38-mp6","39-zones","40-prefix","41-shares","42-cells","43-rip","44-quick","45-circuit","46-ports","47-call","48-gre","49-provider","50-native","51-room"}){
         if((key=="22-ipsec"||key=="25-natt")&&!vpn::wireAvailable)continue;
         auto demo=b.previewPreset(key);
         if(demo.isEmpty()){
@@ -1172,6 +1172,18 @@ int main(int argc,char** argv){
         if(key=="15-office"){
             EXPECT(b.configure(1,{{"op","station"},{"action","measure"},{"target","10.13.0.5"}}));
             b.advance(SEC);EXPECT(str(b.stationInfo(1),"response")=="22.0");
+        }
+        if(key=="51-room"){
+            EXPECT(b.walls().size()==22&&b.devices().size()==6);
+            const auto home=b.measure(-5,50,1).value(0).toMap();
+            const auto office=b.measure(-3,-49,2).value(0).toMap();
+            EXPECT(flag(home,"available")&&flag(office,"available"));
+            EXPECT(num(home,"frequency")==2437&&num(office,"frequency")==5190);
+            EXPECT(!home["echoes"].toList().isEmpty()&&!office["echoes"].toList().isEmpty());
+            EXPECT(b.probe(3,4));b.advance(2*SEC);
+            EXPECT(num(b.probeStatus(),"received")==1);
+            EXPECT(b.probe(5,6));b.advance(2*SEC);
+            EXPECT(num(b.probeStatus(),"received")==1);
         }
         if(key=="26-air"){
             EXPECT(b.walls().size()==3&&num(b.walls().first().toMap(),"id")==6);

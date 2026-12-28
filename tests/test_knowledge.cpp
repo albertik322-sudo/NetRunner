@@ -206,6 +206,16 @@ int main(int argc,char** argv){
             auto source=step.value(3).toInt();
             ++actions;
             expect(!step.value(0).toString().isEmpty()&&!step.value(1).toString().isEmpty(),name+" text");
+            if(type=="room"){
+                const auto mode=step.value(4).toString();
+                expect(flag(sample,"room")&&flag(sample,"coverage")&&!bridge.walls().isEmpty(),name+" floor plan");
+                expect(mode=="view"||mode=="pulse"||mode=="section",name+" rendering mode");
+                if(mode=="view"){
+                    expect(source==0&&bridge.devices().size()>=2,name+" all transmitters");
+                    continue;
+                }
+                expect(str(bridge.info(source),"type")=="ap"&&flag(bridge.info(source)["radio"].toMap(),"enabled"),name+" enabled AP");
+            }
             if(type=="plan"||type=="diagnose"||type=="traffic")continue;
             auto origin=bridge.info(source);
             expect(source>0&&!origin.isEmpty(),name+" source");

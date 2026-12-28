@@ -476,6 +476,41 @@
             if(which)tutor.point({id:6,section:"services",part:which},"")
             else tutor.point({id:1,section:"tools",part:name==="ntpTool"?"ntp":"trace",extra:"192.168.20.10"},"")
         }
+        if(["roomDemo","roomDemoDark","roomSection","roomSingle","roomPlan","roomFlat","roomRays","roomCeiling","roomOptions","roomPaths","roomClose","roomReverse","roomPulse","roomReflect","roomRise","roomPair"].includes(name)){
+            // Exercise the same editable project that ships in the gallery.
+            if(!sim.openPreset("51-room"))return
+            Theme.dark=name==="roomDemoDark"
+            clearPick();collapsed=true
+            stage.showCoverage=true;stage.relief=name!=="roomPlan"&&name!=="roomFlat"
+            stage.fit()
+            if(name==="roomPlan"&&!stage.planMode)stage.togglePlan()
+            if(stage.relief)Qt.callLater(()=>{
+                const panel=sceneItem(stage,"waveSurface")
+                if(!panel)return
+                if(name==="roomSection"){panel.section=true;panel.heightM=1.1}
+                if(name==="roomSingle"){panel.selected=2;panel.yaw=-34;panel.pitch=32}
+                if(name==="roomReverse"){panel.yaw=144;panel.pitch=28;panel.solid=true}
+                if(["roomRays","roomCeiling","roomPaths","roomClose"].includes(name)){
+                    panel.selected=1
+                    panel.position(Qt.point(64,-24),"")
+                    panel.yaw=-19;panel.pitch=34
+                    if(name==="roomCeiling"){panel.horizontalEchoes=true;panel.heightM=2.2}
+                    if(name==="roomPaths")sceneItem(panel,"surfacePaths").clicked()
+                    if(name==="roomClose")panel.detail()
+                }
+                if(name==="roomOptions")sceneItem(panel,"surfaceOptions").clicked()
+                if(["roomPulse","roomReflect","roomRise","roomPair"].includes(name)){
+                    Theme.dark=true
+                    panel.yaw=-20;panel.pitch=34
+                    panel.selected=name==="roomPair"?0:1
+                    if(name==="roomRise"){panel.horizontalEchoes=true;panel.pitch=23}
+                    if(name==="roomReflect")panel.position(Qt.point(64,-24),"")
+                    panel.sendPulse()
+                    panel.seek(name==="roomReflect"?14.5:name==="roomPair"?6.4:name==="roomRise"?4.35:9.1)
+                }
+            })
+            return
+        }
         if(["waveShow","waveShowDark","wavePulse","wavePulseDark","waveRelief","waveReliefDark","waveReliefSix","waveReliefFive","waveMicro","waveMicroDark","waveMicroSix","waveSiteDark"].includes(name)){
             sim.openPreset("26-air")
             Theme.dark=name.endsWith("Dark")||name.endsWith("Six")||name.endsWith("Five")

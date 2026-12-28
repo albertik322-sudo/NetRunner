@@ -14,7 +14,7 @@
 namespace net::rf {
 constexpr double c0=299792458.;
 constexpr double pi=3.14159265358979323846;
-// Antennas are at the storey mid-plane. Heights use the same units as x,y.
+// The storey mid-plane is the default antenna height. Same units as x,y.
 constexpr int topStorey=16;
 constexpr double storeyPitch=30.;
 constexpr double elevation(int level){return (level-1)*storeyPitch;}
@@ -40,14 +40,18 @@ struct Wall {
     int storey=1;
     bool covers(double z)const{return std::abs(z-elevation(storey))<storeyPitch*.5-1.e-8;}
     int loss(int band)const{return band==24?db24:band==60&&db6>=0?db6:db5;}
-    double crossing(const Point& source,const Point& receiver)const{
+    double planCrossing(const Point& source,const Point& receiver)const{
         auto ray=receiver-source,barrier=end-start;
         double det=cross(ray,barrier);
         if(std::abs(det)<1e-8)return -1;
         double u=cross(start-source,barrier)/det;
         double v=cross(start-source,ray)/det;
+        return u>1e-7&&u<1-1e-7&&v>=-1e-7&&v<=1+1e-7?u:-1;
+    }
+    double crossing(const Point& source,const Point& receiver)const{
+        const double t=planCrossing(source,receiver);
         // A ray exactly on a slab boundary passes through the slab once.
-        return u>1e-7&&u<1-1e-7&&v>=-1e-7&&v<=1+1e-7&&covers(source.z+ray.z*u)?u:-1;
+        return t>0&&covers(source.z+(receiver.z-source.z)*t)?t:-1;
     }
 };
 struct Band {

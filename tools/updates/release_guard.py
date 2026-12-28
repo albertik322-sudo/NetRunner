@@ -10,6 +10,7 @@ QA_MARKERS = (
     'NR_NETLAB_PROBE_V1', 'NR_NETLAB_GUEST_V1',
     '--provider-check', '--lease-check', '--lease-images', '--native6-check', '--native6-images', '--gre-check', '--gre-images', '--station-check', '--station-images', '--screen-check', '--screen-images', '--dns-check', '--dns-images', '--air-images',
     '--cable-check', '--cable-images', '--speed-check', '--speed-images', '--tree-check', '--tree-images', '--ospf-check', '--ospf-images', '--bgp-check', '--bgp-images', '--ipv6-check', '--ipv6-images',
+    '--room-check', 'roomDemoDark', 'roomFlat', 'InteractionRoom.inc',
     '--arrival-check', '--palette-hover-check', '--canvas-check', '--canvas-images', '--choices-check', '--choices-images', '--pet-check', '--pet-images', '--draft-check',
     '--capture', '--test-ui', '--pan-test', '--dev-ui', '--ui-percent', '--qml-startup',
     '--samsung', '--virtual-display', '--screens', '--air-check',
@@ -50,7 +51,7 @@ def check_names(names, product='NetRunner'):
                 or path.name.endswith(('.cpio.gz', '.cpio.xz', '.cpio.zst'))
                 or path.name in {'report-fixture.json', 'reportharness.h', 'reports.sqlite3-journal'}
                 or path.suffix in PRIVATE
-                or path.name.startswith(('test_', 'review.qml.', 'interactionair.', 'interactionarrival.', 'interactionhover.', 'parallel_ui.'))
+                or path.name.startswith(('test_', 'review.qml.', 'interactionair.', 'interactionarrival.', 'interactionhover.', 'interactionroom.', 'parallel_ui.'))
                 or (path.suffix == '.exe' and str(path) != app)):
             raise ValueError(f'Developer file in application: {raw}')
     if PurePosixPath(app) not in seen:

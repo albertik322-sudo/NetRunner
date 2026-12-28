@@ -424,6 +424,7 @@ ApplicationWindow {
             stage.showCoverage=!!sample?.coverage
             stage.heatMap=false
             stage.fit()
+            if(sample?.room&&!stage.planMode)stage.togglePlan()
         })
     }
     function toSample(){
@@ -467,6 +468,12 @@ ApplicationWindow {
     function trySample(step){
         if(step.unavailable){message(step.unavailable);return}
         let kind=step[2],id=step[3],data=step[4]
+        if(kind==="room"){
+            toSample()
+            stage.demonstrateRoom(id,data)
+            return
+        }
+        if(stage.relief)stage.relief=false
         if(kind==="plan"){openPlanner();return}
         if(kind==="diagnose"){diagnose();return}
         if(kind==="traffic"){

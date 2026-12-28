@@ -22,7 +22,7 @@ Item {
     // Keep an extra strip around the view and move it in increments. This
     // preserves spatial resolution in a room even with a long free-space path.
     readonly property var frame:{
-        if(!radio.id)return ({})
+        if(!radio.id||(graph.relief&&!graph.naturalScale))return ({})
         const visibleX=graph.width/graph.zoom,visibleY=graph.height/graph.zoom
         const dx=Math.max(16,Math.ceil(visibleX/7)),dy=Math.max(16,Math.ceil(visibleY/7))
         let x=dx*Math.floor((graph.worldX(0)-center.x)/dx-.5)
@@ -37,21 +37,14 @@ Item {
             h=w*.8
             x=focus.x-center.x-w*.5
             y=focus.y-center.y-h*.5
-        }else if(graph.relief){
-            // Preserve a common physical scale across bands. Limit the
-            // sampling area so a short carrier never aliases at campus zoom.
-            const extent=Math.max(300,Math.min(600,w))
-            w=extent
-            h=extent*Math.max(.65,Math.min(.94,graph.height/graph.width))
-            const target=graph.focusPoint
-            x=Math.max(-w*.68,Math.min(-w*.32,(target.x-center.x-w)*.5))
-            y=Math.max(-h*.68,Math.min(-h*.32,(target.y-center.y-h)*.5))
         }
         const options=(software?1:0)+(inspect?2:0)+(graph.heatMap?4:0)+(radio.reflections?8:0)+
                       (observed?16:0)+(pulse&&!software?32:0)+(natural?64:0)
         const resolution=graph.relief?1.2:Math.min(3.2,Math.max(.012,Math.round(graph.zoom*12)/12))
-        let data=[[options,x,y,w,h,resolution,
-                   graph.sources.length,"v2",software?graph.receiverPower:15,software&&(!Theme.motion||pulse)?0:1,graph.radioStorey].join(",")]
+        const header=[options,x,y,w,h,resolution,graph.sources.length,"v2",software?graph.receiverPower:15,
+                      software&&(!Theme.motion||pulse)?0:1,natural&&graph.patchStorey?graph.patchStorey:graph.radioStorey]
+        if(natural)header.push(graph.patchHeight,graph.patchBounces?1:0)
+        let data=[header.join(",")]
         function includeSite(d,power){
             let p=graph.pos(d.id)
             let flags=(d.measured?1:0)+(d.reflections?2:0)+(d.wifi6?4:0)

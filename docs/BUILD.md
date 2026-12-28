@@ -4,9 +4,9 @@
 
 ## Подготовка Windows x64
 
-Для сборки версии 1.7.2 использовались PowerShell 7, Python 3.12 и следующие компоненты.
+Для сборки версии 1.7.3 использовались PowerShell 7, Python 3.12 и следующие компоненты.
 
-- Qt 6.8.3 для MinGW 64-bit с Qt Quick, Quick Controls, SVG, Network и Concurrent.
+- Qt 6.8.3 для MinGW 64-bit с Qt Quick, Quick Controls, SVG, Network и Concurrent. Для сборки 3D-сцены нужны заголовки QRhi и цель `Qt6::GuiPrivate` той же версии. Они не требуются при сборке только ядра.
 - MinGW 13.1 (64-bit), CMake 3.21 или новее и Ninja. Сценарий использует каталоги стандартной установки Qt.
 - Стабильный Rust и Cargo через rustup, целевая платформа `x86_64-pc-windows-msvc`. Нужны компоновщик MSVC x64 и Windows SDK из Visual Studio Build Tools. C++-приложение собирает MinGW, а сетевой модуль на Rust подключается как DLL через C ABI.
 - Для установщика нужен Inno Setup 6. При отсутствии параметра `-InnoCompiler` сценарий получает Tools.InnoSetup 6.4.3 из NuGet и проверяет SHA-256 перед распаковкой.
@@ -29,15 +29,28 @@ rustup target add x86_64-pc-windows-msvc
 .\build.ps1 -QtHome D:\Qt -FullUi -UiJobs 3
 ```
 
-Первая команда проверяет два размера окна. Вторая выполняет полную серию, включая уроки, протоколы и масштабирование. Значение `-UiJobs` задаёт от одного до трёх одновременных процессов. На стенде с небольшой видеопамятью начните с одного. CTest отдельно запускает до трёх процессов в зависимости от `-Jobs`.
+Первая команда проверяет два размера окна. Вторая выполняет полную серию, включая уроки, протоколы, 3D-сцену и масштабирование. Значение `-UiJobs` задаёт от одного до трёх одновременных процессов. На стенде с небольшой видеопамятью начните с одного. CTest отдельно запускает до трёх процессов в зависимости от `-Jobs`.
 
 Можно запустить только выбранные сценарии на готовой тестовой сборке.
 
 ```powershell
-.\tests\parallel_ui.ps1 -BuildDirectory .\out\Release-tests -Jobs 3 -Groups palette-hover,arrival,quiz -Sizes 1050x660,1550x886
+.\tests\parallel_ui.ps1 -BuildDirectory .\out\Release-tests -Jobs 3 -Groups room,air,palette-hover -Sizes 1050x660,1550x886
 ```
 
 В каталоге сборки откройте `ui-runs`. Для каждого запуска есть отдельный подкаталог с `summary.json` и журналами. Исполняемый файл из пользовательского архива для этих проверок не подходит.
+
+## Шейдеры помещения
+
+Готовые шейдеры находятся в `src/ui/assets`. При изменении исходников используйте `qsb` из Qt Shader Tools версии 6.8.3. Из корня репозитория выполните команды ниже, подставив путь к инструменту своего комплекта Qt.
+
+```powershell
+foreach ($file in 'room.vert','room.frag','roomfield.vert','roomfield.frag') {
+    & 'D:\Qt\6.8.3\mingw_64\bin\qsb.exe' --qt6 -o "src/ui/assets/$file.qsb" "src/ui/$file"
+    if ($LASTEXITCODE) { throw "Не удалось собрать $file" }
+}
+```
+
+`RoomScene` читает координаты из открытой схемы. `RoomView` запускает расчёт полей `RoomVolume` в двух рабочих потоках и передаёт в `RoomRenderer` только готовые снимки. Поворот и масштабирование камеры обходятся без повторной трассировки. Тесты `roomphysics`, `roomvolume`, `roomscene`, `roomdevices` и `roomview` проверяют математику, сетку, геометрию, смену этажа и отмену заданий. Для проверки вывода на видеокарте запустите сценарий `room`.
 
 ## Поиск по исходникам C++
 
@@ -67,15 +80,15 @@ $env:PATH = "$qt\6.8.3\mingw_64\bin;$qt\Tools\mingw1310_64\bin;$qt\Tools\Ninja;$
 | Результат в `dist` | Назначение |
 | --- | --- |
 | `NetRunner\NetRunner.exe` | Запуск с библиотеками из той же папки |
-| `NetRunner-1.7.2-Setup-x64.exe` | Установка для текущей учётной записи Windows |
-| `NetRunner-1.7.2-Portable-x64.zip` | Архив всей папки приложения |
+| `NetRunner-1.7.3-Setup-x64.exe` | Установка для текущей учётной записи Windows |
+| `NetRunner-1.7.3-Portable-x64.zip` | Архив всей папки приложения |
 | `SHA256SUMS.txt` | Контрольные суммы обоих файлов |
 
 Проверить содержимое ZIP и установщика по каждому файлу можно без установки. В отдельном окружении Python выполните следующие команды.
 
 ```powershell
 python -m pip install binary-refinery==0.11.3
-python -X utf8 tools\verify_distribution.py 1.7.2
+python -X utf8 tools\verify_distribution.py 1.7.3
 ```
 
 Для независимого разбора кадров см. [проверку протоколов](VALIDATION.md).

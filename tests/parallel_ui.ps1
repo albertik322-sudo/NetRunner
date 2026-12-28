@@ -28,7 +28,7 @@ if ($cache.BUILD_TESTING -notin 'ON','TRUE','1' -or $cache.NETTRACER_GUI -notin 
 # No arbitrary options, external files, live update checks or report delivery.
 $allowed = ('quiz school default finals advanced illustration inter knowledge basics letters ' +
     'arrival palette-hover palette choices pet canvas layouts stars touch draft feedback ' +
-    'air rf station screen cable bgp ospf ipsec gre ipv6 native6 dns apps provider lease ' +
+    'air room rf station screen cable bgp ospf ipsec gre ipv6 native6 dns apps provider lease ' +
     'tree speed snmp service rescue burst conflict defer report update update-report scale').Split(' ')
 $cases = [ordered]@{}
 function Add-UiScenario([string]$Group, [string]$Size, [int]$Scale) {
@@ -40,10 +40,10 @@ function Add-UiScenario([string]$Group, [string]$Size, [int]$Scale) {
 }
 if ($Full) {
     foreach ($group in $allowed) { Add-UiScenario $group '1050x660' 100 }
-    foreach ($group in 'default school pet choices advanced air bgp feedback ipv6 ospf screen station draft cable gre dns speed tree provider lease native6 scale arrival palette-hover canvas'.Split(' ')) {
+    foreach ($group in 'default school pet choices advanced air room bgp feedback ipv6 ospf screen station draft cable gre dns speed tree provider lease native6 scale arrival palette-hover canvas'.Split(' ')) {
         Add-UiScenario $group '1550x886' 100
     }
-    foreach ($group in 'arrival','palette-hover','cable') {
+    foreach ($group in 'arrival','palette-hover','room','cable') {
         Add-UiScenario $group '1050x660' 80
         Add-UiScenario $group '1550x886' 125
         Add-UiScenario $group '1700x964' 145

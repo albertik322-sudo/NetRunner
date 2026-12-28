@@ -16,11 +16,20 @@ Rectangle {
     property real zoom:1
     property real panX:0
     property real panY:0
+    // Zoom changes distances on screen. Symbols and hit areas stay usable
+    // even when a few metres of floor fill the entire viewport.
+    property var planView:null
+    readonly property bool planMode:planView!==null
+    readonly property real maxZoom:planMode?32:3.2
+    readonly property real markerScale:planMode?Math.min(1,1/zoom):1
+    readonly property real deviceScale:planMode?Math.min(1,.64/zoom):1
+    readonly property real labelScale:planMode?1.32:legibility
     property bool snap:true
     property bool leftPan:true
     property bool grid:true
     // Keep the grid and the ruler on the same interval, even between zoom presets.
     readonly property real cellUnits:{
+        if(planMode&&zoom>=7)return zoom>=14?1:2
         let step=Theme.unitsPerMetre/2
         while(step*Math.max(.012,zoom)<14)step*=2
         return step
@@ -143,8 +152,32 @@ Rectangle {
     onHeatMapChanged:if(heatMap)pulseActive=false
     property bool relief:false
     property bool naturalScale:false
+    function demonstrateRoom(id,mode){
+        if(id&&!radios.some(ap=>ap.id===id)){
+            app.message("Выбранная точка недоступна. Проверьте питание и Wi-Fi.",true)
+            return
+        }
+        showCoverage=true;suppressCoverage=false;heatMap=false;airPage=false;pulseActive=false
+        if(!canProject){
+            app.message(GraphicsInfo.api===GraphicsInfo.Software?
+                "Для объёмного вида нужно аппаратное ускорение. Сигнал можно изучить на плане через «Замер».":
+                "Включите точку доступа и откройте «Волны».",true)
+            return
+        }
+        if(!planMode)togglePlan()
+        relief=true
+        const panel=surfaceView.item as WaveSurface
+        if(panel)panel.demonstrate(id,mode)
+    }
+    // Coordinates of the optional true-scale patch. The room itself uses
+    // all enabled radios, including those outside the current 2D viewport.
+    property int patchSource:0
+    property int patchStorey:0
+    property point patchPoint
+    property real patchHeight:1.5
+    property bool patchBounces:false
     readonly property bool canProject:GraphicsInfo.api!==GraphicsInfo.Software&&
-        !wallTool&&!pulseActive&&!heatMap&&!airPage&&displayRadio&&sources.length>0
+        !wallTool&&!pulseActive&&!heatMap&&!airPage&&displayRadio&&radios.length>0
     readonly property bool surfaceReady:!relief||!!(surfaceView.item as WaveSurface)?.ready
     readonly property int focusClient:{
         if(!relief)return 0
@@ -153,13 +186,16 @@ Rectangle {
         return points.find(p=>p.ap===sources[0]?.id&&Theme.station(p.type)&&(p.storey||1)===radioStorey)?.id||0
     }
     readonly property point focusPoint:{
+        if(naturalScale&&patchSource)return patchPoint
         if(meterTool)return samplePoint
         if(focusClient)return pos(focusClient)
         const ap=pos(sources[0]?.id||0)
         return Qt.point(ap.x+30,ap.y)
     }
     onCanProjectChanged:if(!canProject&&relief)Qt.callLater(()=>{if(!canProject)relief=false})
-    onReliefChanged:if(!relief)naturalScale=false
+    onReliefChanged:if(!relief){
+        naturalScale=false;patchSource=0;patchStorey=0;patchHeight=1.5;patchBounces=false
+    }
     onDisplayRadioChanged:if(!displayRadio)pulseActive=false
     Connections {
         target:board.app
@@ -194,12 +230,16 @@ Rectangle {
     property real phase
     readonly property bool wallTool:app.tool==="wall"
     readonly property bool meterTool:app.tool==="meter"
-    readonly property bool radioMode:wallTool||meterTool||(!suppressCoverage&&(showCoverage||app.pane==="wall"||app.info.type==="ap"||(Theme.station(app.info.type)&&app.section==="radio")))
-    readonly property bool displayRadio:radioMode&&!sparse&&!hint
-    readonly property bool toolsVisible:displayRadio&&(radios.length||wallTool||meterTool)
+    readonly property bool radioMode:wallTool||meterTool||(!suppressCoverage&&(planMode||showCoverage||app.pane==="wall"||app.info.type==="ap"||(Theme.station(app.info.type)&&app.section==="radio")))
+    // The topology overview replaces only the 2D device delegates. Keep the
+    // radio tools and the independently sampled 3D room for explicit Wi-Fi work.
+    readonly property bool displayRadio:radioMode&&!hint&&
+        (!sparse||relief||showCoverage||planMode||meterTool||wallTool)
+    readonly property bool toolsVisible:displayRadio&&(radios.length||wallTool||meterTool)||(planMode&&!hint)
+    onSuppressCoverageChanged:if(suppressCoverage&&planMode)togglePlan()
     readonly property bool radioReady:{
         if(!displayRadio)return true
-        if(relief&&!surfaceReady)return false
+        if(relief)return surfaceReady
         if(fields.count!==sources.length)return false
         for(let i=0;i<fields.count;++i){
             const field=fields.itemAt(i)
@@ -209,6 +249,10 @@ Rectangle {
     }
     readonly property var sources:{
         if(!displayRadio)return []
+        if(relief&&naturalScale&&patchSource){
+            const ap=radios.find(d=>d.id===patchSource)
+            if(ap)return [ap]
+        }
         if(meterTool&&reading.id)return radios.filter(d=>d.id===reading.id)
         if(relief){
             const chosen=radios.find(d=>d.id===app.selected)||radios.find(d=>d.id===app.info.radio?.ap)
@@ -259,7 +303,7 @@ Rectangle {
     function sampleHere(at,fixed){
         const p=Qt.point(worldX(at.x),worldY(at.y))
         if(fixed){
-            const client=points.find(d=>Theme.station(d.type)&&Math.hypot(d.x-p.x,d.y-p.y)<35)
+            const client=points.find(d=>Theme.station(d.type)&&Math.hypot(d.x-p.x,d.y-p.y)<35*deviceScale)
             if(client){pinReceiver(client.id);return}
         }
         if(receiverId){meterStorey=radioStorey;receiverId=0;receiverPower=15}
@@ -276,6 +320,7 @@ Rectangle {
             if(board.meterTool)Qt.callLater(board.readSignal)
         }
         function onReset(){
+            if(board.planMode)board.togglePlan()
             board.relief=false;board.showDistances=false;board.clearTuning()
             board.airPage=false;board.initialRadio=({})
             board.showCoverage=[13,14,15].includes(network.practiceId)
@@ -302,13 +347,14 @@ Rectangle {
     readonly property var labelSpace:{
         let limits={}
         if(overview||paintedNodes.length<2)return limits
+        const unit=labelScale*deviceScale
         let seats=paintedNodes.map(d=>({id:d.id,p:offsets[d.id]||d})).sort((a,b)=>a.p.x-b.p.x)
         for(let i=0;i<seats.length;i++){
             const a=seats[i]
             for(let j=i+1;j<seats.length;j++){
-                const b=seats[j],span=Math.floor((b.p.x-a.p.x)/legibility)-6
+                const b=seats[j],span=Math.floor((b.p.x-a.p.x)/unit)-6
                 if(span>=152)break
-                if(Math.abs(b.p.y-a.p.y)>44*legibility)continue
+                if(Math.abs(b.p.y-a.p.y)>(planMode?24:44)*unit)continue
                 limits[a.id]=Math.max(32,Math.min(span,limits[a.id]||152))
                 limits[b.id]=Math.max(32,Math.min(span,limits[b.id]||152))
             }
@@ -353,7 +399,7 @@ Rectangle {
         return offset
     }
     function wirePoint(wire,id){
-        let v=pos(id),lane=wireSpacing[wire]||0
+        let v=pos(id),lane=(wireSpacing[wire]||0)*deviceScale
         if(!lane||!byWire[wire])return v
         let l=byWire[wire]
         let a=pos(Math.min(l.a,l.b)),b=pos(Math.max(l.a,l.b))
@@ -414,13 +460,64 @@ Rectangle {
     property int padBottom:58
     function worldX(x){return (x-panX)/zoom}
     function worldY(y){return (y-panY)/zoom}
+    // A long wall at plan zoom can exceed a GPU texture. Rasterise only
+    // the visible span, keeping the 9 px hatching and 14 px dashes in phase.
+    function patternWindow(origin,dx,dy,length){
+        if(!planMode||length<=4096)return {start:0,span:length}
+        const span=Math.max(4096,Math.ceil(Math.hypot(width,height)/(zoom*markerScale))+252)
+        if(length<=span)return {start:0,span:length}
+        const cx=worldX(width/2)-origin.x,cy=worldY(height/2)-origin.y
+        const center=(cx*dx+cy*dy)/(Math.max(.001,Math.hypot(dx,dy))*markerScale)
+        const start=126*Math.floor(Math.max(0,Math.min(center,length)-span/2)/126)
+        return {start:start,span:Math.min(length-start,span)}
+    }
     function align(x){return Math.round(x/snapUnits)*snapUnits}
     function pos(id){
         let n=offsets[id]||nodes[id]
         return n?Qt.point(n.x,n.y):Qt.point(0,0)
     }
+    function togglePlan(){
+        const saved=planView
+        if(!saved){
+            planView={zoom:zoom,x:panX,y:panY,w:width,h:height,fitted:fitted}
+            fit()
+            return
+        }
+        fitted=false
+        planView=null
+        zoom=saved.zoom
+        panX=saved.x+(width-saved.w)/2
+        panY=saved.y+(height-saved.h)/2
+        fitted=saved.fitted
+        if(fitted&&(width!==saved.w||height!==saved.h))fit()
+    }
+    function fitPlan(){
+        // Frame physical endpoints, with a screen-space margin for names.
+        // A radio horizon or a large group note must not shrink a small room.
+        let left=Infinity,top=Infinity,right=-Infinity,bottom=-Infinity
+        const include=(x,y)=>{
+            left=Math.min(left,x);right=Math.max(right,x)
+            top=Math.min(top,y);bottom=Math.max(bottom,y)
+        }
+        for(const d of points)include(d.x,d.y)
+        for(const w of sim.walls){include(w.x,w.y);include(w.x2,w.y2)}
+        if(!isFinite(left)){left=-40;right=40;top=-30;bottom=30}
+        const available=height-topInset-padBottom,cx=(left+right)/2,cy=(top+bottom)/2
+        let target=Math.min(maxZoom,(width-48)/Math.max(20,right-left),(available-48)/Math.max(20,bottom-top))
+        // Only reserve a full caption margin where there is a device rather
+        // than a wall at the outside edge of the floor.
+        for(const d of points){
+            if(d.x!==cx)target=Math.min(target,(width/2-72)/Math.abs(d.x-cx))
+            if(d.y!==cy)target=Math.min(target,(available/2-48)/Math.abs(d.y-cy))
+        }
+        zoom=Math.max(.012,target)
+        panX=Math.round(width/2-cx*zoom)
+        panY=Math.round(topInset+available/2-cy*zoom)
+        fitted=true
+    }
     function fit(){
         if(width<1||height<1)return
+        if(planMode){fitPlan();return}
         let minX=Infinity,minY=Infinity,maxX=-Infinity,maxY=-Infinity
         for(let d of points){minX=Math.min(minX,d.x-84);maxX=Math.max(maxX,d.x+84);minY=Math.min(minY,d.y-43);maxY=Math.max(maxY,d.y+91)}
         for(let w of sim.walls){minX=Math.min(minX,w.x-22,w.x2-22);maxX=Math.max(maxX,w.x+22,w.x2+22);minY=Math.min(minY,w.y-22,w.y2-22);maxY=Math.max(maxY,w.y+22,w.y2+22)}
@@ -441,7 +538,7 @@ Rectangle {
     function centerDevice(d){fitted=false;zoom=Math.max(zoom,1);panX=width/2-d.x*zoom;panY=height/2-d.y*zoom}
     function scaleAt(factor,x,y){
         let wx=worldX(x),wy=worldY(y)
-        zoom=Math.max(.012,Math.min(3.2,zoom*factor))
+        zoom=Math.max(.012,Math.min(maxZoom,zoom*factor))
         panX=x-wx*zoom;panY=y-wy*zoom;fitted=false
     }
     function drag(ids,dx,dy){
@@ -706,7 +803,7 @@ Rectangle {
         x:board.panX;y:board.panY;scale:board.zoom;transformOrigin:Item.TopLeft
         Repeater {
             id:fields
-            model:board.sources.length
+            model:board.relief?0:board.sources.length
             delegate:RadioField {
                 required property int index
                 graph:board;radio:board.sources[index]||({})
@@ -720,10 +817,13 @@ Rectangle {
             sourceComponent:DistanceRings {graph:board;badge:meterRay.badgeRect}
         }
         Repeater {
-            model:board.sparse?0:board.barriers.length
+            model:board.sparse&&!board.displayRadio?0:board.barriers.length
             delegate:Partition{
                 required property int index
                 graph:board;spec:board.barriers[index]||({x:0,y:0,x2:0,y2:0})
+                // In the plan a wall can be grabbed where a link crosses it.
+                z:board.planMode?(selected?1.5:1):0
+                enabled:!board.planMode||(spec.storey||1)===board.radioStorey
                 opacity:board.displayRadio&&!selected&&(spec.storey||1)!==board.radioStorey ? 0.28 : 1
             }
         }
@@ -741,8 +841,11 @@ Rectangle {
                 visible:modelData.id!==undefined
                 property var a:board.wirePoint(modelData.id,modelData.a)
                 property var b:board.wirePoint(modelData.id,modelData.b)
-                property real dx:b.x-a.x
-                property real dy:b.y-a.y
+                // Work in local pixels from endpoint A so that dashes, LEDs
+                // and mouse targets stay small without moving endpoint B.
+                scale:board.markerScale
+                property real dx:(b.x-a.x)/scale
+                property real dy:(b.y-a.y)/scale
                 property real len:Math.sqrt(dx*dx+dy*dy)
                 property bool selected:app.selection.includes(modelData.id)
                 property bool hot:wireMouse.containsMouse||(selected&&!app.testing)
@@ -773,7 +876,9 @@ Rectangle {
                     Canvas {
                         visible:wire.wireless&&!wire.activeNow&&!wire.recent&&!wire.highlighted
                         property color tint:wire.hot?Theme.accent:wire.modelData.left==="joining"?Theme.amber:Theme.device("ap")
-                        anchors.fill:parent
+                        readonly property var strip:board.planMode&&parent.width>4096?
+                            board.patternWindow(wire.a,wire.dx,wire.dy,parent.width):null
+                        x:strip?.start??0;width:strip?.span??parent.width;height:parent.height
                         onTintChanged:requestPaint()
                         onVisibleChanged:if(visible)requestPaint()
                         onWidthChanged:if(visible)requestPaint()
@@ -808,7 +913,8 @@ Rectangle {
                             property int device:index?wire.modelData.b||0:wire.modelData.a||0
                             property string port:index?wire.modelData.pb||"":wire.modelData.pa||""
                             property string token:"end"+wire.modelData.id+"x"+index
-                            property real offset:Math.min(wire.len*.38,Math.abs(wire.dy)>Math.abs(wire.dx)&&((index===0&&wire.dy>0)||(index===1&&wire.dy<0))?96:(board.nodes[device]?.type==="switch"?60:50))
+                            readonly property bool below:Math.abs(wire.dy)>Math.abs(wire.dx)&&((index===0&&wire.dy>0)||(index===1&&wire.dy<0))
+                            property real offset:Math.min(wire.len*.38,(below?96:board.nodes[device]?.type==="switch"?60:50)*board.deviceScale/wire.scale)
                             x:(index?wire.len-offset:offset)-width/2;y:(cableAxis.height-height)/2
                             width:12;height:12;radius:6;color:wire.failed?Theme.red:wire.highlighted?Theme.green:Theme.status(index?wire.modelData.right:wire.modelData.left)
                             border.color:Theme.paper;border.width:2
@@ -845,7 +951,7 @@ Rectangle {
             property point a:board.pos(app.sourceId)
             property real dx:board.worldX(board.pointer.x)-a.x
             property real dy:board.worldY(board.pointer.y)-a.y
-            x:a.x;y:a.y;height:2;width:Math.sqrt(dx*dx+dy*dy)
+            x:a.x;y:a.y;height:2*board.markerScale;width:Math.sqrt(dx*dx+dy*dy)
             transformOrigin:Item.Left;rotation:Math.atan2(dy,dx)*180/Math.PI;color:Theme.accent
         }
         Repeater {
@@ -867,6 +973,8 @@ Rectangle {
                     (["switch","ap"].includes(modelData.type)===["switch","ap"].includes(board.nodes[app.sourceId]?.type))!==(app.cableType==="cross") ||
                     !(sim.info(uid).ports||[]).some(p=>!p.sub&&!p.loopback&&!p.gre&&!p.used&&!p.radio))
                 x:board.pos(uid).x;y:board.pos(uid).y
+                z:board.planMode?2:0
+                scale:board.deviceScale
                 opacity:modelData.power?1:.64
                 Rectangle {
                     visible:dev.passing
@@ -898,7 +1006,7 @@ Rectangle {
                         anchors.bottom:parent.top;anchors.bottomMargin:4
                         width:markText.implicitWidth+14;height:22;radius:5;color:Theme.paper
                         border.color:parent.ink
-                        scale:1/board.zoom;transformOrigin:Item.Bottom
+                        scale:1/(board.zoom*dev.scale);transformOrigin:Item.Bottom
                         Txt {
                             id:markText;anchors.centerIn:parent;strong:true;font.pixelSize:12;mono:true
                             color:adjusting.ink
@@ -908,7 +1016,7 @@ Rectangle {
                 }
                 Rectangle {
                     objectName:"labelBox"+dev.uid
-                    visible:!board.overview||dev.selected;y:38;x:-width/2;scale:board.legibility;transformOrigin:Item.Top
+                    visible:!board.overview||dev.selected;y:38;x:-width/2;scale:board.labelScale;transformOrigin:Item.Top
                     width:Math.min(board.labelSpace[dev.uid]||152,Math.max(nodeTitle.implicitWidth,addr.visible?addr.implicitWidth:0)+10)
                     height:addr.visible?42:23;radius:3;color:Theme.dark?"#ed202b35":"#f5ffffff"
                     Txt {id:nodeTitle;width:parent.width-6;anchors.horizontalCenter:parent.horizontalCenter;horizontalAlignment:Text.AlignHCenter;elide:Text.ElideRight;text:dev.modelData.name;font.pixelSize:15;strong:true;color:dev.selected?Theme.accent:Theme.ink}
@@ -925,7 +1033,7 @@ Rectangle {
                             return dev.modelData.ip||dev.modelData.ip6||""
                         }
                         width:Math.min(parent.width-8,implicitWidth);elide:Text.ElideMiddle
-                        visible:text!==""&&board.zoom>=.52&&!app.testing&&(board.labelSpace[dev.uid]||152)>=58
+                        visible:!board.planMode&&text!==""&&board.zoom>=.52&&!board.app.testing&&(board.labelSpace[dev.uid]||152)>=58
                     }
                 }
                 MouseArea{
@@ -945,6 +1053,7 @@ Rectangle {
                     onExited:{portName="";tooltip.hide(token)}
                     ToolTip.visible:containsMouse&&!pressed&&!portName&&!tooltip.open;ToolTip.delay:625
                     ToolTip.text:board.probing?(!Theme.hosts.includes(dev.modelData.type)?"Выберите конечный узел":!dev.modelData.ip&&!dev.modelData.ip6?"Настроить адрес":app.sourceId?"Получатель ICMP":"Отправитель ICMP"):dev.incompatible?"Порт занят или нужен другой кабель":Theme.labels[dev.modelData.type]+" · "+dev.modelData.name+
+                        (board.planMode&&dev.modelData.type==="ap"&&dev.modelData.ssid?"\nСеть   "+dev.modelData.ssid:"")+
                         (dev.modelData.ip?"\nIPv4   "+dev.modelData.ip:"")+(dev.modelData.ip6?"\nIPv6   "+dev.modelData.ip6:"")+"\n"+(board.cabling?"Выбрать конец кабеля":"Двойной щелчок открывает терминал")
                     onPressed:function(e){board.forceActiveFocus();hoverPort(e.x,e.y);tooltip.hide(token);down=mapToItem(board,e.x,e.y);dragging=false}
                     onPositionChanged:function(e){
@@ -952,11 +1061,19 @@ Rectangle {
                         if(board.cabling||board.probing)return
                         let p=mapToItem(board,e.x,e.y)
                         if(!dragging&&Math.abs(p.x-down.x)+Math.abs(p.y-down.y)<4)return
-                        if(!dragging&&!dev.selected)app.select(dev.uid)
-                        dragging=true;board.drag(app.selection,p.x-down.x,p.y-down.y)
+                        // Opening the inspector during a plan drag would
+                        // resize the viewport under the pointer.
+                        if(!dragging&&!dev.selected&&!board.planMode)board.app.select(dev.uid)
+                        dragging=true
+                        board.drag(board.planMode&&!dev.selected?[dev.uid]:board.app.selection,p.x-down.x,p.y-down.y)
                     }
                     onReleased:function(e){
-                        if(dragging){board.finishDrag();return}
+                        if(dragging){
+                            const pick=board.planMode&&!dev.selected?dev.uid:0
+                            board.finishDrag()
+                            if(pick)board.app.select(pick)
+                            return
+                        }
                         if(!dev.incompatible&&(!board.cabling||!app.sourceId))uiAudio.play(dev.modelData.type)
                         if(dev.incompatible){app.message("Проверьте свободные порты или смените тип кабеля.",true);return}
                         if(portName&&!(e.modifiers&(Qt.ControlModifier|Qt.ShiftModifier))&&!board.probing){
@@ -981,7 +1098,7 @@ Rectangle {
                 }
             }
         }
-        MeterRay {id:meterRay;graph:board;visible:board.meterTool}
+        MeterRay {id:meterRay;graph:board;visible:board.meterTool;z:board.planMode?3:0}
     }
     // Return the occupied vertical intervals for this measurement only.
     // Include a group's actual wrapped title, not the whole background.
@@ -1017,8 +1134,8 @@ Rectangle {
     }
     Loader {
         id:surfaceView
-        anchors.fill:parent;z:20;active:board.relief&&board.canProject&&fields.count>0
-        sourceComponent:WaveSurface{graph:board;field:fields.itemAt(0)}
+        anchors.fill:parent;z:20;active:board.relief&&board.canProject
+        sourceComponent:WaveSurface{graph:board}
     }
     RadioTools {graph:board;visible:board.toolsVisible&&!board.relief;y:12;anchors.horizontalCenter:parent.horizontalCenter;z:8}
     Rectangle {
@@ -1053,7 +1170,7 @@ Rectangle {
             property real dx:(b.x-a.x)*board.zoom
             property real dy:(b.y-a.y)*board.zoom
             property real len:Math.sqrt(dx*dx+dy*dy)
-            property real pad:Math.min(.46,46*board.zoom/Math.max(1,len))
+            property real pad:Math.min(.46,46*board.zoom*board.deviceScale/Math.max(1,len))
             property color ink:board.liveInk
             x:board.panX+a.x*board.zoom+dx*t
             y:board.panY+a.y*board.zoom+dy*t

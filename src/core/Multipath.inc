@@ -1,6 +1,8 @@
 // Geometric optics with finite vertical reflectors and horizontal slabs.
 // Angles are measured from the surface normal. 10 drawing units = 1 m.
 struct Hit { double position; int id; double loss,phase,angle; };
+// In Echo (not Hit), reserve negative IDs for the horizontal image planes.
+constexpr int floorEchoId=-2, ceilingEchoId=-3;
 struct Echo {
     int id=0;
     Point point;
@@ -66,14 +68,25 @@ struct AngularGrid {
 };
 inline double crosses(const Point& from,const Point& to,const Band& band,const std::vector<Wall>& walls,
                       std::vector<Hit>& hits,double& phase,int ignore=-1,
-                      double budget=1.e10,AngularGrid* grid=nullptr,bool* blockedMetal=nullptr){
+                      double budget=1.e10,AngularGrid* grid=nullptr,bool* blockedMetal=nullptr,
+                      const Echo* horizontal=nullptr){
     hits.clear();
     auto direction=unit(to-from);
     double minT=2.,maxT=-1.,bound=0.;
     for(const auto& w:walls){
         if(w.id==ignore)continue;
-        double t=w.crossing(from,to);
+        double t=horizontal?w.planCrossing(from,to):w.crossing(from,to);
         if(t<=0)continue;
+        if(horizontal){
+            // Fold the virtual source ray back into the building. At the
+            // reflection seam only the wall facing the terminals counts.
+            const double plane=horizontal->point.z;
+            const double sign=horizontal->id==floorEchoId?1.:-1.;
+            const double height=std::abs(from.z+(to.z-from.z)*t-plane);
+            if(height<=1.e-8){
+                if(w.storey!=storeyAt(plane+sign*.5*storeyPitch))continue;
+            }else if(!w.covers(plane+sign*height))continue;
+        }
         if(blockedMetal&&w.specimen&&w.material==Material::Metal)*blockedMetal=true;
         double cosine=std::min(1.,std::abs(cross(unit(w.end-w.start),direction)));
         auto layer=w.specimen?(grid?grid->lookup(w,band,cosine):surface(w,band,cosine))
@@ -87,7 +100,7 @@ inline double crosses(const Point& from,const Point& to,const Band& band,const s
             minT=std::min(minT,t);maxT=std::max(maxT,t);
         }
         // Scratch traversals need loss and phase, not an angle for the UI.
-        hits.push_back({t,w.id,layer.loss,layer.phase,ignore<0?std::acos(cosine)*180./pi:0.});
+        hits.push_back({t,w.id,layer.loss,layer.phase,ignore==-1?std::acos(cosine)*180./pi:0.});
     }
     // Count a vertex shared by two partitions only once.
     if(hits.size()>1)std::sort(hits.begin(),hits.end(),[](auto& a,auto& b){
@@ -187,4 +200,4 @@ inline void combine(Path& path,const Point& tx,const Point& rx,const Band& band)
 }
 
 Path receive(const Site& ap, const Point& p, const std::vector<Wall>& walls, double floor=-1e9,
-             size_t rays=8, AngularGrid* grid=nullptr);
+             size_t rays=8, AngularGrid* grid=nullptr, bool roomBounces=false);

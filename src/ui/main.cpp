@@ -31,6 +31,7 @@
 #include <QKeyEvent>
 #include "Paragraph.h"
 #include "RadioImage.h"
+#include "RoomView.h"
 #if defined(Q_OS_WIN) && defined(NETTRACER_QA)
 #include <windows.h>
 #endif
@@ -163,6 +164,7 @@ int main(int argc,char** argv){
     Glossary glossary(vocabulary);
     Knowledge topics(vocabulary.left(vocabulary.lastIndexOf('/')+1)+"questions.txt",glossary.entries(),automated);
     Paragraph paragraph;
+    qmlRegisterType<RoomView>("NetRunner.Room",1,0,"RoomView");
     QQmlApplicationEngine engine;
     engine.rootContext()->setContextProperty("incident",&reports);
     QObject::connect(&engine,&QQmlEngine::warnings,&reports,[&reports](const QList<QQmlError>& warnings){

@@ -76,7 +76,12 @@ struct Aging {
     }
 #include "AgingGallery.inc"
     void exercise(){
-        if(name=="28-hidden") {echo4(2,4);echo4(3,4);}
+        if(name=="51-room"){
+            // The access points bridge two independent networks. Exchange
+            // real traffic between the stations on each SSID, in both directions.
+            echo4(3,4);echo4(4,3);
+            echo4(5,6);echo4(6,5);
+        }else if(name=="28-hidden") {echo4(2,4);echo4(3,4);}
         else if(name=="30-vpnv4"){echo4(1,2);echo4(3,4);}
         else if(name=="31-ospf6"){
             echo6(1,2);echo6(2,1);

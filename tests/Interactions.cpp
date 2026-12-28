@@ -129,6 +129,7 @@ int runInteractions(QQuickWindow* w,Bridge* b){
     #include "InteractionReport.inc"
     #include "InteractionUpdateReport.inc"
     #include "InteractionEdges.inc"
+    #include "InteractionRoom.inc"
     #include "InteractionAir.inc"
     if(QCoreApplication::arguments().contains("--illustration-check")){
         auto item=[&](QString label){return findItem(w->contentItem(),label);};
@@ -2309,8 +2310,18 @@ int runInteractions(QQuickWindow* w,Bridge* b){
         click("startMeter");key(Qt::Key_Escape,"");settle();expect(prop("tool")=="select","finish measurement");
     }
     b->example(0);settle();click("node6");
+    mouse(center("board"),QEvent::MouseMove,Qt::NoButton);settle();
     mouse(center("actionFinder"),QEvent::MouseMove,Qt::NoButton);
-    settle(500);expect(findItem(w->contentItem(),"tipBubble"),"action description on hover");
+    // The QML delay is 415 ms. Wait for this button's tip across render ticks.
+    auto actionTipVisible=[&](){
+        auto bubble=findItem(w->contentItem(),"tipBubble");
+        if(!bubble)return false;
+        auto button=findItem(w->contentItem(),"actionFinder");
+        return button&&button->property("hovered").toBool()&&
+               bubble->property("owner").value<QObject*>()==button;
+    };
+    for(int sample=0;sample<50&&!actionTipVisible();++sample)settle(16);
+    expect(actionTipVisible(),"action description on hover");
     click("actionFinder");settle();click("actionInput");type(QString::fromUtf8("добавить порт"));settle();
     key(Qt::Key_Return,"\r");settle(125);
     expect(prop("section")=="physical"&&prop("selected")=="6","open hardware from action search");

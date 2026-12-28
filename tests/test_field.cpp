@@ -182,6 +182,48 @@ int main(int argc,char** argv){
             };
             return std::complex<double>{voltage(0),voltage(1)};
         };
+        // The 13-field room request uses height above the receiver's floor.
+        // A glass panel on the source floor adds angle-dependent phase. It
+        // cannot act as a mirror between terminals on opposite sides.
+        const QString header="72,38,-2,4,4,1,1,v2,15,1,";
+        const QString glass="/w,20,-40,20,40,0,0,0,1,0,1,2";
+        const Wall pane{2,{20,-40},{20,40},0,0,0,Material::Glass,0.,1,2};
+        auto checkPatch=[&](Band band,int floor,double height,bool bounces){
+            const auto part=QString("/s,1,0,0,%1,%2,%3,15,10,7,1,2").arg(band.ghz)
+                                .arg(band.channel).arg(band.width)+glass;
+            const auto request=header+QString::number(floor)+","+QString::number(height)
+                               +(bounces?",1":",0")+part;
+            const auto tile=render(request);
+            const int n=tile.width();
+            EXPECT(n>=81&&tile.height()==n*4&&n%2==1);
+            if(n<81||tile.height()!=n*4)return;
+            if(height==1.5&&!bounces)EXPECT(tile==render(header+QString::number(floor)+part));
+            const Site tx{1,{0,0,elevation(2)},band,15,.10,true,true,1,800,true};
+            const double z=elevation(floor)+(height-1.5)*10.;
+            for(int y:{0,n/2,n-1})for(int x:{0,n/2,n-1}){
+                const Point at{38.+(x+.5)*4./n,-2.+(y+.5)*4./n,z};
+                const auto p=receive(tx,at,{pane},-1.e9,8,nullptr,bounces);
+                EXPECT(p.slabs==std::abs(floor-2)&&p.echoes.empty()==!bounces);
+                const auto direct=envelope(tile,x,y,false);
+                const auto total=envelope(tile,x,y,true);
+                const auto phase=2.*pi*p.metres*band.frequency()*1.e6/c0-p.throughPhase;
+                EXPECT(std::abs(direct)>.01&&std::abs(direct-std::polar(std::abs(direct),phase))<3.e-5);
+                std::complex<double> ratio{1.,0.};
+                for(const auto& ray:p.echoes)
+                    ratio+=std::polar(std::sqrt(mw(ray.dbm-p.directLevel)),-ray.phase);
+                EXPECT(std::abs(total-direct*ratio)<2.e-4);
+            }
+        };
+        checkPatch({24,6,20},2,1.5,false);
+        checkPatch({50,36,40},2,.1,false);
+        checkPatch({50,36,40},2,.1,true);
+        checkPatch({60,113,80},3,2.9,true);
+        checkPatch({24,6,20},1,.8,true);
+        for(const auto* fields:{"0,1.5,1","17,1.5,1","2,0.09,0","2,2.91,1","2,nan,0",
+                                "2,inf,1","2,,0","2,1.5,2","2,1.5,-1","2,1.5,true",
+                                "2,1.5,","2,1.5","2,1.5,1,0"})
+            EXPECT(render(header+fields+"/"+source+",2").isNull());
+        EXPECT(render("8,38,-2,4,4,1,1,v2,15,1,2,1.5,0/"+source+",2").isNull());
         for(auto band:{Band{24,6,20},Band{50,36,20},Band{60,113,20}}){
             const auto part=QString("s,1,0,0,%1,%2,20,15,10,7,1").arg(band.ghz).arg(band.channel);
             auto url="72,125,-2,4,4,1,1,v2/"+part;

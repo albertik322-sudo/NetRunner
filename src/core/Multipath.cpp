@@ -87,12 +87,12 @@ bool samePath(const Echo& a, const Echo& b) {
 } // namespace
 
 Path receive(const Site& ap, const Point& p, const std::vector<Wall>& walls, double floor,
-             size_t rays, AngularGrid* grid) {
+             size_t rays, AngularGrid* grid, bool roomBounces) {
     Path path;
     path.id=ap.id;path.metres=(p-ap.at).length()/10;
     path.freeLevel=ap.direct(p);
     path.signal=path.pointLevel=path.directLevel=path.freeLevel;
-    if(path.freeLevel<floor-20||(walls.empty()&&ap.at.z==p.z))return path;
+    if(path.freeLevel<floor-20||(!roomBounces&&walls.empty()&&ap.at.z==p.z))return path;
     path.wallLoss=crosses(ap.at,p,ap.band,walls,path.hits,path.throughPhase,-1,1.e10,grid);
     const auto source=storeyAt(ap.at.z),target=storeyAt(p.z);
     const double vertical=std::abs(p.z-ap.at.z)*.1;
@@ -127,10 +127,12 @@ Path receive(const Site& ap, const Point& p, const std::vector<Wall>& walls, dou
         return grid && w.specimen ? grid->lookup(w,ap.band,cosine).reflected
                                   : fresnel(w,ap.band,cosine);
     };
-    const auto consider = [&](Echo& e, const Wall& first, const Wall* second) {
+    const auto consider = [&](Echo& e, const Wall* first, const Wall* second) {
         const double level = refLevel-slope*std::log10(std::max(1.,e.metres));
         if (level < cutoff) return;
-        auto r = coefficient(first,e.angle);
+        // The vertical field is parallel (TM) at a horizontal slab. Keep
+        // the complex coefficient, including its phase across Brewster's angle.
+        auto r = first ? coefficient(*first,e.angle) : floorSurface(ap.band,e.angle).reflected;
         if (second) r *= coefficient(*second,e.secondAngle);
         const double power = std::norm(r);
         if (power < 1.e-12) return;
@@ -142,13 +144,32 @@ Path receive(const Site& ap, const Point& p, const std::vector<Wall>& walls, dou
     };
     const bool pairs = ap.measured && walls.size() > 1;
     Reflectors shortlist;
-    candidates.reserve(walls.size()+(pairs ? 4 : 0));
+    candidates.reserve(walls.size()+(pairs ? 4 : 0)+(roomBounces ? 2 : 0));
+    if (roomBounces) {
+        // Image method. The nearest floor below BOTH terminals and ceiling
+        // above BOTH terminals are the first-order horizontal reflectors.
+        auto horizontal = [&](int id, double z) {
+            const double a = ap.at.z-z, b = p.z-z;
+            if (a*b<=0.) return;
+            const double fraction = a/(a+b);
+            Echo e;
+            e.id = id;
+            e.point = ap.at-scaled(ap.at-p,fraction);
+            e.point.z = z;
+            e.metres = .1*std::hypot(std::hypot(p.x-ap.at.x,p.y-ap.at.y),a+b);
+            e.firstLeg = fraction*e.metres;
+            e.angle = std::min(1.,.1*std::abs(a+b)/e.metres);
+            consider(e,nullptr,nullptr);
+        };
+        horizontal(floorEchoId,elevation(std::min(source,target))-.5*storeyPitch);
+        horizontal(ceilingEchoId,elevation(std::max(source,target))+.5*storeyPitch);
+    }
     for (const auto& w : walls) {
         if(w.storey<std::min(source,target)||w.storey>std::max(source,target))continue;
         if (!w.specimen && w.loss(ap.band.ghz)==0) continue;
         if (pairs) shortlist.consider(w,ap.at,p,grid ? 4 : 8);
         Echo e;
-        if (specular(ap.at,p,w,e,e.angle)) consider(e,w,nullptr);
+        if (specular(ap.at,p,w,e,e.angle)) consider(e,&w,nullptr);
     }
     for (size_t i = 0; i < shortlist.count; ++i) {
         const auto& a = shortlist.mirrors[i];
@@ -156,7 +177,7 @@ Path receive(const Site& ap, const Point& p, const std::vector<Wall>& walls, dou
             if (i == j) continue;
             const auto& b = shortlist.mirrors[j];
             Echo e;
-            if (twiceReflected(a,b,e)) consider(e,*a.wall,b.wall);
+            if (twiceReflected(a,b,e)) consider(e,a.wall,b.wall);
         }
     }
     if(candidates.empty()&&path.edges.empty())return path;
@@ -177,24 +198,33 @@ Path receive(const Site& ap, const Point& p, const std::vector<Wall>& walls, dou
         double limit=e.dbm-cutoff;
         if(path.echoes.size()>=rays)limit=std::min(limit,e.dbm-path.echoes.back().dbm);
         if(limit<0)continue;
-        // Reflecting in a vertical wall preserves the elevation angle, so
-        // each slab is encountered once across all legs of the unfolded ray.
+        // Each intervening slab is crossed once. A horizontal reflection
+        // uses the unfolded vertical separation, not the direct height gap.
+        const bool horizontal=e.id==floorEchoId||e.id==ceilingEchoId;
         if(path.slabs){
-            const auto layer=floorSurface(ap.band,vertical/e.metres);
+            const auto layer=floorSurface(ap.band,horizontal?e.angle:vertical/e.metres);
             e.wallLoss=path.slabs*layer.loss;
             if(e.wallLoss>limit+1.e-6)continue;
             phase=path.slabs*layer.phase;
         }
-        e.wallLoss+=crosses(ap.at,e.point,ap.band,walls,scratch,phase,e.id,limit-e.wallLoss,grid);
-        if(e.wallLoss>limit+1.e-6)continue;
-        // crossing() excludes the two points of contact. The remaining
-        // segments can transmit through either reflector or a third wall.
-        if (e.twice()) {
-            e.wallLoss+=crosses(e.point,e.second,ap.band,walls,scratch,phase,e.id,limit-e.wallLoss,grid);
+        if(horizontal){
+            // One projected segment covers both legs, including a partition
+            // crossing exactly at the bounce. Vertical wall incidence is
+            // invariant to the sign of the ray's vertical component.
+            auto image=ap.at;
+            image.z=2.*e.point.z-image.z;
+            e.wallLoss+=crosses(image,p,ap.band,walls,scratch,phase,e.id,limit-e.wallLoss,grid,nullptr,&e);
+        }else{
+            e.wallLoss+=crosses(ap.at,e.point,ap.band,walls,scratch,phase,e.id,limit-e.wallLoss,grid);
             if(e.wallLoss>limit+1.e-6)continue;
+            // The remaining segments can transmit through either reflector.
+            if (e.twice()) {
+                e.wallLoss+=crosses(e.point,e.second,ap.band,walls,scratch,phase,e.id,limit-e.wallLoss,grid);
+                if(e.wallLoss>limit+1.e-6)continue;
+            }
+            e.wallLoss+=crosses(e.last(),p,ap.band,walls,scratch,phase,
+                                e.twice()?e.secondId:e.id,limit-e.wallLoss,grid);
         }
-        e.wallLoss+=crosses(e.last(),p,ap.band,walls,scratch,phase,
-                            e.twice()?e.secondId:e.id,limit-e.wallLoss,grid);
         if(e.wallLoss>limit+1.e-6)continue;
         e.dbm-=e.wallLoss;
         if(e.dbm<cutoff)continue;

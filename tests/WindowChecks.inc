@@ -58,7 +58,7 @@
         QObject::connect(timer,&QTimer::timeout,window,[&,states,output,timer,n=-1,retries=0]()mutable{
             if((strict&&!samsung(window->screen()))||!(window->windowState()==Qt::WindowFullScreen?display->geometry():display->availableGeometry()).contains(window->geometry())){app.exit(5);return;}
             // Wait for the map of the final viewport, including after a large zoom.
-            if(n>=0&&states[n].startsWith("wave")){
+            if(n>=0&&(states[n].startsWith("wave")||states[n].startsWith("room"))){
                 auto board=window->property("board").value<QObject*>();
                 if(board&&!board->property("radioReady").toBool()){
                     if(++retries>60){qWarning()<<"Coverage did not settle"<<states[n];app.exit(8);return;}
