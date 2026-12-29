@@ -347,14 +347,28 @@ Popup {
             spacing:12
             property var calc:sim.calculate(ip.text,prefix.text)
             RowLayout {
-                width:parent.width
-                Column {Layout.fillWidth:true;spacing:5
-                    Txt {text:"IPv4";small:true;strong:true}
-                    Field {id:ip;text:app.study.calculator.split("/")[0]||"192.168.10.11";width:parent.width}
+                width:parent.width;spacing:12
+                // Both inputs can contain a dotted quad, regardless of caption length.
+                ColumnLayout {
+                    Layout.fillWidth:true;Layout.preferredWidth:180;spacing:5
+                    Txt {text:"IPv4-адрес";small:true;strong:true}
+                    Field {
+                        id:ip;objectName:"subnetAddress";Layout.fillWidth:true
+                        font.family:Theme.mono;Accessible.name:"IPv4-адрес"
+                        text:app.study.calculator.split("/")[0]||"192.168.10.11"
+                        placeholderText:"192.168.10.11"
+                    }
                 }
-                Column {Layout.fillWidth:true;spacing:5
+                ColumnLayout {
+                    Layout.fillWidth:true;Layout.preferredWidth:180;spacing:5
                     Txt {text:"Префикс или маска";small:true;strong:true}
-                    Field {id:prefix;text:app.study.calculator.split("/")[1]||"24";width:parent.width}
+                    Field {
+                        id:prefix;objectName:"subnetPrefix";Layout.fillWidth:true
+                        font.family:Theme.mono;Accessible.name:"Префикс или маска"
+                        text:app.study.calculator.split("/")[1]||"24"
+                        placeholderText:"24 или 255.255.255.0"
+                        help:"Для одной и той же подсети можно ввести 24 или 255.255.255.0."
+                    }
                 }
             }
             Rule {}
@@ -362,10 +376,11 @@ Popup {
             Repeater {
                 model:parent.calc.error?[]:[["Сеть","network"],["Маска","mask"],["Обратная маска","wild"],["Первый адрес","first"],["Последний адрес","last"],["Broadcast","broadcast"],["Доступно адресов","hosts"]]
                 delegate:RowLayout {
+                    id:resultRow
                     required property var modelData
                     width:parent.width
-                    Txt {text:modelData[0];muted:true;Layout.fillWidth:true}
-                    Txt {text:parent.parent.calc[modelData[1]]||"";mono:true}
+                    Txt {text:resultRow.modelData[0];muted:true;Layout.fillWidth:true}
+                    Txt {objectName:resultRow.modelData[1]==="network"?"calculatedNetwork":"";text:parent.parent.calc[resultRow.modelData[1]]||"";mono:true}
                 }
             }
             Para {text:"В /31 оба адреса допустимы для соединения точка-точка. Префикс /32 обозначает один узел."}

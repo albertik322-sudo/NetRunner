@@ -126,6 +126,48 @@ if(QCoreApplication::arguments().contains("--canvas-check")){
         QDir().mkpath(".work/preview132");
         expect(w->grabWindow().save(".work/preview132/"+name+".png"),"capture "+name);
     };
+    {
+        const auto wasFull=w->property("fullPanel");
+        w->setProperty("fullPanel",true);settle();
+        auto calcItem=[&](const QString& name){return findItem(w->contentItem(),name);};
+        auto fitsAddress=[&](QQuickItem* f){
+            if(!f)return false;
+            const auto inner=f->width()-f->property("leftPadding").toReal()-f->property("rightPadding").toReal();
+            return inner>=QFontMetricsF(fontOf(f)).horizontalAdvance("255.255.255.255")+2&&
+                   f->property("contentWidth").toReal()<=inner;
+        };
+        auto editing=[&](const QString& field,const QString& text){
+            click(field);key(Qt::Key_A,"a",Qt::ControlModifier);type(text);settle();
+        };
+        auto result=[&](){
+            auto field=calcItem("calculatedNetwork");
+            return field?field->property("text").toString():QString();
+        };
+        for(int dark=0;dark<2;++dark){
+            click("Расчёт подсети");settle(160);
+            auto address=calcItem("subnetAddress"),mask=calcItem("subnetPrefix");
+            expect(address&&mask&&prop("modal")=="calc","open calculator from the actual palette");
+            if(!address||!mask)return 7;
+            if(QCoreApplication::arguments().contains("--canvas-images"))
+                qInfo()<<"Subnet input widths"<<address->width()<<mask->width();
+            expect(fitsAddress(address)&&fitsAddress(mask)&&qAbs(address->width()-mask->width())<=1,
+                   "IPv4 and dotted mask both fit without horizontal scrolling");
+            expect(result()=="192.168.10.0/24","calculator defaults to the expected network");
+            editing("subnetAddress","192.168.254.253");
+            editing("subnetPrefix","255.255.255.252");
+            expect(fitsAddress(address)&&fitsAddress(mask)&&result()=="192.168.254.252/30",
+                   "show both 15-character values and recalculate with the dotted mask");
+            image(dark?"calc-dark":"calc");
+            editing("subnetPrefix","255.0.255.0");
+            expect(result().isEmpty(),"invalid masks clear the previous network result");
+            editing("subnetPrefix","24");
+            expect(result()=="192.168.254.0/24","switch back to a numeric prefix");
+            key(Qt::Key_Escape,"");settle(160);
+            expect(prop("modal").isEmpty(),"Escape closes the subnet calculator");
+            click("themeSwitch");settle(260);
+        }
+        w->setProperty("fullPanel",wasFull);settle();
+    }
     auto pan=[&](){return QPointF(board->property("panX").toDouble(),board->property("panY").toDouble());};
     auto zoom=[&](){return board->property("zoom").toDouble();};
     auto reset=[&](){
