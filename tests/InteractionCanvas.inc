@@ -344,9 +344,13 @@ if(QCoreApplication::arguments().contains("--canvas-check")){
     auto moveView=[&](Qt::MouseButton button){
         // Establish the reference centre with the inspector already open.
         click("node1");reset();
+        settle(125);
+        auto pet=findItem(board,"netCat");
+        const auto petBefore=pet?pet->position():QPointF();
         const auto old=pan(),pos=center("node1");
         pull(blank,blank+delta,button);
         expect(close(pan(),old+delta)&&prop("selected")=="1","pan without deselecting");
+        expect(pet&&close(pet->position(),petBefore+delta),"NetCat keeps its location through the last pan delta");
         expect(close(center("node1"),pos+delta*workspace->scale())&&zoom()==1.,"drag includes last delta and preserves scale");
         reset();expect(close(center("node1"),pos),"device did not move in world space");
     };
@@ -368,6 +372,15 @@ if(QCoreApplication::arguments().contains("--canvas-check")){
     const auto handStart=pan();
     pull(blank,blank+delta,Qt::LeftButton);
     expect(close(pan(),handStart+delta),"hand tool stays independent");
+    settle(160);
+    // The hand tool keeps the image but deliberately disables its hit area.
+    // findItem only returns controls that can receive clicks.
+    if(auto pet=board->findChild<QQuickItem*>("netCat");pet&&pet->isVisible()){
+        const auto grip=pet->mapToItem(board,pet->boundingRect().center()),viewStart=pan();
+        pull(grip,grip-QPointF(24,16),Qt::LeftButton);
+        expect(close(pan(),viewStart-QPointF(24,16))&&!pet->property("held").toBool()&&
+               close(pet->mapToItem(board,pet->boundingRect().center()),grip-QPointF(24,16)),"hand tool pans through the pet");
+    }else expect(false,"hand tool leaves the companion on the canvas");
     w->setProperty("tool","select");reset();
     click("panLeft");settle(125);
     expect(mode(true),"return to left drag");

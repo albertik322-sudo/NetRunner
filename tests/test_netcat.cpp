@@ -88,6 +88,41 @@ int main(int argc,char** argv){
     check("let a=map(684,518,10,58,128,112,[{x1:471,x2:619,y1:157,y2:311}],[],[]);"
           "let p=landing(a,{x:451,y:95},112);return p&&p.y>105&&free(a,p.x,p.y)");
     check("let a=map(7680,4320,0,55,128,112,[],[],[]);return a.grid.length<4400");
+    // A long pan starts the walk at the corresponding corner, even if the
+    // old location is kilometres off screen. The first step is outside the grid.
+    check(R"JS(
+        const a=map(830,570,10,58,128,112,[],[],[])
+        for(let p of [{x:-4e6,y:360},{x:4e6,y:170},{x:600,y:-900},{x:200,y:900}]){
+            const walk=approach(a,p)
+            if(!walk||!walk.path.length)return false
+            let q=walk.from
+            if(p.x<0&&!(q.x<-64&&q.y>a.bottom-35))return false
+            if(p.x>830&&!(q.x>894&&q.y<a.top+35))return false
+            if(p.y<0&&!(q.y<-56&&q.x>a.right-35))return false
+            if(p.y>570&&!(q.y>626&&q.x<a.left+35))return false
+            for(let step of walk.path){
+                if(!clear(a,q,step)||!free(a,step.x,step.y)||Math.hypot(step.x-q.x,step.y-q.y)>300)return false
+                q=step
+            }
+        }
+        return true
+    )JS");
+    check(R"JS(
+        const a=map(800,500,10,58,128,112,[{x1:0,x2:22,y1:210,y2:500}],[],[])
+        const walk=approach(a,{x:-500,y:450})
+        return walk&&walk.from.x<-64&&walk.from.y<150&&clear(a,walk.from,walk.path[0])
+    )JS");
+    check("let a=map(700,500,10,58,128,112,[],[],[]),p={x:25,y:270},r=approach(a,p);"
+          "return r&&r.from.x===p.x&&r.from.y===p.y&&free(a,r.path[0].x,r.path[0].y)");
+    check("let a=map(1050,650,10,58,128,112,[{x1:0,x2:30,y1:130,y2:220}],[],[]),"
+          "r=approach(a,{x:32,y:180});"
+          "return r&&r.from.x<-64&&clear(a,r.from,r.path[0])&&free(a,r.path[0].x,r.path[0].y)");
+    check(R"JS(
+        const a=map(800,500,10,58,128,112,[
+            {x1:0,x2:12,y1:0,y2:500},{x1:790,x2:800,y1:0,y2:500},
+            {x1:0,x2:800,y1:0,y2:40},{x1:0,x2:800,y1:410,y2:500}],[],[])
+        return rest(a,{x:400,y:220})!==null&&!approach(a,{x:5000,y:220})
+    )JS");
     // Deterministic stress layouts. Include sparse holes, nearly touching
     // obstacles, unreachable destinations, diagonal shortcuts and edge drops.
     auto stress=js.evaluate(R"JS((function(k){
@@ -100,6 +135,16 @@ int main(int argc,char** argv){
             lines.push({x1:x,y1:y,x2:width*rand(),y2:height*rand()})
         }
         let a=map(width,height,10,58,128,112,boxes,lines,[])
+        for(let from of [{x:-100,y:height/3},{x:width+110,y:height},{x:width/4,y:-210},{x:width,y:height+90}]){
+            const entry=approach(a,from)
+            if(!entry)continue
+            let p=entry.from
+            if(!entry.path.length||!(p.x<-64||p.x>width+64||p.y<-56||p.y>height+56))return false
+            for(let q of entry.path){
+                if(!free(a,q.x,q.y)||!clear(a,p,q))return false
+                p=q
+            }
+        }
         let p=rest(a,{x:width*.25,y:height*.8})
         if(!p)return true
         for(let trip=0;trip<3;++trip){

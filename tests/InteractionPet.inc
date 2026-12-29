@@ -323,11 +323,104 @@ if(QCoreApplication::arguments().contains("--pet-check")){
     }
     b->example(2);settle(295);
     expect(inside(item("netCat")),"pet returns on simple topology");snap("study");
+    // Keep the original item pointer: findItem deliberately skips hidden items.
+    const auto at=[&](){return QPointF(cat->property("cx").toDouble(),cat->property("cy").toDouble());};
+    const auto basePan=board->property("panX").toDouble();
+    const auto across=board->width()*2.;
+    const auto shift=[&](double dx){board->setProperty("panX",basePan+dx);};
+    const auto still=[&](QPointF pt){return QLineF(at(),pt).length()<.01;};
+    const auto initial=at();
+    const auto beforePan=b->snapshot();
+    shift(-across);settle(220);
+    expect(!item("netCat")&&still(initial-QPointF(across,0)),"no snap back to the viewport after panning");
+    shift(0);settle(210);
+    expect(inside(item("netCat"))&&still(initial),"return to the same spot before the delay ends");
+    const auto zoom=board->property("zoom").toDouble();
+    const auto baseY=board->property("panY").toDouble();
+    const auto extent=cat->size();
+    board->setProperty("zoom",zoom*.82);
+    const QPointF pivot(basePan,baseY);
+    expect(still(pivot+(initial-pivot)*.82)&&extent==cat->size(),"zoom projects the anchor without resizing the sprite");
+    board->setProperty("zoom",zoom);settle(190);
+    expect(still(initial),"zoom round trip restores the exact position");
+    for(int sign:{1,-1}){
+        w->setProperty("classicCat",sign<0);
+        const auto origin=at();
+        shift(-sign*across);settle(850);
+        QElapsedTimer clock;clock.start();
+        shift(sign*across);settle(3000);
+        const auto absent=origin+QPointF(sign*across,0);
+        expect(!item("netCat")&&still(absent),"a second pan starts a fresh delay");
+        if(sign>0)snap("pan-away");
+        while(clock.elapsed()<4800&&pose()!="walk")settle(25);
+        const auto delay=clock.elapsed();
+        qInfo()<<"NetCat return after last pan (ms)"<<delay;
+        expect(delay>=3200&&delay<4400&&pose()=="walk","walk after 3.5 seconds of rest");
+        expect(sign>0?at().x()>board->width():at().x()<0,"starts behind the correct edge");
+        auto departure=at();complete(600);
+        expect(!inside(cat)&&cat->isVisible()&&(departure.x()-at().x())*sign>25,
+               "walk into view instead of appearing at the destination");
+        snap(sign>0?"pan-peek":"classic-peek");
+        // The middle of the sprite is still clipped. Find a visible piece
+        // of the current stride using its real per-pixel hit mask.
+        QPointF paw;
+        for(int py=12;py<100&&paw.isNull();py+=3)for(int px=3;px<126;px+=3){
+            const auto part=cat->mapToItem(board,QPointF((px+.5)*cat->width()/128,(py+.5)*cat->height()/112));
+            if(part.x()<4||part.x()>board->width()-4||part.y()<12||part.y()>board->height()-60)continue;
+            if(hit(px,py,true)){paw=board->mapToScene(part);break;}
+        }
+        expect(!paw.isNull(),"a real part of the approaching cat is visible");
+        if(!paw.isNull()){
+            mouse(paw,QEvent::MouseMove,Qt::NoButton);settle(55);
+            expect(!item("hideNetCat")&&!cat->property("interested").toBool(),"hover at the edge cannot block the entrance");
+            if(sign>0){
+                clickAt(paw);
+                expect(pose()=="walk"&&cat->property("playOnArrival").toBool(),"remember a tap before both paws arrive");
+            }else{
+                const auto safe=board->mapToScene(QPointF(board->width()*.54,board->height()*.22));
+                mouse(paw,QEvent::MouseButtonPress,Qt::LeftButton);
+                mouse(safe,QEvent::MouseMove,Qt::LeftButton);
+                expect(pose()=="held"&&inside(cat),"take over an unfinished return");
+                if(auto grip=item("grabNetCat"))grip->ungrabMouse();
+                mouse(safe,QEvent::MouseButtonRelease,Qt::NoButton);
+                expect(pose()=="walk","cancelled carry continues from the edge");
+            }
+            mouse({15,1},QEvent::MouseMove,Qt::NoButton);
+        }
+        complete(1050);
+        expect(cat->isVisible()&&cat->property("direction").toInt()==-sign,"walk faces inwards");
+        snap(sign>0?"pan-in":"classic-in");
+        if(sign>0){
+            for(int i=0;i<70&&pose()=="walk";i++)tick(40);
+            expect(pose()=="play"&&inside(cat),"play only after the walk finishes");
+            complete(450);snap("pan-play");complete(900);
+        }else{
+            const auto halfWay=at();
+            shift(0);settle(190);complete(190);
+            expect(!item("netCat")&&still(halfWay+QPointF(across,0)),"new pan interrupts the unfinished walk");
+            shift(-across);settle(200);
+            expect(still(halfWay),"revisit the actual intermediate position");
+            complete(1400);
+        }
+        expect(inside(cat)&&clear()&&pose()!="walk","finish on a safe tile");
+        snap(sign>0?"pan-here":"classic-here");
+        shift(0);settle(180);
+        expect(!item("netCat"),"the new spot is attached to the new part of the network");
+        b->example(2);settle(275);
+        expect(inside(item("netCat"))&&pose()=="sit","a new lesson cancels the old return");
+    }
+    w->setProperty("classicCat",false);
+    expect(b->snapshot()==beforePan&&!b->dirty(),"following the camera never edits the network");
     click("Параметры редактора");settle(180);click("motionToggle");click("classicNetCat");click("Закрыть  ·  Esc");settle(285);
     expect(classic()&&inside(item("netCat"))&&!cat->property("moving").toBool(),"classic respects reduced motion");
     auto beforeMove=cat->position();
     drag(center("grabNetCat"),board->mapToScene(QPointF(board->width()*.63,board->height()*.16)));
     expect(inside(cat)&&pose()=="sit"&&cat->position()!=beforeMove,"reduced motion moves immediately without a fall");
+    shift(across);settle(190);
+    expect(!item("netCat"),"reduced motion still anchors the cat");
+    settle(3600);
+    expect(inside(item("netCat"))&&pose()=="sit"&&!cat->property("moving").toBool(),"reduced motion returns with no animation");
+    shift(0);
     board->setProperty("showCoverage",true);settle(180);
     expect(!item("netCat"),"no pet in the radio overlay");
     board->setProperty("showCoverage",false);settle(170);

@@ -3,7 +3,8 @@
 // All points are sprite centres in the viewport. Only the walkable area
 // depends on the camera. Nothing here changes the simulated network.
 function map(width,height,top,bottom,w,h,boxes,segments,visits) {
-    const area={left:w/2+5,right:width-w/2-14,top:top+h/2+7,bottom:height-bottom-h/2-4,
+    const area={width:width,height:height,w:w,h:h,
+                left:w/2+5,right:width-w/2-14,top:top+h/2+7,bottom:height-bottom-h/2-4,
                 boxes:[],lines:segments,visits:visits,step:16}
     let span=area.right-area.left,rise=area.bottom-area.top
     if(span<0||rise<0)return null
@@ -83,6 +84,66 @@ function nearest(area,goal,avoidWire,from){
 function rest(area,goal){
     const i=nearest(area,goal,true,null)
     return i<0?null:point(area,i)
+}
+// Walk in from the corner nearest the previous position. Only test the
+// perimeter, even if a single drag moved us thousands of cells away.
+function approach(area,from){
+    if(!area)return null
+    const w=area.w,h=area.h,width=area.width,height=area.height
+    const dx=from.x-width/2,dy=from.y-height/2
+    const sx=dx<0?-1:1,sy=dy<0?-1:1
+    const left=from.x<=-w/2,right=from.x>=width+w/2
+    const above=from.y<=-h/2,below=from.y>=height+h/2
+    if(!left&&!right&&!above&&!below){
+        // A paw or tail is still visible. Start right there, never jump
+        // to an entrance on another part of the screen.
+        const goal={x:Math.min(area.right-w*.3,Math.max(area.left+w*.3,from.x)),
+                    y:Math.min(area.bottom-h*.3,Math.max(area.top+h*.3,from.y))}
+        const i=nearest(area,goal,true,from)
+        if(i>=0)return {from:from,path:[point(area,i)]}
+        // A newly placed device can cover the old centre. Find another
+        // entrance on this edge instead of walking through that device.
+    }
+    const horizontal=!(above||below)?(left||right||Math.abs(dx)/width>=Math.abs(dy)/height):
+                     (left||right)&&Math.abs(dx)/width>=Math.abs(dy)/height
+    const cornerX=sx<0?area.left:area.right,cornerY=sy<0?area.top:area.bottom
+    let best=Infinity,entrance=null
+    function test(i,x,y){
+        if(area.grid[i]&1)return
+        const gate=point(area,i)
+        // Prefer the departing edge, then the adjoining edge. A solid
+        // obstacle across the outside leg must also block that entrance.
+        const order=x*sx+y*sy<0?2:(!!x===horizontal?0:1)
+        const score=order*(width+height)+Math.abs(gate.x-cornerX)+Math.abs(gate.y-cornerY)+
+                    (area.grid[i]&2?90:0)
+        if(score>=best)return
+        const start={x:x<0?-w/2-2:x>0?width+w/2+2:gate.x,
+                     y:y<0?-h/2-2:y>0?height+h/2+2:gate.y}
+        if(!clear(area,start,gate))return
+        best=score
+        entrance={from:start,path:[gate]}
+    }
+    for(let i=0;i<area.rows;i++){
+        test(i*area.cols,-1,0)
+        test((i+1)*area.cols-1,1,0)
+    }
+    for(let i=0;i<area.cols;i++){
+        test(i,0,-1)
+        test((area.rows-1)*area.cols+i,0,1)
+    }
+    if(!entrance)return null
+    const gate=entrance.path[0]
+    // Take a few more steps into the room, preferring a spot clear of cables.
+    const goal={x:gate.x+(gate.x<width/2?1:-1)*w*.55,y:gate.y+(gate.y<height/2?1:-1)*h*.3}
+    const i=nearest(area,goal,true,gate)
+    if(i>=0){
+        const end=point(area,i),d=Math.hypot(end.x-gate.x,end.y-gate.y)
+        if(d>8&&d<=w){
+            if(clear(area,entrance.from,end))entrance.path[0]=end
+            else entrance.path.push(end)
+        }
+    }
+    return entrance
 }
 function landing(area,from,height){
     if(!area)return null

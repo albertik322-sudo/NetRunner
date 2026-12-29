@@ -17,6 +17,7 @@ Rectangle {
     property real zoom:1
     property real panX:0
     property real panY:0
+    readonly property bool viewDragging:area.panning
     // Zoom changes distances on screen. Symbols and hit areas stay usable
     // even when a few metres of floor fill the entire viewport.
     property var planView:null
@@ -325,6 +326,7 @@ Rectangle {
         }
         function onReset(){
             board.abortDeviceDrag()
+            companion.resetPosition()
             board.hoveredCable=0;tooltip.hide("");guides.dragResult=null
             if(board.planMode)board.togglePlan()
             board.relief=false;board.showDistances=false;board.clearTuning()
@@ -900,7 +902,7 @@ Rectangle {
             }
         }
     }
-    NetCat {graph:board}
+    NetCat {id:companion;graph:board}
     BenchGuides {
         id:guides;graph:board
         inside:hover.hovered&&!area.panning

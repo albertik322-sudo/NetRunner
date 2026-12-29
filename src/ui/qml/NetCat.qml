@@ -2,21 +2,21 @@ import QtQuick
 import QtQuick.Controls
 import "NetCatPath.js" as Trail
 
-// Screen-space companion with its own clock. Moving it never edits a lesson,
-// reserves a port, advances simulated time or consumes the engine's RNG.
+// The sprite keeps its pixel size. Its centre travels with the network.
+// The companion owns its clock and never advances the simulator or its RNG.
 Item {
     id:cat
     objectName:"netCat"
     required property var graph
     readonly property var app:graph.app
     readonly property bool allowed:app.showCat&&graph.width>365&&graph.height>230&&!graph.sparse&&
-        !graph.radioMode&&!app.simulation&&!app.reserveSample.phase&&app.tool==="select"&&!app.modal
+        !graph.radioMode&&!app.simulation&&!app.reserveSample.phase&&(app.tool==="select"||app.tool==="hand")&&!app.modal
     readonly property bool held:pose==="held"
     readonly property bool walking:pose==="walk"
     readonly property bool inAir:held||pose==="fall"
     readonly property bool landing:pose==="land"||pose==="fall"||pose==="wash"
-    readonly property bool interested:near.hovered||dismiss.hovered
-    readonly property bool moving:visible&&app.active&&Theme.motion&&
+    readonly property bool interested:!returning&&(near.hovered||dismiss.hovered)
+    readonly property bool moving:visible&&app.active&&Theme.motion&&!graph.viewDragging&&!shifted&&!waiting&&
         (inAir||landing||pose==="play"||(!interested&&!grab.pressed))
     readonly property var poses:["sit","walk","held","fall","land","wash","stretch","sleep","play","listen"]
     readonly property var annotations:allowed?sim.notes:[]
@@ -38,6 +38,14 @@ Item {
     property real velocity:0
     property real cx:0
     property real cy:0
+    property real viewX:0
+    property real viewY:0
+    property real viewZoom:1
+    property bool shifted:false
+    property bool waiting:false
+    property bool returning:false
+    property bool playOnArrival:false
+    readonly property bool inView:cx>-width/2&&cy>-height/2&&cx<graph.width+width/2&&cy<graph.height+height/2
     property var terrain:null
     property string layoutKey:""
     property var route:[]
@@ -47,7 +55,8 @@ Item {
     property real fallMs:0
     property point savedSpot:Qt.point(0,0)
     x:Math.round(cx-width/2);y:Math.round(cy-height/2)
-    visible:allowed&&placed
+    visible:allowed&&placed&&(inView||returning)
+    enabled:app.tool==="select"
     z:inAir?4:0
     Accessible.role:Accessible.Graphic
     Accessible.name:"NetCat"
@@ -55,14 +64,33 @@ Item {
     function start(next){
         pose=next;frame=0;elapsed=0
         if(next!=="held"){swing=0;velocity=0}
-        if(next!=="walk"){route=[];waypoint=0}
+        if(next!=="walk"){route=[];waypoint=0;returning=false;playOnArrival=false}
     }
     function place(p){
         if(!p){placed=false;return}
         cx=p.x;cy=p.y;placed=true
     }
-    function relocate(){
-        if(!allowed||grab.pressed)return
+    function resetPosition(){
+        returnDelay.stop();layoutDelay.stop()
+        waiting=false;shifted=false;placed=false;start("sit")
+        layoutLater()
+    }
+    // Reproject once per camera change. Do not rebuild obstacles on every
+    // mouse move or clamp the centre to the window while the user is dragging.
+    function cameraChanged(){
+        const k=graph.zoom/viewZoom
+        if(placed&&!grab.pressed&&!held){
+            cx=graph.panX+(cx-viewX)*k
+            cy=graph.panY+(cy-viewY)*k
+            if(!shifted){
+                shifted=true;waiting=false;returnDelay.stop()
+                if(walking||pose==="fall")start("sit")
+            }
+        }
+        viewX=graph.panX;viewY=graph.panY;viewZoom=graph.zoom
+        if(allowed&&!graph.viewDragging)layoutDelay.restart()
+    }
+    function updateTerrain(){
         let boxes=[],segments=[],visits=[]
         const scale=graph.zoom,left=graph.panX,top=graph.panY
         const ids=graph.nodes
@@ -96,49 +124,94 @@ Item {
             }
         }
         let key=JSON.stringify([graph.width,graph.height,graph.topInset,graph.padBottom,width,boxes,segments])
-        if(layoutKey===key&&placed)return
+        if(layoutKey===key&&terrain)return false
         layoutKey=key
         terrain=Trail.map(graph.width,graph.height,graph.topInset,graph.padBottom,width,height,boxes,segments,visits)
+        return true
+    }
+    function returnToView(){
+        const walk=Trail.approach(terrain,{x:cx,y:cy})
+        // A wall may block every entrance. Try again on the next layout change.
+        if(!walk){start("sit");waiting=true;return}
+        waiting=false
+        if(!Theme.motion){place(walk.path[walk.path.length-1]);start("sit");return}
+        route=walk.path;waypoint=0;returning=true
+        const dx=route[0].x-walk.from.x
+        direction=dx?Math.sign(dx):walk.from.x<graph.width/2?1:-1
+        place(walk.from);start("walk")
+    }
+    function relocate(due=false){
+        if(!allowed||grab.pressed||graph.viewDragging)return
+        const change=updateTerrain(),moved=shifted
+        shifted=false
         if(!terrain){placed=false;return}
+        if(placed&&(moved||waiting)&&(cx<terrain.left||cx>terrain.right||cy<terrain.top||cy>terrain.bottom)){
+            if(moved){waiting=true;returnDelay.restart()}
+            else if(due||!returnDelay.running)returnToView()
+            return
+        }
+        if(waiting){returnDelay.stop();waiting=false}
+        if(!change&&!moved&&placed)return
+        if(returning){
+            // A topology edit while entering can block the unfinished path.
+            let here={x:cx,y:cy}
+            for(let i=waypoint;i<route.length;i++){
+                if(!Trail.free(terrain,route[i].x,route[i].y)||!Trail.clear(terrain,here,route[i])){
+                    returnToView();return
+                }
+                here=route[i]
+            }
+            return
+        }
         let goal=placed?{x:cx,y:cy}:{x:graph.width*.22,y:terrain.bottom-8}
         if(!placed||!Trail.free(terrain,cx,cy)||inAir){
             place(Trail.rest(terrain,goal));start("sit")
         }else if(walking)start("sit")
     }
     function layoutLater(){
-        if(allowed&&!layoutDelay.running)layoutDelay.start()
+        if(allowed&&!graph.viewDragging&&!layoutDelay.running)layoutDelay.start()
     }
     onAllowedChanged:{
         if(allowed)layoutLater()
         else{
-            layoutDelay.stop()
+            layoutDelay.stop();returnDelay.stop()
             // Pause in preferences. On return relocate() checks the map again
             // and keeps the current step if the canvas hasn't changed.
-            if(app.modal!=="settings"){placed=false;start("sit")}
+            if(app.modal!=="settings")resetPosition()
+            else if(waiting)shifted=true
         }
     }
-    Component.onCompleted:layoutLater()
+    Component.onCompleted:cameraChanged()
     onAnnotationsChanged:layoutLater()
     Connections {
         target:cat.graph
         function onWidthChanged(){cat.layoutLater()}
         function onHeightChanged(){cat.layoutLater()}
-        function onPointsChanged(){cat.layoutLater()}
-        function onWiresChanged(){cat.layoutLater()}
+        function onPaintedNodesChanged(){cat.layoutLater()}
+        function onPaintedWiresChanged(){cat.layoutLater()}
         function onBarriersChanged(){cat.layoutLater()}
         function onTopInsetChanged(){cat.layoutLater()}
         function onPadBottomChanged(){cat.layoutLater()}
-        function onPanXChanged(){cat.layoutLater()}
-        function onPanYChanged(){cat.layoutLater()}
-        function onZoomChanged(){cat.layoutLater()}
+        function onPanXChanged(){cat.cameraChanged()}
+        function onPanYChanged(){cat.cameraChanged()}
+        function onZoomChanged(){cat.cameraChanged()}
+        function onViewDraggingChanged(){
+            if(cat.graph.viewDragging)layoutDelay.stop()
+            else cat.layoutLater()
+        }
     }
     Connections {
         target:Theme
         function onMotionChanged(){
-            if(!Theme.motion&&!cat.held){cat.start("sit");cat.relocate()}
+            if(!Theme.motion&&!cat.held){
+                if(cat.returning)cat.place(cat.route[cat.route.length-1])
+                cat.start("sit");cat.relocate()
+            }
         }
     }
     Timer {id:layoutDelay;interval:105;onTriggered:cat.relocate()}
+    // Unlike the pose clock this must also run when the sprite is off screen.
+    Timer {id:returnDelay;interval:3400;onTriggered:cat.relocate(true)}
     function stroll(){
         if(!terrain||!placed||!Theme.motion)return
         let here={x:cx,y:cy}
@@ -150,7 +223,7 @@ Item {
     readonly property var idleMarks:[0,640,1040,1550,1610,1720,1780,2470,2600,2730,3170,3740,4420]
     readonly property int period:pose==="land"?38:pose==="wash"?100:pose==="stretch"?136:pose==="play"?95:pose==="listen"?156:410
     function proceed(ms){
-        if(!Theme.motion)return
+        if(!Theme.motion||waiting||shifted||graph.viewDragging)return
         elapsed+=ms
         if(held){
             let dt=Math.min(.042,ms/1000)
@@ -168,12 +241,15 @@ Item {
             if(!to){start("sit");return}
             let dx=to.x-cx,dy=to.y-cy,remaining=Math.hypot(dx,dy)
             if(Math.abs(dx)>.65)direction=Math.sign(dx)
-            frame=Math.floor(elapsed/69)%12
+            frame=Math.floor(elapsed/(returning?35:69))%12
             // Feet plant for 7 frames per stride. Match travel to paw motion.
-            let distance=ms*.044
+            let distance=ms*(returning ? .087 : .044)
             if(distance>=remaining){
                 place(to)
-                if(++waypoint===route.length){rest++;start(rest%3===0?"stretch":"listen")}
+                if(++waypoint===route.length){
+                    rest++
+                    start(playOnArrival?"play":rest%3===0?"stretch":"listen")
+                }
             }else{cx+=dx*distance/remaining;cy+=dy*distance/remaining}
         }else if(pose==="sit"){
             while(frame<11&&elapsed>=idleMarks[frame+1])frame++
@@ -206,7 +282,7 @@ Item {
     }
     function carry(point){
         if(!terrain)return
-        if(!held)start("held")
+        if(!held){waiting=false;shifted=false;start("held")}
         const x=Math.max(terrain.left,Math.min(terrain.right,point.x))
         const room=Theme.motion?Math.min(18,terrain.bottom-terrain.top):0
         const y=Math.max(terrain.top,Math.min(terrain.bottom-room,point.y+height*.43))
@@ -223,7 +299,10 @@ Item {
         start("fall")
     }
     function cancel(){
-        if(held){place(savedSpot);start("sit")}
+        if(held){
+            place(savedSpot);start("sit")
+            if(allowed&&!Trail.free(terrain,cx,cy))returnToView()
+        }
         layoutLater()
     }
     Rectangle {
@@ -299,6 +378,7 @@ Item {
         property point down
         onPressed:function(e){
             if(!cat.onFur(e.x,e.y)){e.accepted=false;return}
+            returnDelay.stop()
             down=mapToItem(cat.graph,e.x,e.y)
             cat.savedSpot=Qt.point(cat.cx,cat.cy)
         }
@@ -311,10 +391,15 @@ Item {
             let local=mapToItem(cat.graph,e.x,e.y)
             if(cat.held||Math.hypot(local.x-down.x,local.y-down.y)>4){
                 cat.carry(local);cat.releaseHere()
-            }else if(Theme.motion){cat.start("play")}
+            }else if(Theme.motion){
+                if(cat.waiting)cat.returnToView()
+                if(cat.returning)cat.playOnArrival=true
+                else if(!cat.waiting)cat.start("play")
+            }
+            cat.layoutLater()
         }
         onCanceled:cat.cancel()
-        ToolTip.visible:containsMouse&&inside&&!pressed&&!cat.landing&&!dismiss.hovered
+        ToolTip.visible:containsMouse&&inside&&!pressed&&!cat.landing&&!cat.returning&&!dismiss.hovered
         ToolTip.delay:1250
         ToolTip.text:"Нажмите, чтобы поиграть, или перетащите NetCat"
     }
@@ -325,7 +410,7 @@ Item {
         readonly property bool leftSide:cat.classic?(cat.pose==="stretch")===cat.flipped:cat.pose==="stretch"
         x:leftSide?(cat.classic?-8:-3):cat.width-width+8
         y:-14
-        visible:!grab.pressed&&!cat.inAir&&cat.pose!=="land"&&(near.hovered||hovered||visualFocus)
+        visible:cat.enabled&&!grab.pressed&&!cat.inAir&&!cat.returning&&cat.pose!=="land"&&(near.hovered||hovered||visualFocus)
         help:"Скрыть NetCat. Вернуть его можно в настройках."
         Accessible.name:"Скрыть NetCat"
         background:Rectangle {
