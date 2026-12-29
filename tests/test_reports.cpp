@@ -78,16 +78,53 @@ int main(int argc,char** argv){
     const auto first=transport.posted;
     transport.expire();waitForReply(s);
     expect(s.state()=="error"&&s.preview(true)==frozen,"timeout retains snapshot");
+    expect(s.detail().contains("15"),"timeout states the actual wait");
+    const auto normalFile=tmp.filePath("normal.json");
+    const auto normalUrl=QUrl::fromLocalFile(normalFile);
+    const int beforeExport=transport.calls;
+    expect(!s.saveUpdate(normalUrl,comment)&&!s.saveReport(QUrl("https://example.invalid/a.json"),comment,true)&&
+           !s.saveReport(QUrl::fromLocalFile(tmp.filePath("net.ntt")),comment,true)&&!s.saveReport(normalUrl,"  ",true),
+           "regular report requires a local JSON path and valid comment");
+    expect(s.saveReport(normalUrl,comment,true),"user can export a failed regular report");
+    QFile normalCopy(normalFile);
+    expect(normalCopy.open(QIODevice::ReadOnly)&&normalCopy.readAll()==first&&
+           transport.calls==beforeExport&&s.state()=="error"&&s.receipt().isEmpty(),
+           "export matches the failed POST and never sends or confirms");
+    normalCopy.close();
+#ifdef Q_OS_WIN
+    auto stopped=std::make_shared<std::atomic_bool>(true);
+    auto full=first+QByteArray(ntupdate::maxReportBytes-first.size(),' ');
+    expect(ntupdate::windowsRequest(full,stopped)["code"]=="timeout"&&
+           ntupdate::windowsRequest(full+' ',stopped)["step"]=="request","Windows and Qt share the report size limit");
+    transport.simulateWindowsFailure({{"code","network"},{"winError",12007}});
+    expect(s.detail().contains("DNS")&&s.detail().contains("12007")&&s.detail().contains("«Повторить»")&&transport.qtRetry()&&
+           transport.calls==beforeExport,"Windows DNS failure offers manual fallback only");
+    transport.simulateWindowsFailure({{"code","network"},{"winError",12175}});
+    expect(s.detail().contains("TLS")&&s.detail().contains("12175")&&transport.qtRetry()&&
+           transport.calls==beforeExport,"Windows TLS failure offers manual fallback only");
+#endif
+    for(auto error:{QNetworkReply::HostNotFoundError,QNetworkReply::SslHandshakeFailedError}){
+        transport.failure=error;
+        const auto count=transport.calls;
+        s.send(comment,true);waitForReply(s);
+        expect(s.state()=="error"&&s.detail().contains(error==QNetworkReply::HostNotFoundError?"DNS":"TLS")&&
+               !s.detail().contains("private-network-marker"),"diagnose DNS and TLS without raw errors");
+        expect(transport.calls==count+1&&transport.posted==first,"no silent retry or new receipt");
+        expect(!transport.qtRetry(),"failure of the fallback restores the normal route");
+    }
+    transport.failure=QNetworkReply::NoError;
     s.send(comment,true);s.cancel();
     expect(s.state()=="error"&&transport.posted==first,"cancel then retry same id");
     for(auto code:{302,400,413,429,503}){
         transport.status=code;s.send(comment,true);waitForReply(s);
         expect(s.state()=="error"&&transport.posted==first,"unsuccessful HTTP reply");
+        expect(s.detail().contains("HTTP "+QString::number(code)),"report keeps the HTTP status");
     }
     transport.status=200;
     for(const auto& bad:{QByteArray("{}"),QByteArray("{\"accepted\":true,\"id\":\"other\"}"),QByteArray(4096,'x')}){
         transport.answer=bad;s.send(comment,true);waitForReply(s);
         expect(s.state()=="error"&&s.receipt().isEmpty(),"wrong acknowledgment");
+        expect(s.detail().contains("подтвержден"),"invalid receipt identified separately");
     }
     transport.answer.clear();s.send(comment,true);waitForReply(s);
     expect(s.state()=="sent"&&transport.posted==first&&s.receipt().size()==15,"deduplicated success");
@@ -102,6 +139,9 @@ int main(int argc,char** argv){
            course["checks"].toList().size()==4,"course progress, title and step");
     transport.status=503;s.send(comment,true);waitForReply(s);
     auto previous=transport.data()["id"].toString();
+    expect(s.saveReport(normalUrl,comment,false)&&normalCopy.open(QIODevice::ReadOnly)&&
+           !QJsonDocument::fromJson(normalCopy.readAll()).object().contains("diagram"),"export honors diagram opt-out");
+    normalCopy.close();
     transport.status=201;s.send(comment+"!",false);waitForReply(s);
     expect(s.state()=="sent"&&transport.data()["id"].toString()!=previous&&!transport.data().contains("diagram"),"changed retry has fresh id");
     exportFixture("course");s.discard();

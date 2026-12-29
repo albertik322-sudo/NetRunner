@@ -1,6 +1,10 @@
 // Window-local test events. Never move the desktop cursor or type into another application.
 #include <QQuickWindow>
 #include <QQuickItem>
+#include <QQuickTextDocument>
+#include <QTextBlock>
+#include <QTextDocument>
+#include <QTextLayout>
 #include <QCoreApplication>
 #include <QTimer>
 #include <cmath>
@@ -35,6 +39,22 @@ QQuickItem* findItem(QQuickItem* root,QString key){
     if(root->objectName()==key)return root;
     for(auto child:root->childItems())if(auto item=findItem(child,key))return item;
     return nullptr;
+}
+QTextDocument* terminalDocument(QQuickItem* output){
+    auto quick=output?output->property("textDocument").value<QQuickTextDocument*>():nullptr;
+    return quick?quick->textDocument():nullptr;
+}
+QColor terminalColour(QTextDocument* doc,const QString& fragment){
+    if(!doc)return {};
+    const int offset=int(doc->toPlainText().indexOf(fragment));
+    if(offset<0)return {};
+    const auto block=doc->findBlock(offset);
+    if(!block.isValid()||!block.layout())return {};
+    const int pos=offset-block.position();
+    for(const auto& part:block.layout()->formats())
+        if(part.start<=pos&&pos<part.start+part.length&&part.format.foreground().style()!=Qt::NoBrush)
+            return part.format.foreground().color();
+    return {};
 }
 }
 int runInteractions(QQuickWindow* w,Bridge* b){
@@ -742,6 +762,7 @@ int runInteractions(QQuickWindow* w,Bridge* b){
         expect(nat()["services"].toList().size()==2&&num(nat(),"filter")==2,"PAT per-service timeout");
         b->execute(5,"tftp 198.51.100.70 get plan.txt local-port 50000");b->advance(SEC);settle(650);
         expect(num(nat(),"filtered")>0,"new TID denied by strict filter");
+        #include "InteractionConsole.inc"
         qInfo()<<"screen checks"<<passed<<"failed"<<failed;
         return failed?7:0;
     }
@@ -958,6 +979,11 @@ int runInteractions(QQuickWindow* w,Bridge* b){
             auto proof=str(b->applicationInfo(2),"fingerprint");
             expect(!proof.isEmpty()&&item("terminalText")->property("text").toString().contains(proof),"key shown");
             click("trustHost");wait();expect(flag(term(),"ready"),"remote session ready");
+            click("consoleInput");type("help");key(Qt::Key_Return,"\r");wait();
+            auto doc=terminalDocument(item("terminalText"));
+            const auto hostname=terminalColour(doc,"hostname   ");
+            expect(doc&&doc->toPlainText().endsWith(b->output(1))&&b->output(1).contains("> help\nhostname   ")
+                   &&hostname.isValid()&&hostname!=terminalColour(doc,"имя устройства"),"remote help follows the device prompt");
             click("consoleInput");type("ipconfig");key(Qt::Key_Return,"\r");wait();expect(b->output(1).contains("10.18.2.2"),"remote shell");
             click("openRemote");wait();expect(!flag(term(),"active"),"leave session");
         }
@@ -2542,10 +2568,26 @@ int runInteractions(QQuickWindow* w,Bridge* b){
     click("Выключить питание");click("addCard");click("Включить питание");settle();
     expect(b->info(6)["ports"].toList().size()==2,"install network card");
     click("IPv4");expect(findItem(w->contentItem(),"adapterChoice"),"choose network card");
-    b->example(12);settle();click("node3");click("routerProtocols");click("newNatRule");settle();
+    // The full hit area contains the device label. Its center lies precisely
+    // between Gi0/1 and Gi0/2, so fractional scale can select either port.
+    auto selectRouterBody=[&](int router){
+        auto hit=findItem(w->contentItem(),"node"+QString::number(router));
+        auto body=hit&&hit->parentItem()?hit->parentItem()->property("equipment").value<QQuickItem*>():nullptr;
+        if(!body){expect(false,"locate router body");return;}
+        clickAt(body->mapToScene(body->boundingRect().center()));
+        expect(prop("selected").toInt()==router&&prop("desiredPort").isEmpty(),"select router body without a port");
+    };
+    b->example(12);settle();selectRouterBody(3);click("routerProtocols");click("newNatRule");settle();
     expect(!b->info(3)["nat"].toMap()["dynamic"].toString().isEmpty(),"make PAT rule");
     expect(!b->grade().contains(false),"check PAT end to end");
-    b->example(44);settle();click("node5");click("routerProtocols");settle();
+    b->example(44);settle();
+    click("jack5-Gi0/1");expect(prop("desiredPort")=="Gi0/1","select the other subnet explicitly");
+    click("routerProtocols");settle();
+    auto manualPort=findItem(w->contentItem(),"dhcpPort");
+    expect(manualPort&&manualPort->property("currentText").toString().startsWith("Gi0/1"),
+           "DHCP honors the explicitly selected interface");
+    selectRouterBody(5);
+    click("routerProtocols");settle();
     auto dhcpPort=findItem(w->contentItem(),"dhcpPort");
     expect(dhcpPort&&dhcpPort->property("currentText").toString().startsWith("Gi0/0"),"DHCP on active client port");
     click("autoPool");settle();
@@ -2560,14 +2602,7 @@ int runInteractions(QQuickWindow* w,Bridge* b){
     click("requestLease");waitLease(1);
     expect(num(b->dhcpInfo(5,live),"bound")==2&&!str(b->info(1),"ip").isEmpty(),"obtain new address");
     b->example(20);settle();
-    // The full hit area contains the device label. Its center lies precisely
-    // between Gi0/1 and Gi0/2, so fractional scale can select either port.
-    auto selectRouterAt=[&](qreal x,qreal y){
-        auto hit=findItem(w->contentItem(),"node3");
-        if(!hit){expect(false,"locate ACL router");return;}
-        clickAt(hit->mapToScene(QPointF(hit->width()/2+x,y)));
-    };
-    selectRouterAt(0,26);expect(prop("desiredPort").isEmpty(),"select router body without a port");
+    selectRouterBody(3);
     click("routerProtocols");click("exampleAcl");click("createAcl");settle();
     expect(b->accessInfo(3,"OFFICE")["entries"].toList().size()==2,"create preview ACL");
     click("aclTab2");settle();
@@ -2579,13 +2614,13 @@ int runInteractions(QQuickWindow* w,Bridge* b){
     click("aclTab1");settle();
     auto aclPort=findItem(w->contentItem(),"aclPort");
     expect(aclPort&&aclPort->property("currentText").toString().startsWith("Gi0/0"),"suggest active ingress for echo rule");
-    selectRouterAt(-7,52);expect(prop("desiredPort")=="Gi0/1","select configured jack");
+    click("jack3-Gi0/1");expect(prop("desiredPort")=="Gi0/1","select configured jack");
     click("routerProtocols");click("aclTab1");settle();
     aclPort=findItem(w->contentItem(),"aclPort");
     expect(aclPort&&aclPort->property("currentText").toString().startsWith("Gi0/1"),"honor explicit ACL port selection");
     click("Выбрать вход Gi0/0");
     expect(aclPort&&aclPort->property("currentText").toString().startsWith("Gi0/0"),"accept recommended ingress");
-    selectRouterAt(7,52);expect(prop("desiredPort")=="Gi0/2","select unused jack");
+    click("jack3-Gi0/2");expect(prop("desiredPort")=="Gi0/2","select unused jack");
     click("routerProtocols");click("aclTab1");settle();
     aclPort=findItem(w->contentItem(),"aclPort");
     expect(aclPort&&aclPort->property("currentText").toString().startsWith("Gi0/0"),"suggest active ingress instead of unused jack");
@@ -2594,11 +2629,11 @@ int runInteractions(QQuickWindow* w,Bridge* b){
     expect(!b->grade().contains(false),"rule on ingress blocks ping only");
     click("aclTab0");click("editAcl0");click("saveAclRule");settle();
     expect(!b->grade().contains(false),"modify and preserve filter");
-    b->example(11);settle();click("node3");click("routerProtocols");click("igpApply");settle();
+    b->example(11);settle();selectRouterBody(3);click("routerProtocols");click("igpApply");settle();
     expect(b->routingInfo(3,"ospf").value("selectors").toList().size()==1,"select OSPF area in inspector");
     click("igpEdit");click("igpApply");settle();
     expect(b->routingInfo(3,"ospf").value("selectors").toList().size()==2,"add second OSPF port");
-    b->example(43);settle();click("node5");click("routerProtocols");click("igpEdit");
+    b->example(43);settle();selectRouterBody(5);click("routerProtocols");click("igpEdit");
     click("fieldAS");key(Qt::Key_A,"",Qt::ControlModifier);type("120");click("igpApply");settle();
     expect(num(b->routingInfo(5,"eigrp"),"process")==120,"repair EIGRP AS");
     b->advance(5*SEC);click("inspectDual");settle();

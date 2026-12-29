@@ -20,8 +20,11 @@ Item {
         (inAir||landing||pose==="play"||(!interested&&!grab.pressed))
     readonly property var poses:["sit","walk","held","fall","land","wash","stretch","sleep","play","listen"]
     readonly property var annotations:allowed?sim.notes:[]
-    // The eleventh row is an alternate stride, not another behaviour.
-    readonly property int spriteRow:!Theme.motion?0:walking&&direction<0?poses.length:Math.max(0,poses.indexOf(pose))
+    // Both sheets run on the same clock. Classic turns by mirroring; neon
+    // has a separate left stride so that its implant stays on the right.
+    readonly property bool classic:app.classicCat
+    readonly property bool flipped:classic&&direction<0
+    readonly property int spriteRow:!Theme.motion?0:!classic&&walking&&direction<0?poses.length:Math.max(0,poses.indexOf(pose))
     readonly property bool compact:graph.width<540||graph.height<430
     width:compact?104:128;height:compact?91:112
     property bool placed:false
@@ -107,7 +110,12 @@ Item {
     }
     onAllowedChanged:{
         if(allowed)layoutLater()
-        else{layoutDelay.stop();placed=false;start("sit")}
+        else{
+            layoutDelay.stop()
+            // Pause in preferences. On return relocate() checks the map again
+            // and keeps the current step if the canvas hasn't changed.
+            if(app.modal!=="settings"){placed=false;start("sit")}
+        }
     }
     Component.onCompleted:layoutLater()
     onAnnotationsChanged:layoutLater()
@@ -234,10 +242,12 @@ Item {
             anchors.fill:parent;clip:true
             Image {
                 id:sheet
-                source:cat.app.showCat?"image://netcat/atlas":""
-                smooth:cat.compact||cat.app.uiScale<1
-                width:cat.width*12;height:cat.height*(cat.poses.length+1)
-                x:-(Theme.motion?cat.frame:0)*cat.width
+                source:!cat.app.showCat?"":cat.classic?"image://netcat/classic":"image://netcat/atlas"
+                smooth:!cat.classic&&(cat.compact||cat.app.uiScale<1)
+                width:cat.width*12;height:cat.height*(cat.poses.length+(cat.classic?0:1))
+                mirror:cat.flipped
+                readonly property int column:Theme.motion?cat.frame:0
+                x:-(mirror?11-column:column)*cat.width
                 y:-cat.spriteRow*cat.height
             }
             // Reflect the live arrow itself. The queue, frozen hops and the
@@ -247,11 +257,12 @@ Item {
                 readonly property bool open:cat.pose==="sit"&&(cat.frame<3||cat.frame>5)
                 readonly property var flight:cat.visible&&open&&Theme.motion&&!cat.interested&&!grab.pressed&&
                     cat.app.isPlaying&&cat.graph.flights.length?cat.graph.flights[0]:null
-                // Native right lens centre in the 128 × 112 sitting frames
-                // (tools/art/netcat.h, sit and head). Keep the original blink.
+                // Follow the cyan pupil on the 64 × 56 original and the right
+                // implant on the 128 × 112 neon frames, including breathing.
                 transformOrigin:Item.TopLeft;scale:cat.width/128
-                x:scale*(72+(cat.frame===2?1:cat.frame===8?-1:0))
-                y:scale*(37+(cat.frame===2?-1:cat.frame>=8&&cat.frame<=10?1:0))
+                readonly property int classicX:55+(cat.frame>=1&&cat.frame<=3?2:cat.frame>=7&&cat.frame<=9?-2:0)
+                x:scale*(cat.classic?(cat.flipped?128-classicX:classicX):72+(cat.frame===2?1:cat.frame===8?-1:0))
+                y:scale*(cat.classic?(cat.frame>=1&&cat.frame<=5?39:41):37+(cat.frame===2?-1:cat.frame>=8&&cat.frame<=10?1:0))
                 readonly property real dx:flight?flight.x-cat.x-x:0
                 readonly property real dy:flight?flight.y-cat.y-y:0
                 readonly property real distance:Math.hypot(dx,dy)
@@ -259,13 +270,13 @@ Item {
                 visible:!!flight&&flight.visible&&!flight.sticky&&distance<cat.width*1.35&&
                     flight.x>=0&&flight.x<cat.graph.width&&flight.y>=0&&flight.y<cat.graph.height
                 opacity:visible?Math.min(1,(1.35-distance/cat.width)*1.8)*(Theme.dark ? .86:1):0
-                Rectangle {x:10;y:0;width:3;height:2;color:lens.reflection}
+                Rectangle {visible:!cat.classic;x:10;y:0;width:3;height:2;color:lens.reflection}
                 Item {
                     objectName:"packetGlint"
                     x:Math.round(3*lens.dx/Math.max(24,lens.distance))
                     y:Math.round(2*lens.dy/Math.max(24,lens.distance))
-                    Rectangle {x:-3;width:7;height:1;color:"#ffb1ea"}
-                    Rectangle {y:-3;width:1;height:7;color:"#ffb1ea"}
+                    Rectangle {x:-3;width:7;height:1;color:cat.classic?Theme.trace:"#ffb1ea"}
+                    Rectangle {y:-3;width:1;height:7;color:cat.classic?Theme.trace:"#ffb1ea"}
                     Rectangle {x:-1;y:-1;width:3;height:3;color:lens.reflection}
                     Rectangle {width:1;height:1;color:"white"}
                 }
@@ -276,7 +287,7 @@ Item {
     function onFur(x,y){
         if(held)return true
         return visible&&x>=0&&x<width&&y>=0&&y<height&&sheet.status===Image.Ready&&
-               netCatArt.hit((x-sheet.x)/sheet.width,(y-sheet.y)/sheet.height)
+               netCatArt.hit((x-sheet.x)/sheet.width,(y-sheet.y)/sheet.height,classic,sheet.mirror)
     }
     HoverHandler {id:near;margin:15}
     MouseArea {
@@ -310,9 +321,9 @@ Item {
     Btn {
         id:dismiss;objectName:"hideNetCat";compact:true;symbol:"x";outline:true
         width:26;height:26
-        // The tail rises on the right during a stretch. Keep the button
-        // inside the hover margin and above the ears in every other pose.
-        x:cat.pose==="stretch"?-3:cat.width-width+8
+        // Keep clear of the ears and the raised tail in either direction.
+        readonly property bool leftSide:cat.classic?(cat.pose==="stretch")===cat.flipped:cat.pose==="stretch"
+        x:leftSide?(cat.classic?-8:-3):cat.width-width+8
         y:-14
         visible:!grab.pressed&&!cat.inAir&&cat.pose!=="land"&&(near.hovered||hovered||visualFocus)
         help:"Скрыть NetCat. Вернуть его можно в настройках."

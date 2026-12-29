@@ -19,7 +19,7 @@ QA_MARKERS = (
     'benchmarkNetwork', 'waveCornerDark', 'function review(', 'feedbackStats',
     'MZ-test-only', 'runInteractions', 'UpdateHarness', 'ReportHarness',
     '--report-check', '--report-images', '--report-server-check', '--report-fixtures', 'ReportResponse',
-    'Проверка доставки из урока ARP', '--update-report-check', '--update-delivery-check', '--update-isolation-check', '--windows-live',
+    'Проверка доставки из урока ARP', 'Проверка доставки из урока DNS', '--update-report-check', '--update-delivery-check', '--update-isolation-check', '--windows-live',
     '--update-current-check', '--liveupdate-check', 'Verified catalog', 'Check evidence',
     'synthetic-private-host', 'Проверка отчёта о сбое обновления',
 )

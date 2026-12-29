@@ -141,12 +141,18 @@ QString ReportService::previewUpdate(const QString& comment){
 }
 
 bool ReportService::saveUpdate(const QUrl& file,const QString& comment){
-    if(!updateDraft()||!file.isLocalFile()||!file.host().isEmpty()||file.hasQuery()||file.hasFragment())return false;
+    return updateDraft()&&saveReport(file,comment,false);
+}
+
+bool ReportService::saveReport(const QUrl& file,const QString& comment,bool diagram){
+    if((phase!="draft"&&phase!="error")||snapshot.isEmpty())return false;
+    if(!file.isLocalFile()||!file.host().isEmpty()||file.hasQuery()||file.hasFragment())
+        return localResult(false,"Выберите локальный файл с расширением .json.");
     const auto path=file.toLocalFile();
-    if(!QDir::isAbsolutePath(path)||path.startsWith("//")||!path.endsWith(".json",Qt::CaseInsensitive)||
+    if(!QDir::isAbsolutePath(path)||QDir::fromNativeSeparators(path).startsWith("//")||!path.endsWith(".json",Qt::CaseInsensitive)||
        QFileInfo(path).fileName().contains(':')||QFileInfo(path).isSymLink())
         return localResult(false,"Выберите локальный файл с расширением .json.");
-    const auto data=compose(comment,false);
+    const auto data=compose(comment,diagram);
     if(data.isEmpty())return localResult(false,"Проверьте текст комментария.");
     QSaveFile dest(path);
     if(!dest.open(QIODevice::WriteOnly)||dest.write(data)!=data.size()||!dest.commit())
@@ -262,14 +268,7 @@ void ReportService::windowsOperation(const QByteArray& payload){
         const auto result=future->result();
         timeout.stop();operation.reset();
         if(!sending){comparisonDone(result);return;}
-        if(result.value("code")=="ok"){confirm();return;}
-        const int http=result.value("http").toInt();
-        const int error=result.value("winError").toInt();
-        if(http==429){fail("Слишком много запросов. Повторите отправку через несколько минут.");return;}
-        if(http>=300){fail(QString("Сервер отчётов ответил HTTP %1. Сохраните отчёт или повторите позже.").arg(http));return;}
-        useQtRetry=true;
-        fail((error?QString("Код Windows %1. ").arg(error):QString())+
-             "Нет подтверждения доставки. Можно повторить через NetTracer или отложить отчёт.");
+        windowsDelivery(result);
     });
     phase=sending?"sending":"comparing";message.clear();localMessage.clear();
     timeout.start(15000);

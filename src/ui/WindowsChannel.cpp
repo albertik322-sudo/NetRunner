@@ -125,7 +125,7 @@ QJsonObject ntupdate::windowsRequest(const QByteArray& payload,const CancelFlag&
     };
     const bool sending=!payload.isEmpty();
     const auto id=QJsonDocument::fromJson(payload).object().value("id").toString();
-    if(sending&&(payload.size()>49152||id.size()!=32))return finish("invalid","request");
+    if(sending&&(payload.size()>maxReportBytes||id.size()!=32))return finish("invalid","request");
     auto stopped=[&]{return cancelled->load()||clock.elapsed()>14000;};
     if(stopped())return finish("timeout","session");
 #ifdef NETTRACER_QA

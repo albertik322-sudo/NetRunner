@@ -10,9 +10,9 @@
 #include <QUuid>
 
 namespace {
-constexpr int maxRequest=196608;
 constexpr int maxResponse=2048;
-const QString unconfirmed=QStringLiteral("Сервер не подтвердил приём. Проверьте подключение и повторите отправку.");
+const QString unconfirmed=QStringLiteral("Неверное подтверждение сервера. Доставка не проверена.");
+const QString timedOut=QStringLiteral("Нет ответа за 15 секунд.");
 }
 
 ReportService::ReportService(Bridge& bridge,QObject* parent):QObject(parent),sim(bridge) {
@@ -32,10 +32,7 @@ ReportService::ReportService(Bridge& bridge,QObject* parent):QObject(parent),sim
             resetRequest();
             comparisonDone({{"code","timeout"},{"step","wait"},{"ms",15000},
                             {"at",QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs)}});
-        }else if(phase=="sending"&&operation){
-            useQtRetry=true;
-            fail("Время ожидания через Windows истекло. Повторите отправку через NetRunner или сохраните файл.");
-        }else fail(unconfirmed);
+        }else if(phase=="sending")deliveryError(timedOut,bool(operation));
     });
 }
 
@@ -66,6 +63,46 @@ void ReportService::fail(const QString& text) {
     emit changed();
 }
 
+// Only the next explicit press can submit again. Both HTTPS transports use
+// the same body and receipt id, even if a response was lost after acceptance.
+void ReportService::deliveryError(const QString& reason,bool viaWindows){
+#ifdef Q_OS_WIN
+    useQtRetry=viaWindows;
+    fail(reason+" Нажмите «Повторить», чтобы сменить способ подключения.");
+#else
+    Q_UNUSED(viaWindows);
+    fail(reason+" Повторите позже или сохраните файл.");
+#endif
+}
+
+void ReportService::httpError(int status){
+    QString next;
+    if(status==429)next="Слишком много запросов. Подождите несколько минут.";
+    else if(status==413)next=updateDraft()?"Сократите комментарий или сохраните файл.":"Отчёт слишком большой. Попробуйте без схемы.";
+    else if(status==400||status==422)next="Данные отчёта отклонены. Сохраните файл.";
+    else if(status==403)next="Доступ запрещён. Проверьте сеть или сохраните файл.";
+    else if(status>=300&&status<400)next="Перенаправление заблокировано. Сохраните файл.";
+    else next="Отчёт не принят. Повторите позже или сохраните файл.";
+    fail(QString("HTTP %1. ").arg(status)+next);
+}
+
+void ReportService::windowsDelivery(const QJsonObject& result){
+    const auto code=result.value("code").toString();
+    if(code=="ok"){confirm();return;}
+    const int http=result.value("http").toInt();
+    if(http>=300){httpError(http);return;}
+    const int error=result.value("winError").toInt();
+    QString why;
+    if(code=="timeout"||error==12002)why="Истекло время ожидания.";
+    else if(error==12007)why="DNS не нашёл сервер отчётов.";
+    else if(error==12175)why="Не удалось установить соединение TLS.";
+    else if(error==12029)why="Не удалось подключиться к серверу.";
+    else if(code=="invalid"||code=="oversize")why=unconfirmed;
+    else why="Соединение с сервером прервано.";
+    if(error)why+=QString(" Код Windows %1.").arg(error);
+    deliveryError(why,true);
+}
+
 void ReportService::cancel() {
     if(phase=="comparing"){resetRequest();phase="draft";emit changed();return;}
     if(phase=="sending")fail("Отправка остановлена. Если сервер уже принял отчёт, повторная попытка сохранит его номер.");
@@ -94,12 +131,12 @@ void ReportService::send(const QString& input,bool diagram) {
     localMessage.clear();
     const auto body=compose(input,diagram);
     if(body.isEmpty()){fail("Проверьте комментарий. Допустимо до 3000 символов без служебных знаков.");return;}
-    if(body.size()>maxRequest){fail(updateDraft()?"Отчёт слишком большой. Сократите комментарий.":"Отчёт слишком большой. Отключите подробности схемы и повторите отправку.");return;}
+    if(body.size()>ntupdate::maxReportBytes){fail(updateDraft()?"Отчёт слишком большой. Сократите комментарий.":"Отчёт слишком большой. Отключите подробности схемы и повторите отправку.");return;}
 #ifdef NETTRACER_QA
     if(isolated&&!manager){fail(unconfirmed);return;}
 #endif
 #ifdef Q_OS_WIN
-    if(updateDraft()&&!useQtRetry
+    if(!useQtRetry
 #ifdef NETTRACER_QA
        &&!isolated
 #endif
@@ -124,7 +161,10 @@ void ReportService::send(const QString& input,bool diagram) {
     active=manager->post(req,body);
     active->setReadBufferSize(maxResponse+1);
     connect(active,&QNetworkReply::readyRead,this,[this]{
-        if(active&&active->bytesAvailable()>maxResponse)fail(unconfirmed);
+        if(!active||active->bytesAvailable()<=maxResponse)return;
+        const auto status=active->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        if(status>=300)httpError(status);
+        else deliveryError(unconfirmed,false);
     });
     connect(active,&QNetworkReply::finished,this,&ReportService::finished);
     timeout.start(15000);
@@ -134,25 +174,27 @@ void ReportService::send(const QString& input,bool diagram) {
 void ReportService::finished() {
     if(!active||active!=sender())return;
     const auto status=active->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-    if(status==429){fail("Слишком много отчётов. Подождите несколько минут и попробуйте снова.");return;}
-    if(status==413){fail(updateDraft()?"Сервер отклонил размер отчёта. Сохраните его в файл.":"Отчёт слишком большой. Отключите подробности схемы и повторите отправку.");return;}
-    if(updateDraft()&&active->error()!=QNetworkReply::NoError&&!status){
+    if(status>=300){httpError(status);return;}
+    if(active->error()!=QNetworkReply::NoError){
+        QString why;
         switch(active->error()){
-        case QNetworkReply::HostNotFoundError:fail("Сервер отчётов тоже недоступен по имени. Отложите отправку или сохраните файл.");return;
-        case QNetworkReply::SslHandshakeFailedError:fail("Не удалось установить защищённое соединение для отчёта. Сохраните файл.");return;
-        default:fail("Нет подтверждения доставки. Повторите после восстановления связи или сохраните отчёт.");return;
+        case QNetworkReply::HostNotFoundError:why="DNS не нашёл сервер отчётов.";break;
+        case QNetworkReply::SslHandshakeFailedError:why="Не удалось установить соединение TLS.";break;
+        case QNetworkReply::TimeoutError:why="Истекло время ожидания.";break;
+        case QNetworkReply::ConnectionRefusedError:why="Сервер отклонил соединение.";break;
+        case QNetworkReply::ProxyNotFoundError:
+        case QNetworkReply::ProxyConnectionRefusedError:why="Прокси-сервер недоступен.";break;
+        default:why=QString("Ошибка соединения. Код Qt %1.").arg(int(active->error()));break;
         }
+        deliveryError(why,false);return;
     }
-    if(updateDraft()&&status>=300&&status<=599){
-        fail(QString("Сервер отчётов ответил HTTP %1. Можно сохранить отчёт или повторить позже.").arg(status));return;
-    }
-    if(active->error()!=QNetworkReply::NoError||(status!=201&&status!=200)||
+    if((status!=201&&status!=200)||
        active->bytesAvailable()>maxResponse||
        active->rawHeader("Content-Type").split(';').first().trimmed().toLower()!="application/json"){
-        fail(unconfirmed);return;
+        deliveryError(unconfirmed,false);return;
     }
     const auto ack=QJsonDocument::fromJson(active->read(maxResponse+1)).object();
-    if(!ack["accepted"].toBool()||ack["id"].toString()!=requestId){fail(unconfirmed);return;}
+    if(!ack["accepted"].toBool()||ack["id"].toString()!=requestId){deliveryError(unconfirmed,false);return;}
     confirm();
 }
 

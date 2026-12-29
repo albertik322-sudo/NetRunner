@@ -208,21 +208,58 @@ Popup {
                 Item {Layout.fillWidth:true}
                 Check {objectName:"darkToggle";text:"Тёмная тема";checked:Theme.dark;onClicked:app.toggleTheme()}
             }
-            Check {text:"Пояснять термины при наведении";checked:Theme.definitions;onClicked:{Theme.definitions=checked;app.remember()}}
             RowLayout {
-                width:parent.width;spacing:28
-                Check {text:"Показывать сетку";checked:app.board.grid;onClicked:{app.board.grid=checked;app.remember()}}
-                Check {
-                    objectName:"showNetCat";text:"NetCat на схеме";checked:app.showCat
-                    help:"Перенесите кота мышью или нажмите, чтобы поиграть. При отключении кот исчезнет со схемы, из подсказок и пустого журнала."
-                    onClicked:app.setCat(checked)
-                }
+                width:parent.width;spacing:10
+                Check {text:"Пояснять термины при наведении";checked:Theme.definitions;onClicked:{Theme.definitions=checked;app.remember()}}
                 Item {Layout.fillWidth:true}
+                Check {text:"Показывать сетку";checked:app.board.grid;onClicked:{app.board.grid=checked;app.remember()}}
             }
             Check {
                 text:"Привязывать к сетке и соседним устройствам";checked:app.board.snap
                 help:"Тонкие линии помогают выровнять ряд и интервалы. Для точного размещения одного устройства удерживайте Alt."
                 onClicked:{app.board.snap=checked;app.remember()}
+            }
+            RowLayout {
+                id:catSettings
+                readonly property var editor:sheet.app
+                width:parent.width;spacing:10
+                Check {
+                    objectName:"showNetCat";text:"NetCat на схеме";checked:catSettings.editor.showCat
+                    help:"Перенесите кота мышью или нажмите, чтобы поиграть. При отключении кот исчезнет со схемы, из подсказок и пустого журнала."
+                    onClicked:catSettings.editor.setCat(checked)
+                }
+                Item {Layout.fillWidth:true}
+                component CatLook:Btn {
+                    id:look
+                    required property var editor
+                    required property bool classic
+                    objectName:classic?"classicNetCat":"neonNetCat"
+                    text:classic?"Классика":"Неон"
+                    active:editor.classicCat===classic
+                    compact:true;sound:"select";leftPadding:44;rightPadding:20
+                    Layout.preferredHeight:42;Layout.preferredWidth:classic?133:112
+                    Accessible.role:Accessible.RadioButton
+                    Accessible.checkable:true;Accessible.checked:active
+                    Accessible.name:"Облик NetCat «"+text+"»"
+                    help:(classic?"Первый пиксельный NetCat.":"NetCat с неоновыми усами и имплантом.")+
+                         (editor.showCat?"":" Включите «NetCat на схеме», чтобы увидеть его.")
+                    onClicked:editor.setClassicCat(classic)
+                    Image {
+                        objectName:look.objectName+"Preview"
+                        anchors.left:parent.left;anchors.leftMargin:4;anchors.verticalCenter:parent.verticalCenter
+                        width:40;height:35;mipmap:true;Accessible.ignored:true
+                        source:look.classic?"image://netcat/classic-preview":"image://netcat/atlas-preview"
+                    }
+                    Glyph {
+                        anchors.right:parent.right;anchors.rightMargin:5;anchors.verticalCenter:parent.verticalCenter
+                        visible:look.active;symbol:"check";size:15;ink:Theme.accent
+                    }
+                }
+                TabStrip {
+                    objectName:"catLooks"
+                    CatLook {classic:false;editor:catSettings.editor}
+                    CatLook {classic:true;editor:catSettings.editor}
+                }
             }
             Check {text:"Анимация пакетов и интерфейса";objectName:"motionToggle";checked:Theme.motion;onClicked:{Theme.motion=checked;app.remember()}}
             Rule {}

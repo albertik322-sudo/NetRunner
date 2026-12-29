@@ -1,18 +1,33 @@
+auto prepareDnsReport=[&](ReportService* service){
+    if(!service||!b->example(7)||b->practiceId()!=7||!b->path().isEmpty())return false;
+    settle(220);
+    w->setProperty("pane","device");
+    w->setProperty("selected",1);
+    w->setProperty("section","cli");
+    settle(160);
+    click("reportProblem");settle(110);
+    auto field=findItem(w->contentItem(),"reportInput");
+    auto diagram=findItem(w->contentItem(),"reportDiagram");
+    const auto course=service->summary()["course"].toMap();
+    const auto view=service->summary()["view"].toMap();
+    if(!field||!diagram||!diagram->property("checked").toBool()||service->state()!="draft"||
+       course["id"].toInt()!=7||view["section"]!="cli"||view["selected"].toInt()!=1)return false;
+    field->setProperty("text",QStringLiteral("NetRunner QA · Проверка доставки из урока DNS. Контрольная запись разработчика."));
+    settle(80);
+    return true;
+};
+
 // This opt-in path uses a fresh, isolated course, a fixed non-personal comment
 // and the actual production endpoint. It never submits an opened project.
 if(QCoreApplication::arguments().contains("--report-server-check")){
     auto* service=qobject_cast<ReportService*>(QQmlEngine::contextForObject(w)->contextProperty("incident").value<QObject*>());
-    if(!service||!b->example(26)||b->practiceId()!=26||!b->path().isEmpty())return 7;
+    if(!service)return 7;
     QNetworkAccessManager live;
     ReportHarness harness(*service);harness.useTransport(live);
-    settle(220);
-    w->setProperty("pane","lab");
-    b->configure(1,{{"op","name"},{"name",""}});
-    QMetaObject::invokeMethod(w,"openModal",Q_ARG(QVariant,"letter"));settle(160);
-    click("reportInDialog");settle(110);
-    auto field=findItem(w->contentItem(),"reportInput");
-    if(!field||service->state()!="draft"||service->summary()["course"].toMap()["id"].toInt()!=26)return 7;
-    field->setProperty("text","NetTracer 1.3.0 • Проверка доставки из урока ARP. Контрольная запись разработчика.");settle(80);
+    if(!prepareDnsReport(service))return 7;
+#ifdef Q_OS_WIN
+    harness.useWindows();
+#endif
     click("sendReport");
     QElapsedTimer clock;clock.start();
     while(service->state()=="sending"&&clock.elapsed()<18000)settle(40);
@@ -20,7 +35,7 @@ if(QCoreApplication::arguments().contains("--report-server-check")){
     qInfo()<<"Delivery"<<service->state()<<service->receipt()<<service->detail();
     if(service->state()=="sent"){
         click("reportDone");settle(100);
-        expect(prop("modal")=="letter"&&b->practiceId()==26,"returned to lesson");
+        expect(prop("section")=="cli"&&b->practiceId()==7,"returned to DNS terminal");
     }
     qInfo()<<"Delivery checks"<<passed<<"failed"<<failed;
     return failed?7:0;
@@ -48,7 +63,7 @@ if(QCoreApplication::arguments().contains("--report-check")){
     photo("toolbar");
     expect(item("reportProblem")!=nullptr,"top bar");
     click("reportProblem");settle(90);
-    expect(checkForm()&&!item("sendReport")&&fake.calls==0,"comment required, no network on opening");
+    expect(checkForm()&&!item("sendReport")&&!item("exportProblemReport")&&fake.calls==0,"comment required, no network on opening");
     if(!checkForm())return 7;
     expect(val("reportInput","activeFocus").toBool(),"first focus");
     key(Qt::Key_F1,"");settle();
@@ -81,6 +96,7 @@ if(QCoreApplication::arguments().contains("--report-check")){
     click("sendReport");settle(200);
     expect(service->state()=="error"&&textOf("reportInput")=="Wi-Fi 6 GHz"&&fake.calls==1&&
         !fake.data().contains("diagram")&&fake.data()["comment"]=="Wi-Fi 6 GHz","offline, comment kept and no diagram");
+    expect(item("exportProblemReport")&&textOf("reportStatus").contains("HTTP 503"),"offline recovery and HTTP reason");
     photo("offline");
     const auto posted=fake.posted;
     fake.status=0;
@@ -126,6 +142,19 @@ if(QCoreApplication::arguments().contains("--report-check")){
         click("reportCancel");click("discardReport");settle(110);
         expect(service->state()=="idle"&&fake.calls==3&&prop("section")=="protocols","discard with no upload");
     }
+    if(!prepareDnsReport(service))return 7;
+    expect(view()["pane"]=="device"&&service->summary()["network"].toMap()["links"].toInt()==1,"DNS terminal report context");
+    fake.status=0;
+    fake.failure=QNetworkReply::HostNotFoundError;
+    click("sendReport");settle(150);
+    expect(service->state()=="error"&&item("exportProblemReport")&&textOf("reportStatus").contains("DNS")&&
+           fake.data().contains("diagram")&&fake.calls==4,"typed DNS error, diagram retained, no automatic retry");
+#ifdef Q_OS_WIN
+    expect(textOf("reportStatus").contains("«Повторить»"),"the fallback names the visible retry button");
+#endif
+    photo("dns-error");
+    click("reportCancel");click("discardReport");settle(100);
+    expect(service->state()=="idle"&&prop("section")=="cli"&&b->practiceId()==7&&fake.calls==4,"DNS exercise intact");
     qInfo()<<"Report checks"<<passed<<"failed"<<failed;
     return failed?7:0;
 }

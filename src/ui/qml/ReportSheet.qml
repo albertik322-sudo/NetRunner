@@ -32,6 +32,8 @@ Popup {
     property bool raw:false
     property bool discarding:false
     property bool copied:false
+    property bool savedCopy:false
+    readonly property string localDetail:incident.localDetail
     property string location:""
     property var restore:null
     property var lines:[]
@@ -143,10 +145,10 @@ Popup {
             (f.http?"   ·   HTTP "+f.http:"")
     }
     FileDialog {
-        id:saveCopy;title:"Сохранить отчёт об обновлении";fileMode:FileDialog.SaveFile
+        id:saveCopy;title:sheet.updateOnly?"Сохранить отчёт об обновлении":"Сохранить отчёт о проблеме";fileMode:FileDialog.SaveFile
         options:FileDialog.DontUseNativeDialog;defaultSuffix:"json";nameFilters:["Отчёт NetRunner (*.json)"]
         currentFolder:StandardPaths.writableLocation(StandardPaths.DocumentsLocation)
-        onAccepted:incident.saveUpdate(selectedFile,description.text)
+        onAccepted:sheet.savedCopy=incident.saveReport(selectedFile,description.text,includeDiagram.checked)
     }
     function showDetails(){
         raw=false;details=true;summaryList.contentY=0
@@ -167,7 +169,7 @@ Popup {
     }
     onOpened:if(!broken)description.editor.forceActiveFocus()
     onClosed:{
-        description.text="";location="";details=false;discarding=false;copied=false;postponed=false;lines=[]
+        description.text="";location="";details=false;discarding=false;copied=false;savedCopy=false;postponed=false;lines=[]
         incident.discard()
         let previous=restore;restore=null
         if(previous&&previous.visible&&previous.enabled)previous.forceActiveFocus()
@@ -243,11 +245,14 @@ Popup {
                     help:"Типы устройств, расположение и связи, параметры Wi-Fi и метки последних кадров. Имена, адреса и содержимое пакетов исключены."
                 }
                 Btn {
-                    objectName:"exportUpdateReport";compact:true;visible:sheet.updateOnly;enabled:!sheet.sending&&!sheet.tooLong
+                    objectName:sheet.updateOnly?"exportUpdateReport":"exportProblemReport";compact:true
+                    visible:sheet.updateOnly||sheet.failed
+                    enabled:!sheet.sending&&!sheet.tooLong&&(sheet.updateOnly||description.text.trim().length>0)
                     text:"Сохранить JSON";symbol:"floppy-disk"
-                    help:"Записать открытый файл с диагностикой и комментарием для передачи вручную."
+                    help:"Сохранить диагностику и комментарий в читаемом файле на компьютере. Ничего не отправляется."
                     onClicked:{
-                        saveCopy.currentFile=saveCopy.currentFolder+"/NetRunner-update-"+Qt.formatDateTime(new Date(),"yyyyMMdd-HHmmss")+".json"
+                        const prefix=sheet.updateOnly?"/NetRunner-update-":"/NetRunner-report-"
+                        saveCopy.currentFile=saveCopy.currentFolder+prefix+Qt.formatDateTime(new Date(),"yyyyMMdd-HHmmss")+".json"
                         saveCopy.open()
                     }
                 }
@@ -278,8 +283,8 @@ Popup {
                 Layout.fillWidth:true;spacing:10
                 Txt {
                     objectName:"reportStatus";small:true;Layout.fillWidth:true;wrapMode:Text.Wrap
-                    color:sheet.failed||sheet.tooLong?Theme.red:Theme.sub
-                    text:sheet.tooLong?"Сократите комментарий до 3000 символов.":incident.localDetail?incident.localDetail:sheet.failed?incident.detail:sheet.comparing?"Проверяем доступ к entingof.space…":sheet.sending?"Отправляем на entingof.space…":"На сервер entingof.space"
+                    color:sheet.tooLong?Theme.red:sheet.localDetail?(sheet.savedCopy?Theme.green:Theme.red):sheet.failed?Theme.red:Theme.sub
+                    text:sheet.tooLong?"Сократите комментарий до 3000 символов.":sheet.localDetail?sheet.localDetail:sheet.failed?incident.detail:sheet.comparing?"Проверяем доступ к entingof.space…":sheet.sending?"Отправляем на entingof.space…":"На сервер entingof.space"
                 }
                 Btn {text:sheet.sending?"Остановить":sheet.resumed?"Закрыть":"Отмена";objectName:"reportCancel";onClicked:sheet.requestClose()}
                 Btn {
@@ -388,7 +393,7 @@ Popup {
         ColumnLayout {
             anchors.fill:parent;anchors.margins:24;anchors.topMargin:82;spacing:10;visible:sheet.discarding
             Txt {text:sheet.resumed?"Черновик будет удалён с этого компьютера. На сервер ничего не отправится.":"Комментарий и собранные данные будут удалены из этой формы.";wrapMode:Text.Wrap;Layout.fillWidth:true}
-            Txt {visible:!!incident.localDetail;text:incident.localDetail;small:true;Layout.fillWidth:true;wrapMode:Text.Wrap}
+            Txt {visible:!!sheet.localDetail;text:sheet.localDetail;small:true;Layout.fillWidth:true;wrapMode:Text.Wrap}
             Item {Layout.fillHeight:true}
             RowLayout {
                 Item {Layout.fillWidth:true}
@@ -426,7 +431,7 @@ Popup {
                     onClicked:{receipt.selectAll();receipt.copy();receipt.deselect();sheet.copied=true}}
             }
             Item {Layout.fillHeight:true}
-            Txt {visible:!!incident.localDetail;text:incident.localDetail;small:true;Layout.fillWidth:true;wrapMode:Text.Wrap}
+            Txt {visible:!!sheet.localDetail;text:sheet.localDetail;small:true;Layout.fillWidth:true;wrapMode:Text.Wrap}
             Btn {id:done;primary:true;Layout.alignment:Qt.AlignRight;text:sheet.updateOnly?"Закрыть":"Вернуться к работе";objectName:"reportDone";onClicked:sheet.close()}
         }
     }

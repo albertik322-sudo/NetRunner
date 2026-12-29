@@ -44,6 +44,7 @@ public:
     bool canCompare() const;
     Q_INVOKABLE void compareWindows();
     Q_INVOKABLE bool saveUpdate(const QUrl& file, const QString& comment);
+    Q_INVOKABLE bool saveReport(const QUrl& file, const QString& comment, bool diagram);
     Q_INVOKABLE bool deferUpdate(const QString& comment);
     Q_INVOKABLE bool removeDeferred();
     Q_INVOKABLE QString previewUpdate(const QString& comment);
@@ -73,6 +74,9 @@ private:
         int number;
     };
     void fail(const QString& text);
+    void deliveryError(const QString& reason, bool viaWindows);
+    void httpError(int status);
+    void windowsDelivery(const QJsonObject& result);
     void confirm();
     void windowsOperation(const QByteArray& payload);
     void comparisonDone(const QJsonObject& result);

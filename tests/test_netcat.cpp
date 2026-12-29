@@ -1,6 +1,7 @@
 // The same sprite generator, Qt JS runtime and navigation functions used in
 // the application. No window, desktop input or simulation clock required.
 #include <QCoreApplication>
+#include <QCryptographicHash>
 #include <QFile>
 #include <QJSEngine>
 #include <QSet>
@@ -14,6 +15,13 @@ int main(int argc,char** argv){
         ++checks;if(!ok){qWarning().noquote()<<"FAIL"<<note;++failures;}
     };
     using namespace kitten;
+    // Classic is the original release asset. Only the neon sheet is regenerated.
+    QFile classic(QString(UI_PATH)+"/assets/netcat-classic.png");
+    const auto bytes=classic.open(QIODevice::ReadOnly)?classic.readAll():QByteArray{};
+    expect(QCryptographicHash::hash(bytes,QCryptographicHash::Sha256).toHex()==
+           "c3ef2e2a1d4692945eca95fb4d691b4c8601795adca3207ba4c470a614b79e78",
+           "unmodified NetCat from 1.8.0");
+    expect(QImage::fromData(bytes).size()==QSize(64*12,56*10),"classic has ten poses with twelve frames");
     QImage sprite(QString(UI_PATH)+"/assets/netcat.png");
     expect(W==128&&H==112&&steps==12&&Count==11,
            "one native pixel per unit, ten poses and separate leftward gait");

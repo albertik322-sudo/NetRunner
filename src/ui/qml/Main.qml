@@ -354,9 +354,15 @@ ApplicationWindow {
     property bool sounds:true
     property int volume:32
     property bool showCat:true
+    property bool classicCat:false
+    readonly property var catPreferences:persistentSettings?settings:null
     function setCat(enabled){
         showCat=enabled
-        if(persistentSettings)settings.showCat=enabled
+        if(catPreferences)catPreferences.showCat=enabled
+    }
+    function setClassicCat(useClassic){
+        classicCat=useClassic
+        if(catPreferences)catPreferences.setValue("catStyle",useClassic?"classic":"neon")
     }
     function setSound(on,level) {
         sounds=on
@@ -381,7 +387,8 @@ ApplicationWindow {
         stage.grid=!persistentSettings?true:settings.grid
         stage.snap=!persistentSettings?true:settings.snap
         stage.leftPan=!persistentSettings||settings.leftPan
-        showCat=!persistentSettings||settings.showCat
+        showCat=!catPreferences||catPreferences.showCat
+        classicCat=!!catPreferences&&catPreferences.value("catStyle","neon")==="classic"
         collapsed=optionalGuide
         stage.fit()
         if(startupError) message(startupError,true)

@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Layouts
 import QtQuick.Controls
+import NetTracer 1.0 as Native
 
 Column {
     id:shell
@@ -36,9 +37,18 @@ Column {
     property bool compact:width<360
     readonly property string intro:requesting?"Введите учебный код. Для отмены нажмите Esc.":activeSession?"Удалённый узел    "+remote.address:host?"Введите help и нажмите Enter, чтобы увидеть список команд.":"Введите ? для списка команд в текущем режиме. После слова и пробела ? покажет варианты продолжения."
     spacing:9
-    function last(){
+    function scrollOutput(command){
+        if(!follow||finding)return
+        const end=Math.max(0,screen.contentHeight-screen.height)
+        const first=command?highlight.helpStart(command,host):-1
+        if(first<0){screen.contentY=end;return}
+        screen.contentX=0
+        screen.contentY=Math.max(0,Math.min(end,Math.floor(screenText.positionToRectangle(first).y)))
+        follow=end-screen.contentY<20
+    }
+    function last(command=""){
         follow=true
-        Qt.callLater(()=>{if(screen)screen.contentY=Math.max(0,screen.contentHeight-screen.height)})
+        Qt.callLater(scrollOutput,command)
     }
     function sync(){
         past=sim.history(uid).slice()
@@ -49,8 +59,9 @@ Column {
     }
     function run(line){
         if(!line.trim())return
+        const local=restricted||activeSession?"":line
         input.clear();draft=""
-        closeTools();sim.execute(uid,line);if(!restricted&&!activeSession)app.learning.command(uid,line);sync();last()
+        closeTools();sim.execute(uid,line);if(!restricted&&!activeSession)app.learning.command(uid,line);sync();last(local)
     }
     function choose(row){
         if(!row||!row.insert)return
@@ -103,7 +114,7 @@ Column {
     }}
     RowLayout{
         width:parent.width;spacing:1
-        Txt {text:shell.activeSession?(shell.remote.secure?"SSH":"Telnet"):shell.host?"Командная строка":"Консоль IOS";strong:true;Layout.fillWidth:true;elide:Text.ElideRight;font.pixelSize:13}
+        Txt {text:shell.activeSession?(shell.remote.secure?"SSH":"Telnet"):shell.host?(shell.compact?"Консоль":"Командная строка"):"Консоль IOS";strong:true;Layout.fillWidth:true;elide:Text.ElideRight;font.pixelSize:13}
         Btn {symbol:shell.activeSession?"x":"lock";objectName:"openRemote";visible:!shell.requesting&&(shell.host||Theme.routing(app.info.type));compact:true
             help:shell.activeSession?"Завершить сеанс":"Подключиться к другому узлу по SSH или Telnet"
             onClicked:if(shell.activeSession)shell.run("disconnect");else app.study.point({id:shell.uid,section:"tools",part:"remote"},"")}
@@ -148,7 +159,7 @@ Column {
         width:parent.width;radius:5;color:"#112431"
         height:Math.max(shell.answering?115:96,shell.space-(shell.space<358?138:212)-(shell.finding?45:0)-(shell.answering?42:0))
         Flickable {
-            id:screen;clip:true;anchors.fill:parent;anchors.margins:11
+            id:screen;objectName:"terminalViewport";clip:true;anchors.fill:parent;anchors.margins:11
             contentHeight:screenText.height+6;contentWidth:screenText.width+6;boundsBehavior:Flickable.StopAtBounds
             ScrollBar.vertical: ScrollBar {id:vert}
             ScrollBar.horizontal: ScrollBar {visible:!shell.wrap}
@@ -162,11 +173,7 @@ Column {
                 text:shell.answering?(shell.remote.previous?"Ключ SSH изменился · "+shell.remote.address+"\n\nПрежний отпечаток\n"+shell.remote.previous+"\n\nНовый отпечаток\n":"Ключ SSH · "+shell.remote.address+"\n\n")+shell.remote.proof:shell.intro+(shell.space>=358&&!shell.activeSession&&!shell.requesting?"\nTab дополняет, ↑ и ↓ листают историю.":"")+(shell.content?"\n\n"+shell.content:"")
                 onTextChanged:if(shell.follow&&!shell.finding)shell.last()
             }
-        }
-        Btn {
-            visible:!shell.follow&&!shell.floating&&screen.contentHeight>screen.height
-            inverse:true;anchors.bottom:parent.bottom;anchors.right:parent.right;anchors.margins:9
-            symbol:"caret-down";text:"В конец";compact:true;active:true;onClicked:shell.last()
+            Native.ConsoleHighlight {id:highlight;source:screenText.textDocument}
         }
         Rectangle{
             visible:shell.floating;color:Theme.paper;radius:4;border.color:Theme.edge
@@ -206,6 +213,12 @@ Column {
     RowLayout {
         width:parent.width;spacing:3
         Txt {mono:true;Layout.fillWidth:true;elide:Text.ElideMiddle;text:shell.prompt;color:Theme.green;strong:true}
+        Btn {
+            objectName:"terminalEnd";visible:!shell.follow&&!shell.floating&&screen.contentHeight>screen.height
+            symbol:"caret-down";text:shell.compact?"":"В конец";compact:true;active:true
+            help:"Перейти к последней строке и следить за выводом"
+            onClicked:{shell.closeTools();shell.last()}
+        }
         Btn {objectName:"terminalHelp";visible:!shell.restricted;text:"Команды";symbol:"question";compact:true;help:"Вставить команду для текущего режима";active:shell.listing;onClicked:shell.openCommands()}
         Btn {visible:!shell.restricted;symbol:"clock";compact:true;help:"Искать в истории  ·  Ctrl+R";active:shell.recall;onClicked:shell.historySearch()}
     }
@@ -247,7 +260,7 @@ Column {
                     e.accepted=true;return
                 }
                 if(e.key===Qt.Key_Z&&(e.modifiers&Qt.ControlModifier)&&!shell.host){shell.run("end");e.accepted=true}
-                if(e.key===Qt.Key_Question&&!shell.host){shell.closeTools();sim.execute(shell.uid,text+"?");shell.last();e.accepted=true}
+                if(e.key===Qt.Key_Question&&!shell.host){shell.closeTools();sim.execute(shell.uid,text+"?");shell.last(text+"?");e.accepted=true}
             }
         }
         Btn {symbol:"arrow-right";primary:true;objectName:"sendCommand";help:"Выполнить  ·  Enter";onClicked:input.accepted()}
