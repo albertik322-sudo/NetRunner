@@ -73,6 +73,8 @@ if(QCoreApplication::arguments().contains("--scale-check")){
     auto pos=QPointF(board->property("panX").toDouble()+d["x"].toDouble()*board->property("zoom").toDouble(),
                      board->property("panY").toDouble()+d["y"].toDouble()*board->property("zoom").toDouble());
     clickAt(board->mapToScene(pos));settle(375);
+    expect(!w->property("collapsed").toBool()&&!board->property("fitted").toBool()&&
+           board->property("zoom").toDouble()>=1.,"inspector resize preserves the chosen device zoom");
     expect(!board->property("sparse").toBool()&&w->property("selected").toInt()==id,"overview click zooms and selects");
     expect(findItem(board,"node"+QString::number(id)),"selected node drawn");
     snap("detail");

@@ -32,7 +32,7 @@ Tone cue(const QString& key){
     if(key=="page")return Page;
     return Tap;
 }
-// Offline edited mono Foley. Read once on the playback worker. Little-endian
+// Prerendered mono cues. Read once on the playback worker. Little-endian
 // lengths are checked against the embedded resource before allocating.
 using Bank=std::array<std::array<Samples,4>,Count>;
 static Bank loadBank(){

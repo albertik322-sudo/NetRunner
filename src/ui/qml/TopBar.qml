@@ -100,7 +100,7 @@ Item {
             Btn {visible:app.fullPanel||sim.undoAvailable;symbol:"arrow-counter-clockwise";enabled:sim.undoAvailable;help:"Отменить изменение  ·  Ctrl+Z";onClicked:sim.undo(false)}
             Btn {visible:app.fullPanel||sim.redoAvailable;symbol:"arrow-clockwise";enabled:sim.redoAvailable;help:"Повторить изменение  ·  Ctrl+Y";onClicked:sim.undo(true)}
             Btn {visible:app.fullPanel;symbol:"copy";enabled:app.selection.length>0&&app.pane!=="wire";help:"Дублировать выделение  ·  Ctrl+D";onClicked:app.copy()}
-            Btn {visible:app.fullPanel||app.selection.length>0;symbol:"trash";enabled:app.selection.length>0;help:"Удалить выбранное  ·  Delete";onClicked:app.remove()}
+            Btn {visible:app.fullPanel||app.selection.length>0;symbol:"trash";enabled:app.selection.length>0;help:"Удалить выбранное  ·  Delete";sound:"";onClicked:app.remove()}
             Item {Layout.fillWidth:true}
             Btn {
                 id:assist;objectName:"suggest";symbol:"wrench";text:app.fullPanel?app.viewWidth>=1610?"Автодонастройка":"":app.viewWidth>=1320?"Автонастройка":""
@@ -118,7 +118,12 @@ Item {
                     Btn {text:"Симуляция";symbol:"steps";active:app.simulation;Layout.preferredHeight:32;onClicked:app.beginSimulation(true);help:"Остановить время и открыть журнал пакетов"}
                 }
             }
-            Btn {symbol:"sidebar-simple";help:app.collapsed?"Развернуть правую панель":"Свернуть правую панель";onClicked:app.collapsed=!app.collapsed}
+            Btn {
+                symbol:"sidebar-simple"
+                help:!app.collapsed?"Свернуть правую панель":
+                     app.optionalGuide?"Показать подсказки для схемы":"Развернуть правую панель"
+                onClicked:app.collapsed=!app.collapsed
+            }
         }
     }
 }

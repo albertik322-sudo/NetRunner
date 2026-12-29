@@ -50,7 +50,7 @@ Item {
             onPressed:function(e){
                 partition.graph.forceActiveFocus();down=mapToItem(partition.graph,e.x,e.y);moving=false
                 const multi=e.modifiers&(Qt.ControlModifier|Qt.ShiftModifier)
-                deferPick=partition.graph.planMode&&!partition.selected&&!multi
+                deferPick=partition.graph.deferPick&&!partition.selected&&!multi
                 if(!deferPick&&(!partition.selected||multi))partition.graph.app.clickNode(partition.spec.id,e.modifiers)
             }
             onPositionChanged:function(e){

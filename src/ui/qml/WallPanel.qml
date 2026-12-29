@@ -93,5 +93,5 @@ Column {
     Rule {}
     Btn {text:"Измерить сигнал";symbol:"gauge";outline:true;width:parent.width;enabled:app.board.radios.length>0;onClicked:app.board.startMeter()}
     Btn {text:"Добавить преграду";symbol:"line-segments";outline:true;width:parent.width;onClicked:app.board.startWall(choose.currentIndex)}
-    Btn {text:"Удалить преграду";symbol:"trash";danger:true;onClicked:app.remove()}
+    Btn {text:"Удалить преграду";symbol:"trash";danger:true;sound:"";onClicked:app.remove()}
 }

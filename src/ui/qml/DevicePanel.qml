@@ -244,7 +244,7 @@ Column {
                 }}
             }
             Para {visible:!interfaces.guided;text:"MAC   "+(interfaces.card.mac||"");mono:true;small:true;font.pixelSize:13}
-            Btn {visible:!panel.guided;text:"Удалить устройство";symbol:"trash";danger:true;compact:true;onClicked:app.remove()}
+            Btn {visible:!panel.guided;text:"Удалить устройство";symbol:"trash";danger:true;compact:true;sound:"";onClicked:app.remove()}
         }
     }
     Component {
@@ -397,7 +397,7 @@ Column {
             Rule {visible:!portPage.guided}
             Para {visible:!portPage.guided;mono:true;text:(portPage.current.mac||"")+"    "+(portPage.current.speed||0)+" Мбит/с"}
             Para {visible:!portPage.guided;text:"Принято  "+(portPage.live.rx||0)+"    Передано  "+(portPage.live.tx||0)}
-            Btn {visible:!panel.guided;text:"Удалить устройство";symbol:"trash";danger:true;compact:true;onClicked:app.remove()}
+            Btn {visible:!panel.guided;text:"Удалить устройство";symbol:"trash";danger:true;compact:true;sound:"";onClicked:app.remove()}
         }
     }
     Component {id:switching;SwitchPane {panel:deviceSelector.owner}}

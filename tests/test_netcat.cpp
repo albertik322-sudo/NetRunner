@@ -15,6 +15,8 @@ int main(int argc,char** argv){
     };
     using namespace kitten;
     QImage sprite(QString(UI_PATH)+"/assets/netcat.png");
+    expect(W==128&&H==112&&steps==12&&Count==11,
+           "one native pixel per unit, ten poses and separate leftward gait");
     expect(sprite.size()==QSize(steps*W,Count*H),"atlas dimensions");
     expect(sprite.convertToFormat(QImage::Format_ARGB32)==atlas(),"matches asset compiler");
     QSet<QByteArray> poses;
@@ -29,11 +31,30 @@ int main(int argc,char** argv){
                 ++pixels;
                 if(x==0||x==W-1||y==0||y==H-1)inset=false;
             }
-            expect(pixels>650&&inset,QString("valid silhouette %1/%2, %3 pixels").arg(row).arg(i).arg(pixels));
+            expect(pixels>W*H/5&&inset,QString("valid silhouette %1/%2, %3 pixels").arg(row).arg(i).arg(pixels));
             auto art=QByteArray(reinterpret_cast<const char*>(im.constBits()),im.sizeInBytes());
             seen.insert(art);poses.insert(art);
         }
         expect(seen.size()>=5,"variety in pose "+QString::number(row));
+    }
+    // Measure the two iris highlights separately from the ears, whiskers and hood.
+    // Flipping a complete frame would move the implant to the other eye.
+    auto eyes=[&](int row,int frame,int x,int y){
+        int blue=0,pink=0;
+        for(int dy=-5;dy<=5;++dy)for(int dx=6;dx<=17;++dx){
+            QRgb l=sprite.pixel(frame*W+x-dx,row*H+y+dy);
+            QRgb r=sprite.pixel(frame*W+x+dx,row*H+y+dy);
+            if(qBlue(l)>175&&qGreen(l)>105&&qBlue(l)>qRed(l)+65)++blue;
+            if(qRed(r)>180&&qBlue(r)>100&&qRed(r)>qGreen(r)+85)++pink;
+        }
+        return blue>=8&&pink>=8;
+    };
+    if(W==128&&H==112&&Count==11&&sprite.size()==QSize(steps*W,Count*H)){
+        expect(eyes(Sit,0,59,36),"blue eye on the left, magenta implant on the right");
+        for(int i=0;i<steps;++i){
+            expect(eyes(Walk,i,82,44),"right-facing walk eyes "+QString::number(i));
+            expect(eyes(Count-1,i,45,44),"left-facing walk eyes "+QString::number(i));
+        }
     }
     QJSEngine js;
     QFile source(QString(UI_PATH)+"/qml/NetCatPath.js");

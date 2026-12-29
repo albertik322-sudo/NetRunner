@@ -20,8 +20,10 @@ Item {
         (inAir||landing||pose==="play"||(!interested&&!grab.pressed))
     readonly property var poses:["sit","walk","held","fall","land","wash","stretch","sleep","play","listen"]
     readonly property var annotations:allowed?sim.notes:[]
-    readonly property real unit:graph.width<540||graph.height<430?1.625:2
-    width:64*unit;height:56*unit
+    // The eleventh row is an alternate stride, not another behaviour.
+    readonly property int spriteRow:!Theme.motion?0:walking&&direction<0?poses.length:Math.max(0,poses.indexOf(pose))
+    readonly property bool compact:graph.width<540||graph.height<430
+    width:compact?104:128;height:compact?91:112
     property bool placed:false
     property string pose:"sit"
     property int frame:0
@@ -219,7 +221,7 @@ Item {
     Rectangle {
         anchors.horizontalCenter:parent.horizontalCenter
         y:cat.height-height+(cat.pose==="fall"?Math.max(0,cat.dropTo.y-cat.cy):0)
-        width:cat.width*(cat.walking ? .65:cat.pose==="sleep" ? .73:.51);height:cat.unit*3;radius:height/2
+        width:cat.width*(cat.walking ? .65:cat.pose==="sleep" ? .73:.51);height:cat.compact?5:6;radius:height/2
         visible:!cat.held
         opacity:cat.pose==="fall" ? .42+.58*cat.frame/11:1
         color:Theme.dark?"#74050b17":"#230c2b42"
@@ -230,34 +232,28 @@ Item {
         rotation:Theme.motion?cat.swing:0
         Item {
             anchors.fill:parent;clip:true
-            transform:Scale {origin.x:cat.width/2;xScale:cat.direction}
             Image {
-                source:"qrc:/art/netcat.png";smooth:false
-                width:cat.width*12;height:cat.height*cat.poses.length
+                id:sheet
+                source:cat.app.showCat?"image://netcat/atlas":""
+                smooth:cat.compact||cat.app.uiScale<1
+                width:cat.width*12;height:cat.height*(cat.poses.length+1)
                 x:-(Theme.motion?cat.frame:0)*cat.width
-                y:-(Theme.motion?Math.max(0,cat.poses.indexOf(cat.pose)):0)*cat.height
+                y:-cat.spriteRow*cat.height
             }
         }
     }
-    // Do not steal a canvas pan in the transparent corners. The hit test
-    // follows the larger silhouettes without an image readback on every move.
+    // Transparent corners and gaps between paws belong to the canvas.
     function onFur(x,y){
-        const px=(direction>0?x:width-x)/unit,py=y/unit
-        if(held||grab.pressed&&inAir)return true
-        function oval(x,y,rx,ry){return ((px-x)/rx)**2+((py-y)/ry)**2<=1}
-        if(pose==="sleep")return oval(31,40,26,14)||oval(39,35,18,14)
-        let head=walking?41:34,down=pose==="stretch"?14:walking?5:0
-        return oval(head,20+down,18,15)||oval(32,40,16,14)||
-               (py>4+down&&py<17+down&&Math.abs(px-head)<16&&Math.abs(px-head)>7)||
-               (walking&&oval(19,38,10,14))||oval(8,walking?24:36,6,13)||
-               (pose==="play"&&oval(47,37,8,11))
+        if(held)return true
+        return visible&&x>=0&&x<width&&y>=0&&y<height&&sheet.status===Image.Ready&&
+               netCatArt.hit((x-sheet.x)/sheet.width,(y-sheet.y)/sheet.height)
     }
     HoverHandler {id:near;margin:15}
     MouseArea {
         id:grab;objectName:"grabNetCat"
         anchors.fill:parent
         hoverEnabled:true;preventStealing:true;acceptedButtons:Qt.LeftButton
-        readonly property bool inside:cat.onFur(mouseX,mouseY)
+        readonly property bool inside:containsMouse&&cat.onFur(mouseX,mouseY)
         cursorShape:cat.held?Qt.ClosedHandCursor:inside?Qt.OpenHandCursor:Qt.ArrowCursor
         property point down
         onPressed:function(e){
@@ -283,11 +279,19 @@ Item {
     }
     Btn {
         id:dismiss;objectName:"hideNetCat";compact:true;symbol:"x";outline:true
-        anchors.right:parent.right;anchors.rightMargin:1;anchors.top:parent.top;anchors.topMargin:-5
+        width:26;height:26
+        // The tail rises on the right during a stretch. Keep the button
+        // inside the hover margin and above the ears in every other pose.
+        x:cat.pose==="stretch"?-3:cat.width-width+8
+        y:-14
         visible:!grab.pressed&&!cat.inAir&&cat.pose!=="land"&&(near.hovered||hovered||visualFocus)
         help:"Скрыть NetCat. Вернуть его можно в настройках."
         Accessible.name:"Скрыть NetCat"
-        background:Rectangle {color:dismiss.hovered?Theme.tint:Theme.paper;radius:6;border.color:Theme.edge}
+        background:Rectangle {
+            color:dismiss.hovered?Theme.tint:Theme.paper;radius:6
+            border.color:dismiss.visualFocus?Theme.accent:Theme.edge
+            border.width:dismiss.visualFocus?2:1
+        }
         onClicked:{cat.app.setCat(false);cat.app.message("NetCat скрыт. Чтобы вернуть его, откройте настройки.")}
     }
 }

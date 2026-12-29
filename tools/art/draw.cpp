@@ -32,7 +32,8 @@ static void icons(){
         QImage img=icon(s);
         if(s==256&&!img.save("packaging/nettracer.png"))qFatal("icon output");
         QByteArray data;QBuffer buffer(&data);buffer.open(QIODevice::WriteOnly);
-        if(!img.save(&buffer,"PNG"))qFatal("png");frames<<data;
+        if(!img.save(&buffer,"PNG"))qFatal("png");
+        frames<<data;
     }
     QFile file(QStringLiteral("packaging/NetTracer.ico"));
     if(!file.open(QIODevice::WriteOnly))qFatal("ico");

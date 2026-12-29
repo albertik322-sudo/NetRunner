@@ -20,6 +20,8 @@ Rectangle {
     // even when a few metres of floor fill the entire viewport.
     property var planView:null
     readonly property bool planMode:planView!==null
+    // Let a drag finish in the original viewport before showing the inspector.
+    readonly property bool deferPick:planMode||(app.freeCanvas&&app.collapsed)
     readonly property real maxZoom:planMode?32:3.2
     readonly property real markerScale:planMode?Math.min(1,1/zoom):1
     readonly property real deviceScale:planMode?Math.min(1,.64/zoom):1
@@ -634,18 +636,35 @@ Rectangle {
     onWiresChanged:Qt.callLater(refreshViewport)
     property real previousWidth:0
     property real previousHeight:0
+    property bool previousCollapse:false
+    // A click in the overview can open the inspector and then zoom to a node
+    // in the same event. A queued resize must respect that newer camera choice.
+    function refitIfNeeded(){if(fitted)fit()}
     onWidthChanged:{
-        if(fitted)Qt.callLater(fit)
-        else if(previousWidth>0)panX+=(width-previousWidth)/2
+        const panelChange=previousCollapse!==app.collapsed
+        previousCollapse=app.collapsed
+        if(fitted)Qt.callLater(refitIfNeeded)
+        else if(previousWidth>0){
+            // Opening and closing the inspector must not pan a manual view.
+            // Move only as far as necessary to reveal an obscured selection.
+            if(panelChange&&app.freeCanvas&&!planMode){
+                if(!app.collapsed&&app.selected){
+                    const item=nodes[app.selected]||sim.notes.find(n=>n.id===app.selected)||sim.walls.find(n=>n.id===app.selected)
+                    const wire=byWire[app.selected]
+                    const x=item?(item.x+(item.x2??item.x))/2:wire?(pos(wire.a).x+pos(wire.b).x)/2:NaN
+                    if(isFinite(x))panX=Math.min(panX,width-72-x*zoom)
+                }
+            }else panX+=(width-previousWidth)/2
+        }
         previousWidth=width;Qt.callLater(refreshViewport)
     }
     onHeightChanged:{
-        if(fitted)Qt.callLater(fit)
+        if(fitted)Qt.callLater(refitIfNeeded)
         else if(previousHeight>0)panY+=(height-previousHeight)/2
         previousHeight=height;Qt.callLater(refreshViewport)
     }
-    onRadioModeChanged:if(fitted)Qt.callLater(fit)
-    onTopInsetChanged:if(fitted)Qt.callLater(fit)
+    onRadioModeChanged:if(fitted)Qt.callLater(refitIfNeeded)
+    onTopInsetChanged:if(fitted)Qt.callLater(refitIfNeeded)
     onZoomChanged:{tooltip.hide("");repaint()}
     onPanXChanged:{tooltip.hide("");repaint()}
     onPanYChanged:{tooltip.hide("");repaint()}
@@ -780,10 +799,13 @@ Rectangle {
                     enabled:app.tool==="select";cursorShape:Qt.SizeAllCursor
                     property point down
                     property var members:[]
+                    property bool deferPick:false
                     onPressed:function(e){
                         down=mapToItem(board,e.x,e.y)
-                        if(!note.selected||e.modifiers&(Qt.ControlModifier|Qt.ShiftModifier))app.clickNode(note.modelData.id,e.modifiers)
-                        members=app.selection.slice()
+                        const multi=e.modifiers&(Qt.ControlModifier|Qt.ShiftModifier)
+                        deferPick=board.deferPick&&!note.selected&&!multi
+                        if(!deferPick&&(!note.selected||multi))app.clickNode(note.modelData.id,e.modifiers)
+                        members=deferPick?[note.modelData.id]:app.selection.slice()
                         if(note.group&&!(e.modifiers&Qt.AltModifier)){
                             for(let d of board.points){
                                 if(!members.includes(d.id)&&d.x>=note.x&&d.x<=note.x+note.width&&d.y>=note.y&&d.y<=note.y+note.height)members.push(d.id)
@@ -791,7 +813,11 @@ Rectangle {
                         }
                     }
                     onPositionChanged:function(e){if(!pressed)return;let p=mapToItem(board,e.x,e.y);board.drag(members,p.x-down.x,p.y-down.y)}
-                    onReleased:board.finishDrag()
+                    onReleased:{
+                        const pick=deferPick?note.modelData.id:0
+                        board.finishDrag()
+                        if(pick)app.select(pick)
+                    }
                     onCanceled:board.offsets=({})
                 }
             }
@@ -1066,14 +1092,14 @@ Rectangle {
                         // A click still opens the inspector and a group stays selected.
                         if(!dragging){
                             keepLesson=dev.modelData.type==="ap"&&board.app.pane==="lab"&&sim.lesson.wavePractice===true
-                            if(!dev.selected&&!board.planMode&&!keepLesson)board.app.select(dev.uid)
+                            if(!dev.selected&&!board.deferPick&&!keepLesson)board.app.select(dev.uid)
                         }
                         dragging=true
-                        board.drag((board.planMode||keepLesson)&&!dev.selected?[dev.uid]:board.app.selection,p.x-down.x,p.y-down.y)
+                        board.drag((board.deferPick||keepLesson)&&!dev.selected?[dev.uid]:board.app.selection,p.x-down.x,p.y-down.y)
                     }
                     onReleased:function(e){
                         if(dragging){
-                            const pick=board.planMode&&!dev.selected&&!keepLesson?dev.uid:0
+                            const pick=board.deferPick&&!dev.selected&&!keepLesson?dev.uid:0
                             board.finishDrag()
                             if(pick)board.app.select(pick)
                             return

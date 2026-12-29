@@ -1,12 +1,72 @@
 // Exercise real button events in a local window, including release without a final move.
 if(QCoreApplication::arguments().contains("--canvas-check")){
-    if(!allowedDisplay)return 8;
-    b->example(-1);settle();
-    b->add("pc",-66,0);b->add("pc",66,0);settle(150);
+    if(!allowedDisplay||!workspace)return 8;
     auto board=findItem(w->contentItem(),"board");
     auto left=findItem(w->contentItem(),"panLeft");
     auto wheel=findItem(w->contentItem(),"panWheel");
     if(!board||!left||!wheel)return 7;
+    auto panel=[&](){return findItem(w->contentItem(),"inspectorScroll");};
+    auto statusLabel=[&](){
+        auto label=findItem(w->contentItem(),"documentState");
+        return label?label->property("text").toString():QString{};
+    };
+    auto fullCanvas=[&](){
+        return !panel()&&w->property("collapsed").toBool()&&
+               qAbs(board->x()+board->width()-workspace->width())<1;
+    };
+    click("Новая схема");
+    expect(b->devices().isEmpty()&&fullCanvas(),"blank document gives the canvas the full right edge");
+    expect(statusLabel()=="Свободный режим","blank document is not a teaching project");
+    click("Показать подсказки для схемы");
+    expect(panel()&&findItem(w->contentItem(),"Разместить ПК"),"first steps remain available on request");
+    // The QA window cannot take OS focus for global shortcuts.
+    click("Файл");click("Стартовое окно");click("Пустая схема");settle(140);
+    expect(prop("modal").isEmpty()&&fullCanvas(),"a new document closes even a manually opened guide");
+    b->example(1);settle();
+    expect(prop("pane")=="lab"&&panel(),"a lesson still opens its assignment");
+    expect(statusLabel()=="Учебный проект","the lesson keeps its status");
+    click("Новая схема");
+    expect(!b->practiceId()&&fullCanvas(),"leaving a lesson hides the guide");
+    // Same topology, three different entry points. A user's own copy must
+    // not inherit campus shortcuts just because the addresses still match.
+    expect(b->example(0),"open the campus demo");settle();
+    const auto campus=b->snapshot();
+    expect(panel()&&findItem(w->contentItem(),"Отправить ping"),"campus demo keeps the guided ping");
+    QMetaObject::invokeMethod(w,"startDemo",Qt::DirectConnection);settle();
+    expect(panel()&&findItem(w->contentItem(),"Открыть lab.local на ПК1"),"live demo keeps the web shortcut");
+    click("Новая схема");
+    expect(b->devices().isEmpty()&&fullCanvas(),"new canvas leaves the live demo");
+    expect(b->openPreset("01-campus"),"open the gallery campus");settle();
+    expect(panel()&&findItem(w->contentItem(),"sampleStep0"),"gallery campus keeps the experiment");
+    click("sampleStep0");
+    expect(findItem(w->contentItem(),"К опыту")&&findItem(w->contentItem(),"Открыть lab.local на ПК1"),
+           "campus ping keeps the gallery actions");
+    expect(b->load(campus),"open an unchanged user copy of the demo");settle();
+    expect(fullCanvas()&&b->snapshot()==campus,"user copy opens on the full canvas");
+    click("probeTool");click("node1");click("node6");
+    expect(panel()&&findItem(w->contentItem(),"probeTime")&&!findItem(w->contentItem(),"Открыть lab.local на ПК1"),
+           "user ping opens packet tracing without the campus actions");
+    click("Свернуть правую панель");
+    const auto pcStart=center("node1"),pcEnd=pcStart+QPointF(22,0)*workspace->scale();
+    mouse(pcStart,QEvent::MouseButtonPress,Qt::LeftButton);
+    mouse(pcEnd,QEvent::MouseMove,Qt::LeftButton);settle();
+    expect(fullCanvas(),"collapsed trace stays closed during a drag on the user canvas");
+    mouse(pcEnd,QEvent::MouseButtonRelease,Qt::NoButton);settle();
+    expect(panel()&&prop("pane")=="device","dropping a PC after ping opens its inspector");
+    expect(b->openPreset("51-room"),"open the room example");settle();
+    expect(panel()&&findItem(w->contentItem(),"sampleStep0"),"a gallery exercise keeps its instructions");
+    b->example(-1);settle();
+    b->add("pc",-66,0);b->add("pc",66,0);settle(150);
+    expect(fullCanvas(),"adding nodes to a custom document does not bring back the guide");
+    expect(statusLabel()=="Есть изменения","unsaved changes have priority over mode");
+    click("node1");
+    expect(prop("pane")=="device"&&panel(),"selecting a PC opens its inspector");
+    click("Снять выделение");
+    expect(fullCanvas(),"deselecting a PC restores the free canvas");
+    click(w->property("compact").toBool()?"Диагностика":"Почему не работает?");
+    expect(prop("pane")=="issues"&&panel(),"diagnostics remain available on a free canvas");
+    board->forceActiveFocus();key(Qt::Key_Escape,"");settle();
+    expect(fullCanvas(),"Esc returns from diagnostics without a guide");
     auto mode=[&](bool enabled){
         return board->property("leftPan").toBool()==enabled&&left->property("active").toBool()==enabled&&
                wheel->property("active").toBool()!=enabled;
@@ -43,6 +103,31 @@ if(QCoreApplication::arguments().contains("--canvas-check")){
         settle(90);
     };
     auto close=[](QPointF a,QPointF b){return QLineF(a,b).length()<1.6;};
+    // Reproduce a free floor plan. Moving an item must not open the inspector
+    // halfway through the gesture or hide the selected node behind it.
+    b->example(-1);settle();
+    const int ap=b->add("ap",-120,0),pc=b->add("pc",board->width()/2-54,0);
+    const int wall=b->wall({{"x",0},{"y",-80},{"x2",0},{"y2",80},{"material","brick"}});
+    const int note=b->annotate("Комната",-140,-130,0,0);
+    settle(150);reset();
+    auto moveObject=[&](QString label,QString kind){
+        const auto start=center(label),end=start+QPointF(40,0)*workspace->scale();
+        mouse(start,QEvent::MouseButtonPress,Qt::LeftButton);
+        mouse(end,QEvent::MouseMove,Qt::LeftButton);settle();
+        expect(fullCanvas()&&close(center(label),end),"steady canvas while dragging "+kind);
+        mouse(end,QEvent::MouseButtonRelease,Qt::NoButton);settle(125);
+        expect(panel()&&prop("pane")==kind&&close(center(label),end),"inspector only after dropping "+kind);
+        click("Снять выделение");
+        expect(fullCanvas(),"clear "+kind+" without reopening the tutorial");
+    };
+    moveObject("node"+QString::number(ap),"device");
+    moveObject("wall"+QString::number(wall),"wall");
+    moveObject("noteCaption"+QString::number(note),"note");
+    const auto atEdge="node"+QString::number(pc);
+    click(atEdge);
+    expect(panel()&&board->contains(board->mapFromScene(center(atEdge))),"reveal the selected PC at the right edge");
+    b->example(-1);settle();
+    b->add("pc",-66,0);b->add("pc",66,0);settle(150);
     const QPointF blank(43,105),delta(57,36);
     auto frame=[&](Qt::MouseButton button,Qt::KeyboardModifiers mods=Qt::NoModifier){
         click("node1");reset();
@@ -58,7 +143,8 @@ if(QCoreApplication::arguments().contains("--canvas-check")){
         expect(zoom()>before,"wheel scroll still zooms");
     };
     auto moveView=[&](Qt::MouseButton button){
-        reset();click("node1");settle(90);
+        // Establish the reference centre with the inspector already open.
+        click("node1");reset();
         const auto old=pan(),pos=center("node1");
         pull(blank,blank+delta,button);
         expect(close(pan(),old+delta)&&prop("selected")=="1","pan without deselecting");
@@ -71,7 +157,7 @@ if(QCoreApplication::arguments().contains("--canvas-check")){
     pull(blank,blank+QPointF(2,2),Qt::MiddleButton);
     expect(prop("selected")=="1"&&close(old,pan()),"middle tap ignored");
     pull(blank,blank+QPointF(2,2),Qt::LeftButton);
-    expect(prop("selected")=="0"&&close(old,pan()),"slight movement is a click");
+    expect(prop("selected")=="0"&&close(old,pan())&&fullCanvas(),"slight movement clears selection without shifting a manual view");
     moveView(Qt::LeftButton);
     frame(Qt::MiddleButton);frame(Qt::LeftButton,Qt::ShiftModifier);
     scroll();

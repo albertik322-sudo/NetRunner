@@ -27,7 +27,7 @@ Rectangle {
     property bool lab:!!sim.lesson.goal
     property bool flow:app.demo||app.showingFlow||app.stream
     property bool built:sim.devices.length>1&&sim.links.length>0
-    property bool demo:sim.devices.length===7&&sim.info(1).ip==="192.168.10.11"&&sim.info(6).ip==="192.168.20.10"
+    readonly property bool demo:sim.presetKey==="demo"&&!sim.dirty&&!sim.path
     property var titles:({"planner":"Автодонастройка","reserve":"Проверка резерва","wall":"Преграда","meter":"Измерение Wi-Fi","guide":flow?"Путь пакета":app.sample?app.sample.name:demo?"Знакомство со схемой":built?"Проверка сети":"Как собрать сеть","lab":"Задание","wire":selectedData.kind==="wifi"?"Канал Wi-Fi":"Кабель","many":"Выбрано: "+app.selection.length,"issues":"Диагностика","note":selectedData.w?"Область сети":"Заметка"})
     property bool peripheral:Theme.peripherals.includes(selectedData.type)
     property var tabs:peripheral?[["config","IPv4"],["equipment",({"printer":"Печать","phone":"Звонок","camera":"Камера","iot":"Датчик"})[selectedData.type]],["cli","Терминал"],["physical","Корпус"]]:accessPoint?[["radio","Wi-Fi"],["table","Таблицы"],["physical","Корпус"]]:host?[["config","IPv4"],["cli","Терминал"],["web","Веб"],["physical","Корпус"]]:router?[["config","Порты"],["routes","Маршруты"],["cli","CLI"],["physical","Корпус"]]:[["config","Порты"],["table","Таблицы"],["cli","CLI"],["physical","Корпус"]]
@@ -113,7 +113,7 @@ Rectangle {
     Component {id:meterPage;MeterPanel {app:side.app}}
     Component {id:wallPage;WallPanel {app:side.app}}
     Component {id:samplePage;ExperimentGuide {app:side.app}}
-    Component {id:flowPage;FlowGuide {app:side.app}}
+    Component {id:flowPage;FlowGuide {app:side.app;campus:side.demo||sim.presetKey==="01-campus"}}
     Component {id:devicePage;DevicePanel {app:side.app;space:scroll.height}}
     Component {
         id:guidePage
@@ -258,7 +258,7 @@ Rectangle {
             Btn {width:parent.width;visible:app.pane==="many";symbol:"wrench";text:"Автодонастройка группы";outline:true;onClicked:app.openPlanner()}
             Btn {width:parent.width;visible:app.pane==="many";symbol:"copy";text:"Дублировать группу";outline:true;onClicked:app.copy()}
             Para {visible:app.pane==="many";text:"Устройства копируются со связями. Статические IP у копий ПК и серверов сбрасываются."}
-            Btn {width:parent.width;symbol:"trash";danger:true;text:side.selectedData.kind==="wifi"?"Отключить Wi-Fi":"Удалить";onClicked:app.remove()}
+            Btn {width:parent.width;symbol:"trash";danger:true;text:side.selectedData.kind==="wifi"?"Отключить Wi-Fi":"Удалить";sound:"";onClicked:app.remove()}
         }
     }
 }

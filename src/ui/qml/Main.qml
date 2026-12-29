@@ -227,7 +227,12 @@ ApplicationWindow {
     property string section: "config"
     property string desiredPort: ""
     property bool simulation: false
+    // The guide pane also hosts packet traces, experiments and the campus demo.
+    // Only the generic first steps in a user's own document are opt-in.
+    readonly property bool freeCanvas: !inspector.lab&&!sample&&!inspector.demo
+    readonly property bool optionalGuide: freeCanvas&&pane==="guide"&&!inspector.flow
     property bool collapsed: false
+    onOptionalGuideChanged:if(optionalGuide)collapsed=true
     property int revision: 0
     property int heartbeat: 0
     property var results: []
@@ -376,6 +381,7 @@ ApplicationWindow {
         stage.snap=!persistentSettings?true:settings.snap
         stage.leftPan=!persistentSettings||settings.leftPan
         showCat=!persistentSettings||settings.showCat
+        collapsed=optionalGuide
         stage.fit()
         if(startupError) message(startupError,true)
         else if(sim.recovery&&!sim.path) openModal("recovery")
@@ -624,7 +630,7 @@ ApplicationWindow {
         if(!selection.length)return
         if(info.kind==="wifi"){
             let id=info.b,config=sim.info(id).radio
-            sim.configure(id,Object.assign({},config,{op:"radio",enabled:false}))
+            if(sim.configure(id,Object.assign({},config,{op:"radio",enabled:false})))uiAudio.play("select")
             clearPick();return
         }
         let ids=selection.slice();clearPick();sim.removeItems(ids);uiAudio.play("remove");cancelTool()
@@ -741,6 +747,7 @@ ApplicationWindow {
             win.practiceStep=0;win.practiceTopic=""
             tutor.reset();win.cancelTool();win.clearPick();win.results=[];win.problems=[];win.packet=0;win.filterWire=0;win.protocol=""
             win.stream=false;win.hasProbe=false;win.demo=false;win.showingFlow=false;win.simulation=!sim.running;sim.paced=win.simulation;win.newTrace();journey.reset();Qt.callLater(stage.fit)
+            win.collapsed=win.optionalGuide
         }
         function onProblem(s){win.message(s,true)}
         function onNotice(s){win.message(s)}
@@ -830,7 +837,11 @@ ApplicationWindow {
                 Txt {text:"Устройств: "+sim.devices.length;small:true;muted:true}
                 Txt {text:"Линий: "+sim.links.length;small:true;muted:true}
                 Rectangle {implicitWidth:1;implicitHeight:15;color:Theme.edge}
-                Txt {small:true;muted:true;text:sim.dirty?"Есть изменения":sim.path||"Учебный проект";elide:Text.ElideMiddle;Layout.fillWidth:true}
+                Txt {
+                    objectName:"documentState";small:true;muted:true
+                    text:sim.dirty?"Есть изменения":sim.path||(win.freeCanvas?"Свободный режим":"Учебный проект")
+                    elide:Text.ElideMiddle;Layout.fillWidth:true
+                }
                 RowLayout {
                     spacing:6
                     Glyph {symbol:"hand-palm";size:16;ink:Theme.sub}

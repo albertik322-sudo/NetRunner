@@ -2033,6 +2033,17 @@ int runInteractions(QQuickWindow* w,Bridge* b){
         expect(w->property("volume").toInt()==33,"keyboard volume");
 #endif
         click("Закрыть  ·  Esc");
+        w->setProperty("pendingNote",QVariantMap{{"x",100},{"y",100},{"w",0},{"h",0}});
+        QMetaObject::invokeMethod(w,"openModal",Q_ARG(QVariant,"note"));settle(160);
+        type("Lab");settle();
+        const auto beforeNote=played();
+        click("Добавить");
+        expect(prop("pane")=="note"&&last()=="page"&&played()==beforeNote+1,"one paper cue for note");
+        const int noteId=prop("selected").toInt();
+        const auto beforeRemove=played();
+        click("Удалить выбранное  ·  Delete");
+        expect(noteId>0&&b->info(noteId).isEmpty(),"toolbar removed the note");
+        expect(last()=="remove"&&played()==beforeRemove+1,"one removal cue from toolbar");
         b->example(26);settle();click("storyManual");click("walkLink");
         auto walk=item("arpWalk");expect(walk&&prop("modal")=="arp","walk opens");
         if(walk){

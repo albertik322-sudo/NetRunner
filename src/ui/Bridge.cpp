@@ -1277,7 +1277,9 @@ bool Bridge::example(int index){
     auto items=library();
     if(index<0||index>=items.size())return false;
     auto m=items.at(index).toMap();
-    return load(m["doc"].toMap());
+    // Reserved origin outside the numbered gallery keys. Like a preset,
+    // it survives undo but never becomes part of a saved network.
+    return load(m["doc"].toMap(),{},index==0?QStringLiteral("demo"):QString{});
 }
 Map Bridge::calculate(QString input,QString p){
     auto ip=Ipv4::parse(input.trimmed().toStdString());bool ok;

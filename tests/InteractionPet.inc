@@ -28,6 +28,52 @@ if(QCoreApplication::arguments().contains("--pet-check")){
         return true;
     };
     auto complete=[&](int ms){while(ms>0){tick(std::min(ms,40));ms-=40;}};
+    // Sample the atlas independently of the QML coordinates. In particular
+    // the implant must not change sides after walking to the left.
+    const QImage sheet(":/art/netcat.png");
+    const QStringList rows={"sit","walk","held","fall","land","wash","stretch","sleep","play","listen","walk"};
+    expect(sheet.size()==QSize(128*12,112*rows.size()),"native NetCat atlas");
+    if(sheet.size()!=QSize(128*12,112*rows.size()))return 7;
+    auto hit=[&](int x,int y,bool solid){
+        QVariant result;
+        const QVariant px=(x+.5)*cat->width()/128,py=(y+.5)*cat->height()/112;
+        return QMetaObject::invokeMethod(cat,"onFur",Qt::DirectConnection,Q_RETURN_ARG(QVariant,result),
+                                         Q_ARG(QVariant,px),Q_ARG(QVariant,py))&&result.toBool()==solid;
+    };
+    mouse(center("grabNetCat"),QEvent::MouseMove,Qt::NoButton);
+    settle(80);
+    auto dismiss=item("hideNetCat");
+    expect(dismiss,"dismiss button is reachable on hover");
+    for(int row=0;row<rows.size();++row){
+        cat->setProperty("pose",rows[row]);
+        cat->setProperty("direction",row==1?1:-1);
+        bool matches=cat->property("spriteRow").toInt()==row;
+        bool clearArt=true;
+        for(int frame=0;frame<12;++frame){
+            cat->setProperty("frame",frame);
+            for(int y=4;y<112;y+=13)for(int x=5;x<128;x+=11){
+                // While held the grab must survive moving off the silhouette.
+                const bool solid=rows[row]=="held"||qAlpha(sheet.pixel(frame*128+x,row*112+y))!=0;
+                matches&=hit(x,y,solid);
+            }
+            if(dismiss&&dismiss->isVisible()){
+                auto rect=dismiss->mapRectToItem(cat,dismiss->boundingRect()).adjusted(-1,-1,1,1);
+                const int left=qMax(0,int(std::floor(rect.left()*128/cat->width())));
+                const int right=qMin(128,int(std::ceil(rect.right()*128/cat->width())));
+                const int bottom=qMin(112,int(std::ceil(rect.bottom()*112/cat->height())));
+                for(int y=0;y<bottom;++y)for(int x=left;x<right;++x)
+                    clearArt&=qAlpha(sheet.pixel(frame*128+x,row*112+y))==0;
+            }
+        }
+        expect(matches,"hit testing follows the current pose and direction "+QString::number(row));
+        expect(clearArt,"dismiss button clears ears and tail "+QString::number(row));
+    }
+    QMetaObject::invokeMethod(cat,"start",Qt::DirectConnection,Q_ARG(QVariant,QVariant("sit")));
+    mouse({15,1},QEvent::MouseMove,Qt::NoButton);
+    expect(hit(101,79,true)&&hit(13,79,false),"right-hand tail and clear space on the left");
+    auto tail=cat->mapToScene(QPointF(cat->width()*101/128,cat->height()*79/112));
+    clickAt(tail);expect(pose()=="play","tap tail to play");complete(1250);
+    expect(pose()=="sit"&&cat->property("spriteRow").toInt()==0,"front view after leftward walk and play");
     auto x=cat->x(),y=cat->y();snap("sit");
     expect(tick(4430)&&pose()=="walk","begins exploring");
     complete(540);

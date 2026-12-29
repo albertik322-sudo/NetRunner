@@ -14,6 +14,23 @@ int main(int argc,char** argv){
     auto url=[&](QString f){return QUrl::fromLocalFile(tmp.filePath(f));};
     EXPECT(tmp.isValid());
     {
+        // The campus demo, gallery walk-through and a saved user copy can
+        // contain the exact same network. Only the entry point differs.
+        Bridge campus(nullptr,true);
+        const auto copy=url("Копия учебного центра.ntt");
+        EXPECT(campus.example(0)&&campus.presetKey()=="demo");
+        const auto network=campus.snapshot();
+        EXPECT(!campus.openPreset("demo")&&campus.presetKey()=="demo");
+        EXPECT(campus.add("pc",860,330)>0);
+        campus.undo(false);
+        EXPECT(campus.presetKey()=="demo"&&campus.snapshot()==network);
+        EXPECT(campus.save(copy)&&campus.open(copy));
+        EXPECT(campus.presetKey().isEmpty()&&campus.snapshot()==network);
+        EXPECT(campus.openPreset("01-campus")&&campus.presetKey()=="01-campus");
+        EXPECT(campus.example(1)&&campus.presetKey().isEmpty()&&campus.practiceId()==1);
+        EXPECT(campus.example(-1)&&campus.presetKey().isEmpty());
+    }
+    {
         auto parse=[](QVariant v){return num(Map{{"bytes",v}},"bytes",-2);};
         EXPECT(parse(1e6)==1000000&&parse(1e8)==100000000&&parse(-1e7)==-10000000);
         EXPECT(parse(0.125)==-2&&parse(10.00000000001)==-2&&parse(true)==-2);

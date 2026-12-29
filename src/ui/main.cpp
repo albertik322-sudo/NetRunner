@@ -14,6 +14,7 @@
 #include <QQuickWindow>
 #include <QQuickImageProvider>
 #include "HardwareArt.h"
+#include "NetCatArt.h"
 #include <QSvgRenderer>
 #include <QPainter>
 #include <QFile>
@@ -177,6 +178,9 @@ int main(int argc,char** argv){
     engine.rootContext()->setContextProperty("paragraphs",&paragraph);
     engine.addImageProvider("symbols",new Icons);
     engine.addImageProvider("hardware",new HardwareArt);
+    auto* catArt=new NetCatArt;
+    engine.addImageProvider("netcat",catArt);
+    engine.rootContext()->setContextProperty("netCatArt",catArt);
     engine.addImageProvider("radioloss",new RadioImage);
     engine.rootContext()->setContextProperty("sim",&bridge);
     engine.rootContext()->setContextProperty("persistentSettings",!automated);

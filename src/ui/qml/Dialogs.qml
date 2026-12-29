@@ -111,25 +111,29 @@ Popup {
     Component {
         id:rename
         Column {
+            id:editForm
+            readonly property string kind:sheet.kind
+            readonly property bool addingNote:kind==="note"
             spacing:14
             Field {
                 id:entry;width:parent.width
-                text:sheet.kind==="name"?app.info.name||"":sheet.kind==="title"?sim.title:""
-                placeholderText:sheet.kind==="note"?"Например, Сеть бухгалтерии":"Название"
-                maximumLength:sheet.kind==="name"?31:sheet.kind==="title"?120:300
+                text:editForm.kind==="name"?app.info.name||"":editForm.kind==="title"?sim.title:""
+                placeholderText:editForm.addingNote?"Например, Сеть бухгалтерии":"Название"
+                maximumLength:editForm.kind==="name"?31:editForm.kind==="title"?120:300
                 Component.onCompleted:{forceActiveFocus();selectAll()}
                 onAccepted:accept.clicked()
             }
-            Para {visible:sheet.kind==="name";text:"Допустимы буквы, цифры, дефис, точка и подчёркивание."}
+            Para {visible:editForm.kind==="name";text:"Допустимы буквы, цифры, дефис, точка и подчёркивание."}
             Btn {
-                id:accept;anchors.right:parent.right;text:sheet.kind==="note"?"Добавить":"Сохранить";primary:true;enabled:!!entry.text.trim()
+                id:accept;anchors.right:parent.right;text:editForm.addingNote?"Добавить":"Сохранить";primary:true;enabled:!!entry.text.trim()
+                sound:editForm.addingNote?"":"tap"
                 onClicked:{
                     if(!enabled)return
-                    if(sheet.kind==="note"){
+                    if(editForm.addingNote){
                         let n=app.pendingNote
                         let id=sim.annotate(entry.text,n.x,n.y,n.w,n.h)
-                        if(id>0){uiAudio.play("plug");app.cancelTool();app.select(id);app.closeModal()}
-                    }else if(sim.configure(app.selected,{op:sheet.kind,title:entry.text,name:entry.text}))app.closeModal()
+                        if(id>0){uiAudio.play("page");app.cancelTool();app.select(id);app.closeModal()}
+                    }else if(sim.configure(app.selected,{op:editForm.kind,title:entry.text,name:entry.text}))app.closeModal()
                 }
             }
         }

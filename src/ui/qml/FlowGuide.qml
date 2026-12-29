@@ -14,8 +14,8 @@ Column {
     readonly property bool busy:six&&!!probe.running
     readonly property bool available:app.probeFamilies.includes(app.probeFamily)||!app.probeFamily&&app.canProbe
     property bool lost:!!probe.sent&&!probe.received&&!probe.running
-    property bool havePath:app.hasProbe||app.canProbe&&sample
-    property bool sample:sim.devices.length===7&&sim.info(1).ip==="192.168.10.11"&&sim.info(6).ip==="192.168.20.10"
+    required property bool campus
+    property bool havePath:app.hasProbe||app.canProbe&&campus
     property bool detailed:app.fullPanel||app.simulation
     spacing:12
     RowLayout{
@@ -95,7 +95,7 @@ Column {
         Btn {Layout.fillWidth:true;symbol:sim.running?"pause":"play";text:sim.running?"Пауза":"Пуск";outline:true;onClicked:sim.play(!sim.running,sim.speed)}
         Btn {Layout.fillWidth:true;symbol:"skip-forward";text:"Шаг";help:"До следующего кадра  ·  F8";outline:true;onClicked:app.singleStep()}
     }
-    Btn {visible:guide.sample&&!app.simulation&&app.sourceProbe===1&&app.targetProbe===6;help:"Запросить веб-страницу с Сервера6 и увидеть работу DNS и TCP.";width:parent.width;symbol:"globe";text:"Открыть lab.local на ПК1";outline:true;onClicked:{app.stream=false;app.select(1,"web");sim.browse(1,"lab.local");if(!sim.running)sim.play(true,1)}}
+    Btn {visible:guide.campus&&!app.simulation&&app.sourceProbe===1&&app.targetProbe===6;help:"Запросить веб-страницу с Сервера6 и увидеть работу DNS и TCP.";width:parent.width;symbol:"globe";text:"Открыть lab.local на ПК1";outline:true;onClicked:{app.stream=false;app.select(1,"web");sim.browse(1,"lab.local");if(!sim.running)sim.play(true,1)}}
     Rule {}
     RowLayout {
         width:parent.width
