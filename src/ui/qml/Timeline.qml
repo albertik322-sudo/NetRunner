@@ -88,12 +88,13 @@ Rectangle {
     component Cells:RowLayout {
         property var entry:({})
         property bool heading:false
+        readonly property bool shortened:origin.truncated||destination.truncated||summary.truncated
         anchors.fill:parent;anchors.leftMargin:timeline.compactBar?10:14;anchors.rightMargin:12;spacing:timeline.compactBar?5:8
         Txt {text:heading?"Время, с":entry.time||"";mono:!heading;small:true;muted:true;Layout.preferredWidth:timeline.narrow?75:94;elide:Text.ElideRight}
         Txt {text:heading?"Протокол":entry.proto||"";small:true;strong:!heading;color:heading?Theme.sub:Theme.protocol(text);Layout.preferredWidth:94;elide:Text.ElideRight}
-        Txt {text:heading?"Откуда":entry.from||"";small:true;muted:heading;Layout.preferredWidth:timeline.compactBar?83:timeline.narrow?108:145;elide:Text.ElideRight}
-        Txt {text:heading?"Куда":entry.to||"";small:true;muted:heading;Layout.preferredWidth:timeline.compactBar?83:timeline.narrow?108:145;elide:Text.ElideRight}
-        Txt {text:heading?(timeline.paging&&timeline.narrow?"":"Содержание"):entry.summary||"";small:true;muted:true;Layout.fillWidth:true;elide:Text.ElideRight}
+        Txt {id:origin;text:heading?"Откуда":entry.from||"";small:true;muted:heading;Layout.preferredWidth:timeline.compactBar?83:timeline.narrow?108:145;elide:Text.ElideMiddle}
+        Txt {id:destination;text:heading?"Куда":entry.to||"";small:true;muted:heading;Layout.preferredWidth:timeline.compactBar?83:timeline.narrow?108:145;elide:Text.ElideMiddle}
+        Txt {id:summary;text:heading?(timeline.paging&&timeline.narrow?"":"Содержание"):entry.summary||"";small:true;muted:true;Layout.fillWidth:true;elide:Text.ElideRight}
         RowLayout {
             visible:heading&&timeline.paging;spacing:1
             Btn {objectName:"traceNewer";compact:true;symbol:"caret-left";enabled:timeline.page>0;Layout.preferredHeight:26;help:"К более новым кадрам";onClicked:timeline.move(-1)}
@@ -115,8 +116,13 @@ Rectangle {
             id:row
             objectName:"event"+modelData.serial
             required property var modelData
+            readonly property bool hovered:hit.containsMouse
+            readonly property bool pressed:hit.pressed
             width:ListView.view.width;height:31;color:app.currentHop.serial===modelData.serial?Theme.tint:hit.containsMouse?Theme.hover:Theme.paper
-            Cells {entry:row.modelData}
+            onModelDataChanged:if(Theme.tip?.owner===row)Theme.tip.leave(row)
+            onHoveredChanged:Theme.explainHover(row,hovered&&cells.shortened?
+                (modelData.from||"—")+" → "+(modelData.to||"—")+"\n"+(modelData.summary||""):"")
+            Cells {id:cells;entry:row.modelData}
             Rule {anchors.bottom:parent.bottom;color:Theme.line}
             MouseArea {id:hit;anchors.fill:parent;hoverEnabled:true;cursorShape:Qt.PointingHandCursor;onClicked:app.showPacket(row.modelData.serial)}
         }

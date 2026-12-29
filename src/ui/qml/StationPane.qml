@@ -177,6 +177,7 @@ Column {
                 }
                 Item {
                     id:tape
+                    readonly property bool hovered:listen.hovered
                     width:parent.width;height:20
                     Accessible.role:Accessible.Graphic
                     Accessible.name:"Последняя секунда разговора"

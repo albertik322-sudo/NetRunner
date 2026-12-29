@@ -15,7 +15,15 @@ Rectangle {
         RowLayout {
             width:parent.width
             Txt {text:pal.cabling?"Кабели":"Устройства";font.pixelSize:17;font.weight:Font.Bold;Layout.fillWidth:true;leftPadding:4}
-            Btn {symbol:pal.cabling?"x":app.leftTab==="devices"?"list-bullets":"squares-four";compact:true;help:pal.cabling?"Закончить подключение":app.leftTab==="devices"?"Список устройств на схеме":"Палитра устройств";onClicked:{if(pal.cabling)app.cancelTool();else app.leftTab=app.leftTab==="devices"?"list":"devices"}}
+            Btn {
+                symbol:pal.cabling?"x":pal.app.leftTab==="devices"?"list-bullets":"squares-four";compact:true
+                help:pal.cabling?"Закончить подключение":pal.app.leftTab==="devices"?"Список устройств на схеме":"Палитра устройств"
+                onClicked:{
+                    if(pal.cabling)pal.app.cancelTool()
+                    else if(pal.app.leftTab==="devices")pal.app.findDevice()
+                    else pal.app.leftTab="devices"
+                }
+            }
         }
         Rule {}
     }
@@ -123,6 +131,7 @@ Rectangle {
             delegate:Rectangle {
                 id:result
                 required property var modelData
+                readonly property bool hovered:hover.containsMouse
                 width:ListView.view.width-6;height:48;radius:5
                 color:app.selected===modelData.id?Theme.tint:hover.containsMouse?Theme.hover:Theme.paper
                 DeviceMark {
@@ -131,9 +140,10 @@ Rectangle {
                 }
                 Column {
                     x:36;width:parent.width-40;anchors.verticalCenter:parent.verticalCenter
-                    Txt {text:result.modelData.name;strong:true;elide:Text.ElideRight;width:parent.width;font.pixelSize:13}
-                    Txt {text:result.modelData.ip||Theme.labels[result.modelData.type]||"";muted:true;small:true;elide:Text.ElideRight;width:parent.width}
+                    Txt {id:nodeName;text:result.modelData.name;strong:true;elide:Text.ElideMiddle;width:parent.width;font.pixelSize:13}
+                    Txt {id:nodeDetail;text:result.modelData.ip||Theme.labels[result.modelData.type]||"";muted:true;small:true;elide:Text.ElideMiddle;width:parent.width}
                 }
+                onHoveredChanged:Theme.explainHover(result,nodeName.truncated||nodeDetail.truncated?nodeName.text+"\n"+nodeDetail.text:"")
                 MouseArea {id:hover;objectName:"listed"+result.modelData.id;anchors.fill:parent;cursorShape:Qt.PointingHandCursor;hoverEnabled:true;onClicked:pal.reveal(result.modelData)}
             }
             Para {visible:!parent.count;text:"Устройство не найдено."}

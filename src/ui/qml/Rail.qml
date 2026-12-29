@@ -5,8 +5,8 @@ Rectangle {
     color:Theme.paper
     Rectangle {width:1;anchors.right:parent.right;height:parent.height;color:Theme.edge}
     Column {
-        anchors.top:parent.top;anchors.topMargin:10;anchors.horizontalCenter:parent.horizontalCenter;spacing:5
-        Btn {symbol:"list-bullets";width:44;help:"Найти устройство на схеме";onClicked:{app.leftTab="list";app.showPalette(true)}}
+        anchors.top:parent.top;anchors.topMargin:10;anchors.horizontalCenter:parent.horizontalCenter;spacing:rail.height<530?4:5
+        Btn {symbol:"list-bullets";width:44;help:"Найти устройство на схеме";onClicked:rail.app.findDevice()}
         Rule {}
         Repeater {
             model:["pc","laptop","server","switch","router","ap"]
@@ -41,7 +41,11 @@ Rectangle {
                 }
             }
         }
-        Btn {symbol:"dots-three";objectName:"moreEquipment";compact:true;help:"Другие устройства, межсетевой экран и датчик";width:44;onClicked:app.showPeripherals()}
+        Btn {
+            symbol:"dots-three";objectName:"moreEquipment";compact:true;width:44
+            help:"Другие устройства, межсетевой экран и датчик"
+            onClicked:{if(rail.app.tool==="cable")rail.app.cancelTool();rail.app.showPeripherals()}
+        }
         Rule {}
         Btn {symbol:"plugs-connected";active:app.tool==="cable";help:"Подключить кабель";width:44;onClicked:app.changeTool(active?"select":"cable")}
         Btn {symbol:"gear";visible:app.tool==="cable";help:"Параметры кабеля";width:44;onClicked:app.showPalette(true)}

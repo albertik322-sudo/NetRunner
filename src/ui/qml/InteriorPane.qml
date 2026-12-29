@@ -242,7 +242,7 @@ Column {
                     width:parent.width
                     Column {
                         Layout.fillWidth:true;Layout.preferredWidth:140;spacing:2
-                        Txt {text:modelData.network+(pane.ospf?"   ·   "+modelData.area:"");mono:true;font.pixelSize:13}
+                        Txt {width:parent.width;wrapMode:Text.Wrap;text:modelData.network+(pane.ospf?"   ·   "+modelData.area:"");mono:true;font.pixelSize:13}
                         Para {text:(modelData.names||"Нет портов")+(pane.rip?"":"   ·   "+modelData.wild);small:true;define:false}
                     }
                     Btn {compact:true;symbol:"trash";danger:true;help:"Прекратить объявление этой сети на всех подходящих портах";onClicked:if(panel.apply(pane.kind,{action:"remove",network:modelData.network,wild:modelData.wild,area:modelData.area}))pane.fill()}

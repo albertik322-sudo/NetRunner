@@ -92,7 +92,7 @@ RowLayout {
         contentWidth:width;contentHeight:nav.height;clip:true;boundsBehavior:Flickable.StopAtBounds
         ScrollBar.vertical:ScrollBar {}
         Column {
-        id:nav;width:parent.width-8;spacing:4
+        id:nav;width:parent.width-8;spacing:topics.height<530?2:4
         Repeater {
             model:ref.chapters
             delegate:Btn {

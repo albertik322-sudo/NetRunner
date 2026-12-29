@@ -40,7 +40,7 @@ Column {
         Layout.preferredWidth:140
         width:parent.width;spacing:5
         LabelText {id:fieldName}
-        Field {id:input;objectName:"field"+fieldName.text;width:parent.width}
+        Field {id:input;objectName:"field"+fieldName.text;Accessible.name:fieldName.text||help||placeholderText;width:parent.width}
     }
     function apply(options){
         if(!sim.configure(uid,options))return
@@ -479,14 +479,17 @@ Column {
             spacing:12
             Txt {text:Theme.labels[panel.dataMap.type]||"";strong:true;font.pixelSize:16}
             Rectangle {
-                width:parent.width;height:132;radius:6;color:Theme.navy
+                width:parent.width;height:Math.max(132,sockets.y+sockets.implicitHeight+12);radius:6;color:Theme.navy
                 Row {
-                    x:14;y:14;spacing:10
-                    DeviceMark {kind:panel.dataMap.type||"";size:32;hardware:panel.dataMap.equipment||({});radio:!!panel.dataMap.wireless}
-                    Txt {text:panel.dataMap.name||"";color:"white";strong:true;anchors.verticalCenter:parent.verticalCenter}
+                    id:nameplate;x:14;y:14;width:parent.width-28;spacing:10
+                    DeviceMark {id:mark;kind:panel.dataMap.type||"";size:32;hardware:panel.dataMap.equipment||({});radio:!!panel.dataMap.wireless}
+                    Txt {
+                        width:nameplate.width-mark.width-nameplate.spacing;wrapMode:Text.Wrap
+                        text:panel.dataMap.name||"";color:"white";strong:true;anchors.verticalCenter:parent.verticalCenter
+                    }
                 }
                 Flow {
-                    x:12;y:52;width:parent.width-24;spacing:6
+                    id:sockets;x:12;y:nameplate.y+nameplate.height+6;width:parent.width-24;spacing:6
                     Repeater {
                         model:(panel.dataMap.ports||[]).filter(p=>!p.sub&&!p.loopback&&!p.radio)
                         delegate:Rectangle {

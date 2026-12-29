@@ -62,20 +62,17 @@ Popup {
                      "\nФильтры действуют вместе. В журнал попадают все кадры."
                 small:true
             }
+            ConfigField {
+                id:address;label:"Адрес или сеть";placeholder:"10.47.0.13 или 10.47.0.0/24"
+                hint:"IPv4, IPv6 с необязательной длиной префикса или MAC. Для ARP учитываются оба адреса IPv4."
+            }
             RowLayout {
                 width:parent.width;spacing:9
-                ConfigField {
-                    id:address;label:"Адрес или сеть";placeholder:"10.47.0.13 или 10.47.0.0/24"
-                    Layout.fillWidth:true;hint:"IPv4, IPv6 с необязательной длиной префикса или MAC. Для ARP учитываются оба адреса IPv4."
-                }
-                Column {
-                    Layout.preferredWidth:156;spacing:5
-                    Para {text:"Направление";small:true;strong:true}
-                    Choice {
-                        id:direction;objectName:"traceSide";width:parent.width
-                        model:["Любое","Отправитель","Получатель"]
-                        help:"Условие относится к адресу и номеру порта. При выборе «Любое» адрес и порт проверяются независимо."
-                    }
+                Txt {text:"Направление";strong:true;Layout.fillWidth:true}
+                Choice {
+                    id:direction;objectName:"traceSide";Layout.preferredWidth:176
+                    model:["Любое","Отправитель","Получатель"]
+                    help:"Условие относится к адресу и номеру порта. При выборе «Любое» адрес и порт проверяются независимо."
                 }
             }
             RowLayout {

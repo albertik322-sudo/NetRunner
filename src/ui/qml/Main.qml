@@ -900,10 +900,11 @@ ApplicationWindow {
     Rectangle {
         parent:Overlay.overlay;z:10001;objectName:"workspaceNotice"
         readonly property bool onBoard:!win.modal&&!knowledge.visible&&!report.visible&&stage.width>340&&stage.height>200
-        readonly property real room:onBoard?stage.width*workspace.scale:parent.width
+        // The overlay and the workspace already share the same logical coordinates.
+        readonly property real room:onBoard?stage.width:parent.width
         visible:win.toast!=="";color:win.isError?"#902c22":Theme.navy;radius:6
-        x:Math.round((onBoard?stage.x*workspace.scale:0)+(room-width)/2)
-        y:Math.round(Math.max(8,(onBoard?(stage.y+stage.height-64)*workspace.scale:parent.height-44)-height))
+        x:Math.round((onBoard?stage.x:0)+(room-width)/2)
+        y:Math.round(Math.max(onBoard?stage.y+8:8,(onBoard?stage.y+stage.height-64:parent.height-44)-height))
         width:Math.max(90,Math.min(620,room-24,toastLabel.implicitWidth+78));height:Math.max(46,toastLabel.height+24)
         Glyph {symbol:win.isError?"warning":"info";ink:"white";anchors.left:parent.left;anchors.leftMargin:12;anchors.verticalCenter:parent.verticalCenter}
         Txt {id:toastLabel;color:"white";font.pixelSize:13;text:win.toast;wrapMode:Text.Wrap;anchors.left:parent.left;anchors.leftMargin:40;anchors.right:parent.right;anchors.rightMargin:36;anchors.verticalCenter:parent.verticalCenter}

@@ -508,15 +508,19 @@ Rectangle {
                             implicitWidth:9;implicitHeight:9;radius:5;color:scope.reading.ink||Theme.accent
                         }
                         Txt {
+                            id:readingLabel
                             strong:true;small:scope.narrow
-                            Layout.fillWidth:true;elide:Text.ElideRight
+                            Layout.fillWidth:true;Layout.preferredWidth:1;elide:Text.ElideRight
+                            readonly property string measurement:scope.showPaths&&!scope.closeUp?
+                                "   "+scope.level(scope.reading.level)+(scope.small?"":"   ·   "+scope.format(scope.reading.distance,1)+" м"):""
                             text:scope.closeUp?"Длина волны "+scope.lambda+"  ·  10 длин волн":
-                                scope.showPaths?(scope.reading.name||"Точка")+"   "+scope.level(scope.reading.level)+
-                                    (scope.small?"":"   ·   "+scope.format(scope.reading.distance,1)+" м"):
+                                scope.showPaths?readingFont.elidedText(scope.reading.name||"Точка",Qt.ElideMiddle,
+                                    Math.max(0,width-readingFont.advanceWidth(measurement)-2))+measurement:
                                 scope.pulse?"Импульс   ·   Время замедлено":
                                 scope.section?"Срез на высоте "+scope.format(scope.heightM,1)+" м":
                                 scope.crowded?"Общий вид   ·   Шаг волн ×40":
                                 scope.narrow?"Объём · волны ×40":"Объёмное поле   ·   Шаг волн увеличен в 40 раз"
+                            FontMetrics {id:readingFont;font:readingLabel.font}
                         }
                     }
                     Txt {

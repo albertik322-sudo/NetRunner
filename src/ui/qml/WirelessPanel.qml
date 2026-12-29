@@ -33,6 +33,12 @@ Column {
         let index=securityKeys.indexOf(setup.auth)
         security.currentIndex=index>=0?index:setup.secure?1:0
     }
+    function focusKey(){
+        if(!key.visible)return
+        key.forceActiveFocus()
+        // The extra power and mode controls can make the key a full screen below the SSID.
+        app.revealGoal(keyTitle.visible?keyTitle:key)
+    }
     property var scan:{let r=app.revision;return ap?[]:sim.surveyBand(uid,[0,24,50,60][clientBand.currentIndex]||0)}
     property var stations:ap?app.board.points.filter(d=>d.ap===uid):[]
     readonly property var others:ap&&setup.measured&&stations.length?
@@ -145,13 +151,20 @@ Column {
                     required property var modelData
                     color:hit.containsMouse?Theme.hover:(wifi.guided?ssid.text===modelData.ssid:modelData.id===wifi.setup.ap)?Theme.success:Theme.desk
                     width:parent.width;height:52;radius:4
+                    readonly property bool hovered:hit.containsMouse
+                    readonly property bool pressed:hit.pressed
+                    onHoveredChanged:Theme.explainHover(item,networkName.truncated||apName.truncated?networkName.text+"\n"+apName.text+"  ·  "+reception.text:"")
                     RowLayout{
                         anchors.fill:parent;anchors.leftMargin:9;anchors.rightMargin:10;spacing:8
                         Glyph {symbol:item.modelData.signal>=-60?"wifi-high":item.modelData.signal>=-73?"wifi-medium":"wifi-low";size:21;ink:Theme.device("ap")}
                         ColumnLayout {
                             Layout.fillWidth:true;spacing:1
-                            Txt {text:item.modelData.ssid;strong:true;font.pixelSize:13;Layout.fillWidth:true;elide:Text.ElideRight}
-                            Txt {text:item.modelData.name+"  ·  "+wifi.bandName(item.modelData.band)+"  ·  "+item.modelData.signal+" дБм";small:true;muted:true;Layout.fillWidth:true;elide:Text.ElideRight}
+                            Txt {id:networkName;text:item.modelData.ssid;strong:true;font.pixelSize:13;Layout.fillWidth:true;elide:Text.ElideMiddle}
+                            RowLayout {
+                                Layout.fillWidth:true;spacing:5
+                                Txt {id:apName;text:item.modelData.name;small:true;muted:true;Layout.fillWidth:true;elide:Text.ElideMiddle}
+                                Txt {id:reception;text:item.modelData.signal+" дБм  ·  "+wifi.bandName(item.modelData.band);small:true;muted:true}
+                            }
                         }
                         Glyph {symbol:item.modelData.secure?"lock":"caret-right";size:16;ink:Theme.sub}
                     }
@@ -160,7 +173,7 @@ Column {
                         ssid.text=item.modelData.ssid;security.currentIndex=Math.max(0,wifi.securityKeys.indexOf(item.modelData.auth))
                         if(item.modelData.band===60)highEfficiency.checked=true
                         uiAudio.play("select")
-                        if(item.modelData.secure)key.forceActiveFocus()
+                        if(item.modelData.secure)Qt.callLater(wifi.focusKey)
                     }}
                 }
             }
@@ -278,7 +291,7 @@ Column {
             }
             Check {id:reflect;onClicked:wifi.forecast();objectName:"enableReflections";text:"Учитывать отражения";width:parent.width;visible:wifi.ap;checked:wifi.setup.reflections!==false;help:"Сравните уровень у стены с отражёнными лучами и без них."}
         }
-        Caption {visible:!wifi.guided;text:"Защита"}
+        Caption {id:keyTitle;visible:!wifi.guided;text:"Защита"}
         Choice {
             id:security;visible:!wifi.guided;objectName:"wifiSecurity";width:parent.width
             help:"Для парольной сети клиенту нужны тот же режим и учебный ключ, что и у точки."
@@ -345,6 +358,7 @@ Column {
         width:parent.width;spacing:7
         property var results:null
         readonly property var names:visible?wifi.stations.map(s=>s.name):[]
+        FontMetrics {id:senderFont;font.family:Theme.family;font.pixelSize:13}
         readonly property int first:wifi.stations[staOne.currentIndex]?.id||0
         readonly property int second:wifi.stations[staTwo.currentIndex]?.id||0
         readonly property int bytes:[128,512,1500][amount.currentIndex]||1500
@@ -362,8 +376,18 @@ Column {
             Para {text:"В копии радиоканала два клиента одновременно отправят на точку по 64 кадра. Используются сохранённые настройки и преграды."}
             RowLayout {
                 width:parent.width;spacing:6
-                Choice {id:staOne;objectName:"radioLeft";Layout.fillWidth:true;Layout.preferredWidth:108;model:trial.names;currentIndex:0;help:"Первый отправитель"}
-                Choice {id:staTwo;objectName:"radioRight";Layout.fillWidth:true;Layout.preferredWidth:108;model:trial.names;currentIndex:1;help:"Второй отправитель"}
+                Choice {
+                    id:staOne;objectName:"radioLeft";Layout.fillWidth:true;Layout.preferredWidth:108
+                    model:trial.names;currentIndex:0
+                    help:"Первый отправитель  ·  "+currentText
+                    displayText:senderFont.elidedText(currentText,Qt.ElideMiddle,Math.max(0,availableWidth-2))
+                }
+                Choice {
+                    id:staTwo;objectName:"radioRight";Layout.fillWidth:true;Layout.preferredWidth:108
+                    model:trial.names;currentIndex:1
+                    help:"Второй отправитель  ·  "+currentText
+                    displayText:senderFont.elidedText(currentText,Qt.ElideMiddle,Math.max(0,availableWidth-2))
+                }
             }
             RowLayout {
                 width:parent.width
@@ -389,6 +413,7 @@ Column {
                         id:modeLine
                         required property var modelData
                         readonly property var reading:trial.results?.[modelData[1]]
+                        readonly property bool hovered:trialHover.hovered
                         width:parent.width;spacing:4
                         RowLayout {
                             width:parent.width
@@ -406,7 +431,7 @@ Column {
                         }
                         HoverHandler {
                             id:trialHover
-                            onHoveredChanged:Theme.explainHover(trialHover,staOne.currentText+"  "+(modeLine.reading?.left||0)+
+                            onHoveredChanged:Theme.explainHover(modeLine,staOne.currentText+"  "+(modeLine.reading?.left||0)+
                                 " / 64\n"+staTwo.currentText+"  "+(modeLine.reading?.right||0)+" / 64\nЗапросов RTS "+(modeLine.reading?.rts||0)+
                                 "  ·  Ответов CTS "+(modeLine.reading?.cts||0))
                         }
@@ -442,6 +467,7 @@ Column {
                     required property var modelData
                     required property int index
                     readonly property var frame:step.modelData
+                    readonly property bool hovered:joinHover.hovered
                     width:parent.width;spacing:6
                     Txt {
                         Layout.alignment:Qt.AlignTop;small:true;muted:true
@@ -473,7 +499,7 @@ Column {
                             title.includes("SAE")?"Стороны проверяют, что у них одинаковый пароль. Сам пароль в эфир не передаётся.":
                             title.includes("EAPOL")?"Клиент и точка проверяют ключ. Данные пока передавать нельзя.":
                             title.includes("оценка")?"Показано расчётное время в эфире для сообщения согласования ключа.":""
-                        onHoveredChanged:Theme.explainHover(joinHover,[detail,step.frame.bytes?step.frame.bytes+
+                        onHoveredChanged:Theme.explainHover(step,[detail,step.frame.bytes?step.frame.bytes+
                             " Б без FCS · ожидание "+step.frame.queue:""].filter(Boolean).join("\n"))
                     }
                 }
@@ -545,9 +571,14 @@ Column {
             model:wifi.stations
             delegate:Btn {
                 required property var modelData
+                readonly property string suffix:"   ·   "+(modelData.state==="Подключено"?modelData.signal+" дБм":modelData.state)
                 width:parent.width;alignLeft:true;compact:true;symbol:"laptop"
-                text:modelData.name+"   ·   "+(modelData.state==="Подключено"?modelData.signal+" дБм":modelData.state)
+                objectName:modelData.name+suffix
+                text:clientFont.elidedText(modelData.name,Qt.ElideMiddle,Math.max(0,width-38-clientFont.advanceWidth(suffix)))+suffix
+                help:text!==objectName?objectName:""
+                Accessible.name:objectName
                 onClicked:app.select(modelData.id,"radio")
+                FontMetrics {id:clientFont;font.family:Theme.family;font.pixelSize:12;font.weight:Font.Medium}
             }
         }
     }

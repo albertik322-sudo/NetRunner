@@ -65,7 +65,13 @@ Column {
         ConfigField {id:relay;visible:!config.server;Layout.fillWidth:true;label:"IPv4 прокси";value:config.profile.relay||"";placeholder:"192.168.10.1";hint:"Адрес виртуального сервера со стороны клиента"}
         ConfigField {id:port;Layout.fillWidth:config.server;Layout.preferredWidth:89;label:"Порт TCP";value:String(config.profile.port||8443);hint:"Одинаковый на клиенте и на сервере"}
     }
-    ConfigField {id:user;label:"Учебный UUID";value:config.profile.uuid||(config.server?sim.newProxyUser():"");placeholder:"Скопируйте с сервера";hint:"Нужен один учебный UUID на обоих устройствах"}
+    ConfigField {
+        id:user;label:"Учебный UUID";value:config.profile.uuid||(config.server?sim.newProxyUser():"")
+        placeholder:"Скопируйте с сервера";hint:"Нужен один учебный UUID на обоих устройствах"
+        // JetBrains Mono advances 0.6 em per character. Reserve both paddings and the caret.
+        valueFont.family:Theme.mono
+        valueFont.pixelSize:Math.max(11,Math.min(14,Math.floor((width-20)/(36*0.6))))
+    }
     Btn {compact:true;visible:config.server;symbol:"arrows-clockwise";text:"Создать новый UUID";help:"После замены обновите UUID у клиентов";onClicked:user.value=sim.newProxyUser()}
     Para {small:true;color:Theme.amber;text:"Без шифрования. UUID виден в кадрах и файле схемы. Используйте только учебные значения."}
     Rectangle {width:parent.width;height:1;color:Theme.edge}

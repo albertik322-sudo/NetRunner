@@ -14,7 +14,7 @@ Column {
         Txt {text:stackFigure.info.title;strong:true;Layout.fillWidth:true}
         Txt {text:stackFigure.osi?"Выберите уровень":"Выберите поле";small:true;muted:true}
     }
-    Row {
+    RowLayout {
         width:parent.width;spacing:2
         Repeater {
             model:stackFigure.info.rows
@@ -24,8 +24,12 @@ Column {
                 required property int index
                 objectName:"diagramField"+index
                 readonly property bool selected:index===stackFigure.chosen
-                width:(parent.width-(stackFigure.info.rows.length-1)*2)/stackFigure.info.rows.length
-                height:73;hoverEnabled:true;focusPolicy:Qt.StrongFocus;text:modelData[1]+", "+modelData[0]
+                // Long layer names use spare space from short neighbours.
+                // Keep the text metrics stable when switching selection.
+                Layout.fillWidth:true;Layout.preferredHeight:73
+                Layout.minimumWidth:Math.ceil(caption.implicitWidth)+12
+                Layout.preferredWidth:Math.max(84,Layout.minimumWidth)
+                hoverEnabled:true;focusPolicy:Qt.StrongFocus;text:modelData[1]+", "+modelData[0]
                 background:Rectangle {
                     radius:4;color:field.selected?Theme.success:field.hovered?Theme.hover:Theme.paper
                     border.color:field.visualFocus?Theme.accent:field.selected?Theme.green:Theme.edge
@@ -33,11 +37,15 @@ Column {
                 contentItem:Column {
                     topPadding:11;spacing:5
                     Txt {text:field.modelData[0];font.pixelSize:16;strong:true;anchors.horizontalCenter:parent.horizontalCenter;color:field.selected?Theme.green:Theme.sub}
-                    Txt {text:field.modelData[1];width:parent.width;horizontalAlignment:Text.AlignHCenter;font.pixelSize:12;minimumPixelSize:10;fontSizeMode:Text.HorizontalFit;wrapMode:Text.NoWrap;strong:field.selected}
+                    Txt {
+                        id:caption;text:field.modelData[1];anchors.horizontalCenter:parent.horizontalCenter
+                        font.pixelSize:12;font.weight:Font.Medium;color:field.selected?Theme.green:Theme.ink
+                    }
                 }
                 HoverHandler {cursorShape:Qt.PointingHandCursor}
                 onClicked:{stackFigure.chosen=index;uiAudio.play("select")}
                 Keys.onReturnPressed:click()
+                Keys.onEnterPressed:click()
             }
         }
     }

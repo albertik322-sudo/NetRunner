@@ -60,7 +60,7 @@ ColumnLayout {
                 Txt {text:catalog.stars+" / "+3*catalog.total;strong:true;mono:true}
             }
             Rectangle {
-                height:5;Layout.fillWidth:true;color:Theme.edge;radius:2
+                Layout.preferredHeight:5;Layout.fillWidth:true;color:Theme.edge;radius:2
                 Rectangle {height:parent.height;width:parent.width*catalog.done/Math.max(1,catalog.total);color:Theme.green;radius:2}
             }
         }
@@ -81,7 +81,18 @@ ColumnLayout {
         Btn {text:"Осталось  "+catalog.remaining.length;objectName:"pendingLessons";active:!catalog.archive;onClicked:{catalog.archive=false;list.positionViewAtBeginning()}}
         Btn {text:"Выполненные  "+catalog.done;symbol:"check-circle";objectName:"doneLessons";active:catalog.archive;onClicked:{catalog.archive=true;list.positionViewAtBeginning()}}
         Item {Layout.fillWidth:true}
-        Field {id:query;placeholderText:"Найти по названию или теме";Layout.preferredWidth:312;onTextChanged:list.positionViewAtBeginning()}
+        Field {
+            id:query;objectName:"practiceSearch";placeholderText:"Найти по названию или теме";Layout.preferredWidth:312
+            rightPadding:resetSearch.visible?35:8
+            onTextChanged:list.positionViewAtBeginning()
+            function reset(){clear();forceActiveFocus()}
+            Btn {
+                id:resetSearch;objectName:"clearPracticeSearch"
+                visible:!!query.text;anchors.right:parent.right;anchors.rightMargin:3;anchors.verticalCenter:parent.verticalCenter
+                symbol:"x";compact:true;help:"Очистить поиск по работам"
+                onClicked:query.reset()
+            }
+        }
     }
     Rule {Layout.fillWidth:true}
     ListView {
@@ -103,7 +114,14 @@ ColumnLayout {
             activeFocusOnTab:true
             Accessible.role:Accessible.Button
             Accessible.name:modelData.name
-            Keys.onReturnPressed:catalog.start(modelData)
+            function openLesson(){
+                if(Theme.bubble)Theme.bubble.leave(null)
+                catalog.start(modelData)
+            }
+            Keys.onReturnPressed:row.openLesson()
+            Keys.onEnterPressed:row.openLesson()
+            Keys.onSpacePressed:row.openLesson()
+            onActiveFocusChanged:if(activeFocus&&index>=0)ListView.view?.positionViewAtIndex(index,ListView.Contain)
             RowLayout {
                 id:body
                 anchors.fill:parent;anchors.leftMargin:8;anchors.rightMargin:12;spacing:14
@@ -135,7 +153,7 @@ ColumnLayout {
             Rule {anchors.bottom:parent.bottom}
             MouseArea {
                 id:hit;anchors.fill:parent;hoverEnabled:true;cursorShape:Qt.PointingHandCursor
-                onClicked:{if(Theme.bubble)Theme.bubble.leave(null);catalog.start(row.modelData)}
+                onClicked:row.openLesson()
             }
         }
         Column {
@@ -145,7 +163,7 @@ ColumnLayout {
             Btn {
                 anchors.horizontalCenter:parent.horizontalCenter;outline:true
                 text:query.text?"Очистить поиск":catalog.archive?"К заданиям":catalog.level?"Все уровни":"Посмотреть результаты"
-                onClicked:{if(query.text)query.clear();else if(catalog.archive)catalog.archive=false;else if(catalog.level)catalog.level=0;else catalog.archive=true}
+                onClicked:{if(query.text)query.reset();else if(catalog.archive)catalog.archive=false;else if(catalog.level)catalog.level=0;else catalog.archive=true}
             }
         }
     }

@@ -166,6 +166,61 @@ if(QCoreApplication::arguments().contains("--canvas-check")){
             expect(prop("modal").isEmpty(),"Escape closes the subnet calculator");
             click("themeSwitch");settle(260);
         }
+        // Both the workspace and the popup layer use logical coordinates.
+        const auto oldToast=w->property("toast");
+        w->setProperty("toast",QStringLiteral("Проверьте адрес шлюза. Адрес должен принадлежать сети этого устройства."));
+        settle();
+        const auto note=findItem(w->contentItem(),"workspaceNotice");
+        const auto area=board->mapRectToScene(board->boundingRect());
+        const auto box=note?note->mapRectToScene(note->boundingRect()):QRectF();
+        expect(note&&area.contains(box)&&qAbs(area.center().x()-box.center().x())<2,
+               "notice is visible and centred on the scaled canvas");
+        image("notice");
+        w->setProperty("toast",oldToast);
+        const auto first=QStringLiteral("Клиент-Бухгалтерия-Москва-2700");
+        const auto second=QStringLiteral("Склад-Самара-Филиал-Номер-130");
+        expect(b->configure(1,{{"op","name"},{"name",first}})&&b->configure(2,{{"op","name"},{"name",second}}),
+               "label the two ends of the cable");
+        const auto wasCable=w->property("pendingCable");
+        w->setProperty("pendingCable",QVariantMap{{"a",1},{"b",2}});
+        QMetaObject::invokeMethod(w,"openModal",Q_ARG(QVariant,"connect"));settle(150);
+        auto fullName=[&](const QString& side,const QString& name){
+            auto label=calcItem("cableEnd"+side);
+            auto choice=calcItem("cablePort"+side);
+            if(!label||!choice||label->property("text").toString()!=name||label->property("truncated").toBool())return false;
+            const auto title=label->mapRectToScene(label->boundingRect());
+            const auto port=choice->mapRectToScene(choice->boundingRect());
+            return qAbs(title.left()-port.left())<2&&title.bottom()<=port.top()+1&&
+                   label->property("contentWidth").toDouble()<=label->width()+1&&
+                   label->property("contentHeight").toDouble()<=label->height()+1;
+        };
+        expect(fullName("A",first)&&fullName("B",second),"each complete endpoint is above its own port");
+        image("cable-ends");
+        // Use the real popup with a typical long target name and address.
+        if(auto port=calcItem("cablePortA")){
+            const auto savedWidth=port->width();
+            const auto longOption=first+QStringLiteral("  192.168.254.253");
+            port->setProperty("model",QStringList{QStringLiteral("eth0"),longOption});
+            click("cablePortA");settle(125);
+            auto popup=port->property("popup").value<QObject*>();
+            const auto available=popup?popup->property("width").toDouble():0.;
+            expect(popup&&popup->property("visible").toBool()&&qAbs(savedWidth-port->width())<1&&
+                   available>=QFontMetricsF(fontOf(port)).horizontalAdvance(longOption)+20,
+                   "long choices expand the popup, leaving the field in place");
+            key(Qt::Key_Escape,"");settle();
+            expect(prop("modal")=="connect","Escape returns to the port picker");
+        }
+        auto chooser=calcItem("cableMode");
+        if(chooser)chooser->setProperty("currentIndex",1);
+        settle();
+        const auto submit=calcItem("Подключить");
+        editing("connectMetres","101");
+        expect(submit&&!submit->isEnabled()&&calcItem("lengthIssue"),"manual lengths outside the copper range explain the error");
+        editing("connectMetres","12,5");
+        expect(submit&&submit->isEnabled()&&!calcItem("lengthIssue"),"accept a decimal comma without a stale warning");
+        key(Qt::Key_Escape,"");settle(150);
+        w->setProperty("pendingCable",wasCable);
+        expect(prop("modal").isEmpty()&&b->links().isEmpty(),"closing the cable dialog leaves the canvas unchanged");
         w->setProperty("fullPanel",wasFull);settle();
     }
     auto pan=[&](){return QPointF(board->property("panX").toDouble(),board->property("panY").toDouble());};

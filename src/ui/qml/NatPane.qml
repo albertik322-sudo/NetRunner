@@ -199,8 +199,10 @@ Column {
     RowLayout {
         width:parent.width
         Btn {objectName:"natTable";text:"Таблица  ·  "+(pane.live.count||0);compact:true;symbol:pane.table?"caret-down":"caret-right";onClicked:pane.table=!pane.table;help:"Динамические записи и счётчики трансляций"}
-        Item {Layout.fillWidth:true}
-        Txt {small:true;text:"↑ "+(pane.live.out||0)+"    ↓ "+(pane.live.in||0);mono:true}
+        Txt {
+            Layout.fillWidth:true;horizontalAlignment:Text.AlignRight;wrapMode:Text.WordWrap
+            small:true;mono:true;text:"↑\u00a0"+(pane.live.out||0)+"    ↓\u00a0"+(pane.live.in||0)
+        }
     }
     Column {
         width:parent.width;spacing:8;visible:pane.table

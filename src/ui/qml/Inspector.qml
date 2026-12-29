@@ -17,6 +17,20 @@ Rectangle {
         scroll.cancelFlick()
         scroll.contentY=Math.max(0,Math.min(scroll.contentHeight-scroll.height,y-margin))
     }
+    // Keep Tab and Shift+Tab navigation inside the viewport. Moving a row
+    // under the pointer during a mouse press would break its pending click.
+    function followKeyboard(){
+        const item=side.app.activeFocusItem
+        if(!item?.visible||item.height>scroll.height)return
+        if(item.focusReason!==Qt.TabFocusReason&&item.focusReason!==Qt.BacktabFocusReason)return
+        let owner=item.parent
+        while(owner&&owner!==body)owner=owner.parent
+        if(!owner)return
+        const y=item.mapToItem(scroll,0,0).y
+        const margin=item instanceof TextInput?28:10
+        if(y<margin)side.reveal(item,Math.min(margin,scroll.height-item.height))
+        else if(y+item.height>scroll.height)side.reveal(item,Math.max(0,scroll.height-item.height-10))
+    }
     property var selectedData:app.info
     property bool dev:app.pane==="device"&&!!selectedData.type
     property bool host:Theme.hosts.includes(selectedData.type)
@@ -31,6 +45,11 @@ Rectangle {
     property var titles:({"planner":"Автодонастройка","reserve":"Проверка резерва","wall":"Преграда","meter":"Измерение Wi-Fi","guide":flow?"Путь пакета":app.sample?app.sample.name:demo?"Знакомство со схемой":built?"Проверка сети":"Как собрать сеть","lab":"Задание","wire":selectedData.kind==="wifi"?"Канал Wi-Fi":"Кабель","many":"Выбрано: "+app.selection.length,"issues":"Диагностика","note":selectedData.w?"Область сети":"Заметка"})
     property bool peripheral:Theme.peripherals.includes(selectedData.type)
     property var tabs:peripheral?[["config","IPv4"],["equipment",({"printer":"Печать","phone":"Звонок","camera":"Камера","iot":"Датчик"})[selectedData.type]],["cli","Терминал"],["physical","Корпус"]]:accessPoint?[["radio","Wi-Fi"],["table","Таблицы"],["physical","Корпус"]]:host?[["config","IPv4"],["cli","Терминал"],["web","Веб"],["physical","Корпус"]]:router?[["config","Порты"],["routes","Маршруты"],["cli","CLI"],["physical","Корпус"]]:[["config","Порты"],["table","Таблицы"],["cli","CLI"],["physical","Корпус"]]
+    Connections {
+        target:side.app
+        enabled:side.visible&&scroll.contentHeight>scroll.height
+        function onActiveFocusItemChanged(){Qt.callLater(side.followKeyboard)}
+    }
     Rectangle {width:1;height:parent.height;color:Theme.edge}
     Column {
         id:bar;width:parent.width-32;x:16;y:14;spacing:10
@@ -38,7 +57,15 @@ Rectangle {
             width:parent.width;spacing:6
             DeviceMark {visible:side.dev;kind:side.dev?side.selectedData.type||"":"";size:30;hardware:side.selectedData?.equipment||({});radio:!!side.selectedData?.wireless}
             Glyph {visible:!side.dev;symbol:app.pane==="lab"?"graduation-cap":app.pane==="guide"?"":app.pane==="planner"?"wrench":app.pane==="reserve"?"pulse":app.pane==="wire"?"plugs-connected":app.pane==="issues"?"stethoscope":"selection";size:22;ink:Theme.accent}
-            Txt {text:side.dev?side.selectedData.name:side.titles[app.pane]||"";font.weight:Font.Bold;font.pixelSize:app.compact?16:18;elide:Text.ElideRight;Layout.fillWidth:true}
+            Txt {
+                id:paneTitle
+                text:side.dev?side.selectedData.name:side.titles[side.app.pane]||""
+                font.weight:Font.Bold;font.pixelSize:side.app.compact?16:18
+                elide:side.dev?Text.ElideMiddle:Text.ElideRight;Layout.fillWidth:true
+                readonly property bool hovered:titleHover.hovered
+                onHoveredChanged:Theme.explainHover(paneTitle,truncated?text:"")
+                HoverHandler {id:titleHover;blocking:false}
+            }
             Btn {visible:!!app.sample&&side.flow&&app.pane==="guide";text:"К опыту";symbol:"arrow-left";compact:true;onClicked:app.toSample()}
             Btn {
                 visible:app.study.guidedForm;objectName:"moreStudyFields";compact:true;outline:true
@@ -219,7 +246,17 @@ Rectangle {
                         property string status:side.selectedData[modelData==="a"?"left":"right"]||""
                         width:parent.width;spacing:4
                         Rule {}
-                        Btn {alignLeft:true;text:(sim.info(end.number).name||"")+" · "+(side.selectedData["p"+end.modelData]||"");symbol:"arrow-right";onClicked:app.select(end.number,side.selectedData.kind==="wifi"?"radio":"config",side.selectedData["p"+end.modelData])}
+                        Btn {
+                            readonly property string deviceName:sim.info(end.number).name||""
+                            readonly property string suffix:" · "+(side.selectedData["p"+end.modelData]||"")
+                            width:parent.width;alignLeft:true;symbol:"arrow-right"
+                            objectName:deviceName+suffix
+                            text:endpointFont.elidedText(deviceName,Qt.ElideMiddle,Math.max(0,width-48-endpointFont.advanceWidth(suffix)))+suffix
+                            help:text!==objectName?objectName:""
+                            Accessible.name:objectName
+                            onClicked:app.select(end.number,side.selectedData.kind==="wifi"?"radio":"config",side.selectedData["p"+end.modelData])
+                            FontMetrics {id:endpointFont;font.family:Theme.family;font.pixelSize:13;font.weight:Font.Medium}
+                        }
                         Txt {text:Theme.port(end.status)||"";color:Theme.status(end.status);small:true;leftPadding:10}
                     }
                 }

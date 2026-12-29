@@ -57,6 +57,7 @@ Column {
             HoverHandler {cursorShape:Qt.PointingHandCursor}
             onClicked:{grid.chosen=index;uiAudio.play("select")}
             Keys.onReturnPressed:click()
+            Keys.onEnterPressed:click()
         }
     }
     Txt {width:parent.width;wrapMode:Text.Wrap;text:grid.info.rows[grid.chosen][3];font.pixelSize:13;lineHeight:1.2;topPadding:5}

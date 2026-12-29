@@ -28,6 +28,9 @@ Column {
             Layout.preferredHeight:width
             color:Theme.desk;radius:4;border.color:Theme.edge
             Accessible.name:"Наглядный пример QPSK. Рассеяние растёт при ухудшении SINR."
+            readonly property bool hovered:screenHit.containsMouse
+            readonly property bool pressed:screenHit.pressed
+            onHoveredChanged:Theme.explainHover(screen,"Как читать диаграмму. Уверенный сигнал собирается вокруг четырёх точек. При сильных помехах становится трудно их различить.")
             Canvas {
                 id:cloud
                 objectName:"signalScope"
@@ -69,9 +72,7 @@ Column {
                 }
             }
             MouseArea {
-                anchors.fill:parent;hoverEnabled:true;cursorShape:Qt.PointingHandCursor
-                onEntered:if(Theme.tip)Theme.tip.ask(screen,"Как читать диаграмму. Уверенный сигнал собирается вокруг четырёх точек. При сильных помехах становится трудно их различить.")
-                onExited:if(Theme.tip)Theme.tip.leave(screen)
+                id:screenHit;anchors.fill:parent;hoverEnabled:true;cursorShape:Qt.PointingHandCursor
                 onClicked:{scope.details=!scope.details;uiAudio.play("select")}
             }
         }

@@ -26,6 +26,24 @@ Column {
     }
     property bool reading:false
     spacing:12
+    // Keep both the action and the identifying end of a long device name.
+    component LessonLink:Btn {
+        id:jumpAction
+        required property string caption
+        property string detail:""
+        compact:true
+        text:label.elidedText
+        Accessible.name:caption
+        help:text===caption?detail:caption+(detail?"\n"+detail:"")
+        TextMetrics {
+            id:label
+            text:jumpAction.caption
+            font.family:Theme.family;font.pixelSize:12
+            font.weight:jumpAction.active?Font.DemiBold:Font.Medium
+            elide:Text.ElideMiddle
+            elideWidth:Math.max(0,(jumpAction.parent?.width||0)-jumpAction.glyphSize-7-20)
+        }
+    }
     function explain(s){
         if(!s)return ""
         if(app.study.starting){
@@ -63,9 +81,12 @@ Column {
     }
     RowLayout{
         width:parent.width
-        Txt {text:sim.lesson.level?app.levels[sim.lesson.level]:"Задание преподавателя";muted:true;strong:true;small:true;Layout.fillWidth:true}
-        Txt {visible:lesson.exploring;text:"Лучший результат";muted:true;small:true}
-        Stars {objectName:"earnedStars";value:lesson.stars;size:23;animate:true;description:lesson.exploring?"Лучшее решение сохранено в практикуме.":lesson.meter.tip}
+        Txt {text:sim.lesson.level?app.levels[sim.lesson.level]:"Задание преподавателя";muted:true;strong:true;small:true;Layout.fillWidth:true;wrapMode:Text.Wrap}
+        ColumnLayout {
+            spacing:2
+            Txt {visible:lesson.exploring;text:"Лучший результат";muted:true;small:true}
+            Stars {objectName:"earnedStars";Layout.alignment:Qt.AlignRight;value:lesson.stars;size:23;animate:true;description:lesson.exploring?"Лучшее решение сохранено в практикуме.":lesson.meter.tip}
+        }
     }
     Para {strong:true;font.pixelSize:17;muted:false;text:sim.title}
     Btn {
@@ -190,7 +211,7 @@ Column {
             RowLayout {
                 width:parent.width
                 Rectangle {
-                    width:26;height:26;radius:4;color:app.results[goal.index]?Theme.success:Theme.desk
+                    Layout.preferredWidth:26;Layout.preferredHeight:26;radius:4;color:app.results[goal.index]?Theme.success:Theme.desk
                     Txt {anchors.centerIn:parent;strong:true;text:goal.index+1;color:app.results[goal.index]?Theme.green:Theme.sub}
                     Layout.alignment:Qt.AlignTop
                 }
@@ -200,11 +221,11 @@ Column {
             Para {visible:goal.failed&&!!text;color:Theme.amber;text:goal.failed?lesson.explain(goal.modelData):""}
             Flow {
                 width:parent.width;spacing:2
-                Btn {
+                LessonLink {
                     objectName:"rule"+goal.index
                     visible:!goal.showHint&&!!goal.actions.length
-                    text:goal.actions[0]?.title||"Открыть"
-                    symbol:"arrow-up-right";compact:true
+                    caption:goal.actions[0]?.title||"Открыть"
+                    symbol:"arrow-up-right"
                     onClicked:app.study.follow(goal.actions[0],goal.modelData,goal.index,false)
                 }
                 Btn {
@@ -234,14 +255,14 @@ Column {
                         id:hintLinks;width:parent.width;spacing:3
                         Repeater {
                             model:goal.showHint?goal.actions.length:0
-                            delegate:Btn {
+                            delegate:LessonLink {
                                 required property int index
                                 readonly property var modelData:goal.actions[index]||({})
                                 objectName:"hintLink"+goal.index+"-"+index
-                                text:modelData.title
-                                compact:true;active:index===0;alignLeft:true
+                                caption:modelData.title||"Открыть"
+                                active:index===0;alignLeft:true
                                 symbol:modelData.command?"terminal-window":modelData.action==="probe"?"pulse":"arrow-up-right"
-                                help:modelData.command?"Подставить в терминал  ·  "+modelData.command:modelData.note
+                                detail:modelData.command?"Подставить в терминал  ·  "+modelData.command:modelData.note||""
                                 onClicked:app.study.follow(modelData,goal.modelData,goal.index,true)
                             }
                         }

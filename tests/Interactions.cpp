@@ -84,6 +84,19 @@ int runInteractions(QQuickWindow* w,Bridge* b){
         QCoreApplication::sendEvent(w,&press);QCoreApplication::sendEvent(w,&release);
     };
     auto type=[&](QString text){for(auto ch:text)key(ch.toUpper().unicode(),ch);};
+    auto readableInput=[&](const QString& name,const QString& value){
+        const auto input=findItem(w->contentItem(),name);
+        if(!input||input->property("text").toString()!=value||value.isEmpty())return false;
+        const auto available=input->width()-input->property("leftPadding").toReal()-input->property("rightPadding").toReal();
+        return input->property("contentWidth").toReal()<=available+1;
+    };
+    auto focusedInInspector=[&](const QString& name){
+        const auto target=findItem(w->contentItem(),name);
+        const auto view=findItem(w->contentItem(),"inspectorScroll");
+        if(!target||!view||w->activeFocusItem()!=target)return false;
+        const auto rect=target->mapRectToItem(view,target->boundingRect());
+        return rect.top()>=-1&&rect.bottom()<=view->height()+1;
+    };
     auto prop=[&](const char* n){return w->property(n).toString();};
     bool allowedDisplay=w->screen()!=QGuiApplication::primaryScreen();
 #ifdef Q_OS_LINUX
@@ -635,6 +648,9 @@ int runInteractions(QQuickWindow* w,Bridge* b){
         expect(action("traceApply")&&action("traceLimit")&&action("traceFile"),"filter controls");
         if(!action("traceApply"))return 7;
         auto fill=[&](QString label,QString value){click("field"+label);key(Qt::Key_A,"",Qt::ControlModifier);type(value);};
+        const auto fullAddress=QStringLiteral("2001:0db8:3212:5467:ab12:cd34:7890:a2f0/128");
+        fill("Адрес или сеть",fullAddress);settle();
+        expect(readableInput("fieldАдрес или сеть",fullAddress),"packet filter shows full IPv6 and prefix");
         fill("Адрес или сеть","10.47.0.13");fill("Порт TCP или UDP","4000");fill("DSCP","64");
         click("traceApply");settle(140);
         expect(action("traceError")&&b->traceMask().empty(),"invalid DSCP keeps previous view");
@@ -738,6 +754,13 @@ int runInteractions(QQuickWindow* w,Bridge* b){
         auto port=[&](int id,int i=0){return b->ipv6Info(id)["ports"].toList().value(i).toMap();};
         auto probe=[&](){return b->ipv6Info(1)["ping"].toMap();};
         expect(item("v6Port")&&item("v6Port")->property("currentIndex").toInt()==1,"selected DHCPv6 port");
+        if(auto address=item("fieldIPv6-адрес")){
+            const auto prior=address->property("text");
+            const auto full=QStringLiteral("2001:0db8:a123:b541:17d2:780e:1968:7109");
+            address->setProperty("text",full);settle(90);
+            expect(readableInput("fieldIPv6-адрес",full),"complete manual IPv6 address is legible");
+            address->setProperty("text",prior);settle();
+        }else expect(false,"manual router address available");
         click("fieldАренда, с");key(Qt::Key_A,"",Qt::ControlModifier);type("320");click("v6Apply");
         expect(num(port(3,1),"lifetime")==320,"lease duration");
         show("v6Lease");b->advance(7*SEC);settle(445);
@@ -1580,7 +1603,8 @@ int runInteractions(QQuickWindow* w,Bridge* b){
         expect(study()["ok"].toBool()&&str(b->webStatus(1),"state")=="error","DNS failure is expected");
         next();apply();next();browse("lab.local");end();
         start(28);browse("lab.local");next();exchange(7);end(true);
-        start(13);act();click("Использовать Wi-Fi");click("network_Campus");
+        start(13);act();click("Использовать Wi-Fi");click("network_Campus");settle(150);
+        expect(focusedInInspector("wirelessPassword"),"protected network reveals and focuses its key field");
         typeField("wirelessPassword","badpassword");click("saveWireless");b->advance(2*SEC);settle(220);
         expect(!study()["ok"].toBool()&&textOf("savedStudyStatus").contains("ключ"),"wrong WPA key explained");
         apply("saveWireless",false);next();act();expect(prop("section")=="radio","show coverage");next();ping();end();
@@ -2363,6 +2387,12 @@ int runInteractions(QQuickWindow* w,Bridge* b){
     click("backToLesson");
     b->example(-1);settle();
     click("Практикум");expect(prop("modal")=="library","library open");
+    click("practiceSearch");type("zzz_nonexistent");settle(85);
+    expect(!findItem(w->contentItem(),"lesson1")&&findItem(w->contentItem(),"clearPracticeSearch"),
+           "practice search exposes reset after an empty result");
+    click("clearPracticeSearch");settle(115);
+    expect(findItem(w->contentItem(),"lesson1")&&w->activeFocusItem()==findItem(w->contentItem(),"practiceSearch"),
+           "clearing practice search restores lessons and input focus");
     click("lesson1");expect(b->title()=="Первый кабель","load first lab");
     click("hint0");expect(b->lesson()["used"].toList().size()==1,"reveal free hint");
     click("hint0");click("hint0");expect(b->lesson()["used"].toList().size()==1,"repeat hint");
@@ -2612,6 +2642,10 @@ int runInteractions(QQuickWindow* w,Bridge* b){
         auto field=findItem(w->contentItem(),title);
         expect(field&&field->width()>109,"readable field "+QString(title));
     }
+    if(auto cidr=findItem(w->contentItem(),"fieldСвоя сеть")){
+        cidr->setProperty("text","192.168.254.128/25");settle();
+        expect(readableInput("fieldСвоя сеть","192.168.254.128/25"),"tunnel network shows the complete prefix");
+    }
     b->example(-1);settle();
     click("Файл");click("Стартовое окно");click("startGallery");
     expect(prop("modal")=="gallery","open bundled gallery");
@@ -2623,6 +2657,9 @@ int runInteractions(QQuickWindow* w,Bridge* b){
     click("proxyToggle");b->advance(SEC);settle();
     expect(b->webPage(1).contains("Нет пути"),"turn off the virtual proxy");
     click("proxyTab");settle();click("proxyImport");key(Qt::Key_Home,"");key(Qt::Key_Down,"");key(Qt::Key_Return,"\r");settle();
+    const auto uuid=findItem(w->contentItem(),"fieldУчебный UUID");
+    expect(uuid&&uuid->property("text").toString().size()==36&&readableInput("fieldУчебный UUID",uuid->property("text").toString()),
+           "imported classroom UUID fits in the inspector");
     click("Включён");click("proxySave");settle();
     expect(prop("section")=="web"&&flag(b->info(1)["proxy"].toMap(),"enabled"),"import the classroom profile");
     click("webUrl");key(Qt::Key_Return,"\r");b->advance(SEC);settle();

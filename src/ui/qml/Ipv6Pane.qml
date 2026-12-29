@@ -18,6 +18,17 @@ Column {
     readonly property var modes:config.loopback?["Выключен","Вручную"]:router?["Выключен","Вручную","Только link-local","Получить блок · DHCPv6-PD","Подсеть из блока · LAN"]:["Выключен","Автоматически","Вручную","Запросить DHCPv6","Только link-local"]
     spacing:10
 
+    component AddressField: ConfigField {
+        id:entry
+        FontMetrics {id:measure;font.family:Theme.family;font.pixelSize:14}
+        // A full IPv6 literal may need more room than a compact inspector provides.
+        valueFont.pixelSize:{
+            if(entry.value.length<20||entry.value.length>48)return 14
+            const natural=measure.advanceWidth(entry.value)
+            const available=entry.width-20
+            return natural>available?Math.max(11,Math.floor(14*available/Math.max(1,natural))):14
+        }
+    }
     component PrefixPoolEditor: Column {
         id:editor
         property var settings:({})
@@ -42,7 +53,7 @@ Column {
             text:"Выдавать блоки DHCPv6-PD"
             help:"Провайдер выделяет каждому подключённому роутеру свой диапазон адресов для внутренних сетей."
         }
-        ConfigField {
+        AddressField {
             id:block;value:editor.settings.pdPool||"";visible:editor.active;label:"Сеть для выдачи блоков";placeholder:"2001:db8:500::/48"
             hint:"Выберите диапазон, который не пересекается с сетями портов."
         }
@@ -209,7 +220,7 @@ Column {
                     id:subnumber;visible:form.lan;label:"Номер подсети /64";value:String(root.config.pdIndex??form.freeIndex)
                     hint:"В блоке /56 доступны номера 0–255. Введите десятичное число. В IPv6 оно отобразится в шестнадцатеричном виде."
                 }
-                ConfigField {id:lanDns;visible:form.lan;label:"DNS для сети  ·  необязательно";value:root.config.dns||"";placeholder:"2001:db8:20::53";hint:"Укажите доступный с этого порта сервер. Его адрес получат ПК из объявления RA."}
+                AddressField {id:lanDns;visible:form.lan;label:"DNS для сети  ·  необязательно";value:root.config.dns||"";placeholder:"2001:db8:20::53";hint:"Укажите доступный с этого порта сервер. Его адрес получат ПК из объявления RA."}
             }
             Para {
                 visible:!form.fixed&&!form.wan&&!form.lan;small:true
@@ -217,12 +228,12 @@ Column {
             }
             Column {
                 visible:form.fixed;width:parent.width;spacing:9
-                RowLayout {
-                    width:parent.width
-                    ConfigField {id:ip;Layout.fillWidth:true;label:"IPv6-адрес";placeholder:"2001:db8:1::1";value:root.config.ip||""}
-                    ConfigField {id:bits;Layout.preferredWidth:74;label:"Префикс";readOnly:!!root.config.loopback;value:root.config.loopback?"128":String(root.config.prefix||64)}
+                GridLayout {
+                    id:manualAddress;width:parent.width;columns:width<388?1:2;rowSpacing:9
+                    AddressField {id:ip;Layout.fillWidth:true;label:"IPv6-адрес";placeholder:"2001:db8:1::1";value:root.config.ip||""}
+                    ConfigField {id:bits;Layout.preferredWidth:74;Layout.fillWidth:manualAddress.columns===1;label:"Префикс";readOnly:!!root.config.loopback;value:root.config.loopback?"128":String(root.config.prefix||64)}
                 }
-                ConfigField {id:gateway;visible:!root.router;label:"Шлюз";placeholder:"Например, fe80::1";value:root.config.gateway||""}
+                AddressField {id:gateway;visible:!root.router;label:"Шлюз";placeholder:"Например, fe80::1";value:root.config.gateway||""}
                 Para {visible:!!root.config.loopback;small:true;text:"Префикс /128 задаёт адрес самого маршрутизатора. Loopback не рассылает объявления сети."}
                 Para {visible:root.router&&!root.config.loopback;small:true;strong:true;text:"Объявление сети RA"}
                 Choice {
@@ -236,7 +247,7 @@ Column {
                     text:"Пересылать запросы DHCPv6"
                     help:"Локальный пул заменит удалённый сервер. Объявление RA и выбор шлюза останутся на этом порту."
                 }
-                ConfigField {
+                AddressField {
                     id:destination;visible:form.relay;label:"Сервер или следующий агент"
                     value:root.config.relay||"";placeholder:"2001:db8:40::5"
                     hint:"На сервере нужен пул для сети этого порта и маршрут до агента."
@@ -254,7 +265,7 @@ Column {
                     controlled:true;relayed:form.relay;durationNeeded:!form.pool
                     settings:root.config
                 }
-                ConfigField {id:dns;visible:!root.router||ad.currentIndex>0;label:"DNS  ·  необязательно";value:root.config.dns||"";placeholder:"2001:db8:2::53";hint:"Сохранить или передать адрес DNS-сервера в настройках IPv6."}
+                AddressField {id:dns;visible:!root.router||ad.currentIndex>0;label:"DNS  ·  необязательно";value:root.config.dns||"";placeholder:"2001:db8:2::53";hint:"Сохранить или передать адрес DNS-сервера в настройках IPv6."}
             }
             Btn {
                 visible:form.mode>0&&!root.config.loopback;objectName:"v6Advanced";compact:true;outline:true;width:parent.width
@@ -376,14 +387,14 @@ Column {
                 visible:!pools.selected;small:true
                 text:"Укажите сеть клиентов. Для шлюза 2001:db8:10::1 это 2001:db8:10::/64. На самом шлюзе включите пересылку запросов на этот сервер."
             }
-            ConfigField {id:subnet;label:"Сеть клиентов /64";readOnly:!!pools.selected;placeholder:"2001:db8:10::";hint:"Сервер ищет эту сеть по адресу клиентского порта агента, Link-address."}
+            AddressField {id:subnet;label:"Сеть клиентов /64";readOnly:!!pools.selected;placeholder:"2001:db8:10::";hint:"Сервер ищет эту сеть по адресу клиентского порта агента, Link-address."}
             RowLayout {
                 width:parent.width
                 ConfigField {id:rangeFirst;label:"От";value:"100";Layout.fillWidth:true;Layout.preferredWidth:65;hint:"Последняя группа адреса в шестнадцатеричном виде."}
                 ConfigField {id:rangeLast;label:"До";value:"1ff";Layout.fillWidth:true;Layout.preferredWidth:65;hint:"Не более 4096 адресов, от 1 до ffff."}
                 ConfigField {id:duration;label:"Аренда, с";value:"3600";Layout.fillWidth:true;Layout.preferredWidth:94;hint:"От 30 секунд до недели."}
             }
-            ConfigField {id:dnsServer;label:"DNS  ·  необязательно";placeholder:"2001:db8:40::53"}
+            AddressField {id:dnsServer;label:"DNS  ·  необязательно";placeholder:"2001:db8:40::53"}
             ConfigField {id:preference;label:"Приоритет DHCPv6";value:"0";hint:"От 0 до 255. При 255 клиент примет предложение сразу."}
             PrefixPoolEditor {id:remoteBlocks;width:parent.width}
             RowLayout {
@@ -454,12 +465,12 @@ Column {
             Column {
                 visible:paths.add;width:parent.width;spacing:9
                 Para {text:"Выходной порт    "+root.nic;small:true}
-                RowLayout {
-                    width:parent.width
-                    ConfigField {id:subnet;label:"Сеть";value:"::";Layout.fillWidth:true}
-                    ConfigField {id:prefix;label:"Префикс";value:"0";Layout.preferredWidth:78}
+                GridLayout {
+                    id:routeAddress;width:parent.width;columns:width<388?1:2;rowSpacing:9
+                    AddressField {id:subnet;label:"Сеть";value:"::";Layout.fillWidth:true}
+                    ConfigField {id:prefix;label:"Префикс";value:"0";Layout.preferredWidth:78;Layout.fillWidth:routeAddress.columns===1}
                 }
-                ConfigField {id:via;label:"Следующий узел";placeholder:"Адрес соседа"}
+                AddressField {id:via;label:"Следующий узел";placeholder:"Адрес соседа"}
                 ConfigField {id:distance;label:"Административная дистанция";value:"1"}
                 Btn {objectName:"v6Route";width:parent.width;primary:true;text:"Добавить";onClicked:root.run("route",{network:subnet.value,prefix:prefix.value,hop:via.value,distance:distance.value})}
             }
@@ -509,7 +520,7 @@ Column {
                 displayText:currentIndex<0?"Выбрать узел":currentText
                 onActivated:{test.custom=true;destination.value=test.choices[currentIndex].ip}
             }
-            ConfigField {id:destination;label:"Адрес получателя";placeholder:"2001:db8:20::100";onValueChanged:if(value&&(test.choices[0]?.ip||"")!==value)test.custom=true}
+            AddressField {id:destination;label:"Адрес получателя";placeholder:"2001:db8:20::100";onValueChanged:if(value&&(test.choices[0]?.ip||"")!==value)test.custom=true}
             ConfigField {id:payload6;label:"Данные Ping, байт";value:"32";hint:destOpts.checked?"До 65 519 байт данных. Заголовки занимают 56 байт.":"От 0 до 65 527 байт. К данным добавляются 40 байт IPv6 и 8 байт ICMPv6."}
             Check {
                 id:destOpts;objectName:"v6DestOptions";text:"Destination Options  +8 Б"

@@ -128,12 +128,26 @@ ColumnLayout {
         ColumnLayout{
             Layout.fillHeight:true;Layout.preferredWidth:355;spacing:8
             Txt {text:teacher.editing>=0?"Изменить условие":"Новое условие";strong:true}
-            Choice {id:source;Layout.fillWidth:true;model:sim.devices.map(d=>"№ "+d.id+"   ·   "+d.name)}
-            Choice {id:checkType;Layout.fillWidth:true;model:teacher.kinds.map(k=>k[1])}
-            Field {id:port;Layout.fillWidth:true;visible:!!teacher.kind[3];placeholderText:(teacher.kind[0]==="vlanGateway"?"Номер VLAN, например ":"Порт, например ")+(teacher.kind[3]||"")}
-            Field {id:value;Layout.fillWidth:true;visible:!!teacher.kind[2];placeholderText:teacher.kind[2]||""}
-            Field {id:label;Layout.fillWidth:true;placeholderText:"Текст шага для ученика"}
-            Memo {id:hint;Layout.fillWidth:true;Layout.preferredHeight:76;placeholderText:"Подсказка к этому шагу"}
+            Choice {id:source;Layout.fillWidth:true;model:sim.devices.map(d=>"№ "+d.id+"   ·   "+d.name);Accessible.name:"Устройство";help:currentText}
+            Choice {id:checkType;Layout.fillWidth:true;model:teacher.kinds.map(k=>k[1]);Accessible.name:"Тип проверки"}
+            GridLayout {
+                Layout.fillWidth:true;columns:2;rowSpacing:8;columnSpacing:10
+                Txt {id:portLabel;visible:port.visible;text:teacher.kind[0]==="vlanGateway"?"VLAN":"Порт";small:true;muted:true}
+                Field {
+                    id:port;Layout.fillWidth:true;visible:!!teacher.kind[3]
+                    placeholderText:"Например "+(teacher.kind[3]||"")
+                    help:portLabel.text+" · "+placeholderText
+                }
+                Txt {visible:value.visible;text:"Значение";small:true;muted:true}
+                Field {
+                    id:value;Layout.fillWidth:true;visible:!!teacher.kind[2]
+                    placeholderText:teacher.kind[2]||"";help:checkType.currentText+" · "+placeholderText
+                }
+                Txt {text:"Шаг";small:true;muted:true}
+                Field {id:label;Layout.fillWidth:true;placeholderText:"Текст шага для ученика"}
+                Txt {text:"Подсказка";small:true;muted:true;Layout.alignment:Qt.AlignTop;Layout.topMargin:10}
+                Memo {id:hint;Layout.fillWidth:true;Layout.preferredHeight:76;placeholderText:"Подсказка к этому шагу"}
+            }
             Btn {text:teacher.editing>=0?"Обновить условие":"Добавить условие";symbol:"plus";outline:true;Layout.fillWidth:true;enabled:source.currentIndex>=0&&(!value.visible||value.text.trim().length>0)&&(!port.visible||port.text.trim().length>0);onClicked:teacher.addRule()}
             Item {Layout.fillHeight:true}
         }

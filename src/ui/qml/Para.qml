@@ -39,6 +39,9 @@ TextEdit {
     FontMetrics {id:metrics;font:copy.font}
     function format(){
         if(!visible||!fragments||!ranges||!textDocument)return
+        // A ListView can detach a delegate's context before its final
+        // callLater runs, even while the text item still has a parent.
+        if(typeof paragraphs==="undefined")return
         if(!length){if(fragments.length)fragments=[];return}
         paragraphs.spacing(textDocument,lineHeight)
         if(!ranges?.length){if(fragments?.length)fragments=[];return}

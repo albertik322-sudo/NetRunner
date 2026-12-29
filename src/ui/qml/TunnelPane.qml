@@ -338,8 +338,8 @@ Column {
             ConfigField {id:src;Layout.fillWidth:true;Layout.preferredWidth:140;label:"Свой внешний IP";placeholder:"192.0.2.11";hint:"Свой порт со стороны провайдера."}
             ConfigField {id:dst;Layout.fillWidth:true;Layout.preferredWidth:140;label:"Внешний IP соседа";placeholder:"198.51.100.11";hint:"Адрес второго конца туннеля. До него нужен обычный маршрут."}
         }
-        RowLayout {
-            width:parent.width
+        GridLayout {
+            width:parent.width;columns:width<322?1:2;rowSpacing:9
             ConfigField {id:lan;Layout.fillWidth:true;Layout.preferredWidth:140;label:pane.numbered?"Свой адрес GRE":"Своя сеть";placeholder:pane.numbered?"10.77.0.1/30":"10.38.1.0/24";hint:pane.numbered?"Этот адрес получит ваш интерфейс Tunnel.":"Адрес внутренней сети и префикс через косую черту."}
             ConfigField {id:remote;Layout.fillWidth:true;Layout.preferredWidth:140;label:pane.numbered?"Адрес соседа GRE":"Удалённая сеть";placeholder:pane.numbered?"10.77.0.2/30":"10.38.2.0/24";hint:pane.numbered?"Адрес второго конца из той же сети. Через него пойдут маршруты к соседу.":"В эту сеть пойдут пакеты через туннель. От неё разрешено принимать ответы."}
         }

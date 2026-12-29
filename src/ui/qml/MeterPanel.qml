@@ -129,9 +129,17 @@ Column {
             }
         }
         }
-        Btn {visible:!meter.graph.airPage;width:parent.width;text:"Настроить "+(meter.sample.name||"");symbol:"sliders-horizontal";outline:true;onClicked:{
-            let id=meter.sample.id;app.cancelTool();app.select(id,"radio")
-        }}
+        Btn {
+            visible:!meter.graph.airPage;width:parent.width;symbol:"sliders-horizontal";outline:true
+            objectName:"Настроить "+(meter.sample.name||"")
+            text:labelFont.elidedText(objectName,Qt.ElideMiddle,Math.max(0,width-48))
+            help:text!==objectName?objectName:""
+            Accessible.name:objectName
+            onClicked:{
+                let id=meter.sample.id;app.cancelTool();app.select(id,"radio")
+            }
+            FontMetrics {id:labelFont;font.family:Theme.family;font.pixelSize:13;font.weight:Font.Medium}
+        }
     }
     Btn {text:"Завершить замер";symbol:"check";width:parent.width;onClicked:app.cancelTool()}
 }

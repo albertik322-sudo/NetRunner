@@ -153,6 +153,31 @@ if(QCoreApplication::arguments().contains("--palette-check")){
             expect(rect.bottom()<=view->height()+1,"readable palette hint at "+QString::number(size.height()));
         }
     }
+    auto compact=QSize(1050,660).expandedTo(expectedMinimum);
+    w->setGeometry(available.x()+(available.width()-compact.width())/2,available.y()+(available.height()-compact.height())/2+12,
+                   compact.width(),compact.height());
+    w->setProperty("fullPanel",true);
+    auto startCable=[&](){
+        w->setProperty("paletteMode",1);
+        QMetaObject::invokeMethod(w,"changeTool",Q_ARG(QVariant,"cable"));settle(125);
+    };
+    startCable();click("Найти устройство на схеме");settle(130);
+    expect(prop("tool")!="cable"&&findItem(w->contentItem(),"deviceSearch")&&
+           w->activeFocusItem()==findItem(w->contentItem(),"deviceSearch"),"open search directly from cable mode");
+    startCable();click("moreEquipment");settle(130);
+    auto list=findItem(w->contentItem(),"paletteArea"),last=findItem(w->contentItem(),"name-iot");
+    expect(prop("tool")!="cable"&&list&&last&&list->boundingRect().contains(last->mapToItem(list,last->boundingRect().center())),
+           "peripherals replace cable tools and scroll into view");
+    QMetaObject::invokeMethod(w,"review",Q_ARG(QVariant,"pc"));settle(190);
+    click("fieldIPv4");
+    for(const auto& name:{"fieldПрефикс","fieldОсновной шлюз","fieldDNS-сервер"}){
+        key(Qt::Key_Tab,"\t");settle(95);
+        expect(focusedInInspector(name),"Tab reveals "+QString(name));
+    }
+    for(const auto& name:{"fieldОсновной шлюз","fieldПрефикс","fieldIPv4"}){
+        key(Qt::Key_Backtab,"",Qt::ShiftModifier);settle(95);
+        expect(focusedInInspector(name),"Shift+Tab reveals "+QString(name));
+    }
     qInfo()<<"palette checks"<<passed<<"failed"<<failed;
     return failed?7:0;
 }

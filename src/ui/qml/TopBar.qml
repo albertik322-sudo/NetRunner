@@ -34,9 +34,13 @@ Item {
                 Row {
                     anchors.centerIn:parent;spacing:5
                     Txt {
-                        text:(sim.dirty?"•  ":"")+sim.title;strong:true;color:"white";elide:Text.ElideRight
+                        id:projectTitle
+                        text:(sim.dirty?"•  ":"")+sim.title;strong:true;color:"white";elide:Text.ElideMiddle
                         anchors.verticalCenter:parent.verticalCenter
                         width:Math.min(implicitWidth,Math.max(1,parent.parent.width-(rename.visible?rename.width+5:0)))
+                        readonly property bool hovered:titleHover.hovered
+                        onHoveredChanged:Theme.explainHover(projectTitle,truncated?text:"")
+                        HoverHandler {id:titleHover;blocking:false}
                     }
                     Btn {id:rename;visible:app.fullPanel;symbol:"pencil-simple";inverse:true;compact:true;help:"Переименовать схему";onClicked:app.openModal("title")}
                 }

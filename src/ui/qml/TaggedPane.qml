@@ -46,7 +46,7 @@ Column {
     RowLayout {
         width:parent.width;spacing:9
         ConfigField {id:tag;label:"Тег VLAN";placeholder:"10";Layout.preferredWidth:89;onValueChanged:if(!pane.advanced)suffix.value=value}
-        Txt {text:(pane.target.name||"")+"."+(suffix.value||"…");mono:true;Layout.fillWidth:true;Layout.alignment:Qt.AlignBottom;bottomPadding:9}
+        Txt {text:(pane.target.name||"")+"."+(suffix.value||"…");mono:true;Layout.fillWidth:true;elide:Text.ElideMiddle;Layout.alignment:Qt.AlignBottom;bottomPadding:9}
         Btn {symbol:"pencil-simple";active:pane.advanced;help:"Выбрать другой номер подынтерфейса";Layout.alignment:Qt.AlignBottom;onClicked:{pane.advanced=!pane.advanced;if(!pane.advanced)suffix.value=tag.value}}
     }
     ConfigField {id:suffix;visible:pane.advanced;label:"Номер подынтерфейса";hint:"Тег определяет VLAN в кадре. Номер помогает найти интерфейс в конфигурации."}
@@ -70,8 +70,8 @@ Column {
             width:parent.width
             Column {
                 Layout.fillWidth:true;spacing:3
-                Txt {text:modelData.name+"   ·   VLAN "+modelData.vlan;strong:true}
-                Txt {text:(modelData.ip?modelData.ip+"/"+modelData.prefix:"Без адреса")+"   ·   "+Theme.port(modelData.state);small:true;muted:true}
+                Txt {width:parent.width;wrapMode:Text.Wrap;text:modelData.name+"   ·   VLAN "+modelData.vlan;strong:true}
+                Txt {width:parent.width;wrapMode:Text.Wrap;text:(modelData.ip?modelData.ip+"/"+modelData.prefix:"Без адреса")+"   ·   "+Theme.port(modelData.state);small:true;muted:true}
             }
             Btn {symbol:"pencil-simple";compact:true;help:"Изменить "+modelData.name;onClicked:{pane.fill(modelData);panel.app.revealInspector()}}
         }

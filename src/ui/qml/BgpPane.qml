@@ -197,16 +197,18 @@ Column {
             Repeater {
                 model:pane.state.peers?.length||0
                 delegate:Column {
+                    id:peerRow
                     required property int index
                     readonly property var modelData:pane.state.peers?.[index]||({})
                     readonly property bool opened:pane.expanded===modelData.address||!!modelData.limitReached||!!modelData.capabilityBlocked
+                    readonly property bool separateAddress:!!modelData.native6||width<330
                     width:parent.width;spacing:4
-                    Txt {visible:!!modelData.native6;text:modelData.address||"";width:parent.width;strong:true;wrapMode:Text.WrapAnywhere}
+                    Txt {visible:peerRow.separateAddress;text:modelData.address||"";width:parent.width;strong:true;wrapMode:Text.WrapAnywhere}
                     RowLayout {
                         width:parent.width
                         Rectangle {width:8;height:8;radius:4;color:modelData.state==="Established"?Theme.green:Theme.amber}
-                        Txt {text:modelData.native6?"AS "+modelData.asn:modelData.address;strong:!modelData.native6;small:!!modelData.native6;Layout.fillWidth:true;elide:Text.ElideRight}
-                        Txt {visible:!modelData.native6;text:"AS "+modelData.asn;small:true}
+                        Txt {text:peerRow.separateAddress?"AS "+modelData.asn:modelData.address;strong:!peerRow.separateAddress;small:peerRow.separateAddress;Layout.fillWidth:true;elide:Text.ElideRight}
+                        Txt {visible:!peerRow.separateAddress;text:"AS "+modelData.asn;small:true}
                         Btn {symbol:parent.parent.opened?"caret-down":"caret-right";compact:true;objectName:"bgpDetails-"+modelData.address;help:"Таймеры, число сообщений и обновление маршрутов";onClicked:pane.expanded=pane.expanded===modelData.address?"":modelData.address}
                         Btn {symbol:"pencil-simple";objectName:"editBgp-"+modelData.address;help:"Изменить номер AS или политику соседа";compact:true;onClicked:{pane.expanded="";pane.peerFields(modelData);Qt.callLater(()=>pane.panel.app.revealGoal(editTitle))}}
                         Btn {symbol:"trash";help:"Удалить соседа и полученные от него пути";compact:true;danger:true;onClicked:if(pane.apply({mode:"neighbor",remove:true,address:modelData.address}))pane.peerFields({})}
@@ -346,14 +348,14 @@ Column {
                     Btn {symbol:"trash";danger:true;compact:true;help:"Отозвать объявление сети у всех соседей";onClicked:pane.apply({mode:"network",ipv6:pane.show6,ip:modelData.ip,prefix:modelData.prefix,remove:true})}
                 }
             }
-            RowLayout {
-                width:parent.width
+            GridLayout {
+                id:networkAddress;width:parent.width;columns:pane.show6&&width<396?1:2;rowSpacing:9
                 ConfigField {
                     id:network;label:"Адрес сети";Layout.fillWidth:true
                     hint:pane.show6?"Например, для 2001:db8:20::1/64 адрес сети будет 2001:db8:20::.":"Первый адрес диапазона. Например, для 10.37.1.1/24 это 10.37.1.0."
                     placeholder:pane.show6?"2001:db8:20::":"10.37.1.0"
                 }
-                ConfigField {id:prefix;label:"Префикс";hint:pane.show6?"Длина сети IPv6 от 0 до 128.":"Число общих старших битов от 0 до 32.";value:"24";Layout.preferredWidth:86}
+                ConfigField {id:prefix;label:"Префикс";hint:pane.show6?"Длина сети IPv6 от 0 до 128.":"Число общих старших битов от 0 до 32.";value:"24";Layout.preferredWidth:86;Layout.fillWidth:networkAddress.columns===1}
             }
             Para {visible:pane.show6&&!pane.state.peers?.some(p=>p.ipv6);small:true;color:Theme.amber;text:"На вкладке «Соседи» включите передачу маршрутов IPv6."}
             Btn {symbol:"plus";primary:true;text:"Объявить сеть";objectName:"applyBgpNetwork";width:parent.width

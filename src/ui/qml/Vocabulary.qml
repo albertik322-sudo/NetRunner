@@ -95,7 +95,7 @@ Item {
     }
     function revealFeedback(){
         if(!practicing||picked<0)return
-        const bottom=feedback.y+feedback.height+12
+        const bottom=page.contentHeight
         if(bottom>page.contentY+page.height)page.contentY=Math.max(0,bottom-page.height)
     }
     function useLink(){
@@ -157,6 +157,7 @@ Item {
                 Keys.onUpPressed:shelf.selectAt(currentIndex-1)
                 Keys.onDownPressed:shelf.selectAt(currentIndex+1)
                 Keys.onReturnPressed:if(shelf.key)shelf.startPractice()
+                Keys.onEnterPressed:if(shelf.key)shelf.startPractice()
                 delegate:AbstractButton {
                     id:entry
                     required property var modelData

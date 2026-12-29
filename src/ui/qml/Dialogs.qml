@@ -293,14 +293,30 @@ Popup {
             property var a:sim.info(app.pendingCable.a||0)
             property var b:sim.info(app.pendingCable.b||0)
             function free(device){return (device.ports||[]).filter(p=>!p.sub&&!p.loopback&&!p.gre&&!p.used&&!p.radio).map(p=>p.name)}
-            Txt {text:(conn.a.name||"")+" → "+(conn.b.name||"");strong:true;elide:Text.ElideRight;width:parent.width}
-            RowLayout{
-                width:parent.width
-                Choice {id:pa;model:conn.free(conn.a);currentIndex:Math.max(0,model.indexOf(app.pendingCable.pa));Layout.fillWidth:true}
+            GridLayout {
+                width:parent.width;columns:3;columnSpacing:8;rowSpacing:5
+                Txt {
+                    objectName:"cableEndA";text:conn.a.name||"";strong:true;wrapMode:Text.Wrap
+                    Layout.fillWidth:true;Layout.preferredWidth:180;Layout.alignment:Qt.AlignBottom
+                }
+                Item {}
+                Txt {
+                    objectName:"cableEndB";text:conn.b.name||"";strong:true;wrapMode:Text.Wrap
+                    Layout.fillWidth:true;Layout.preferredWidth:180;Layout.alignment:Qt.AlignBottom
+                }
+                Choice {
+                    id:pa;objectName:"cablePortA";model:conn.free(conn.a);currentIndex:Math.max(0,model.indexOf(app.pendingCable.pa))
+                    Accessible.name:"Порт устройства "+(conn.a.name||"");Layout.fillWidth:true;Layout.preferredWidth:180
+                }
                 Glyph {symbol:"plugs-connected";ink:Theme.sub}
-                Choice {id:pb;model:conn.free(conn.b);currentIndex:Math.max(0,model.indexOf(app.pendingCable.pb));Layout.fillWidth:true}
+                Choice {
+                    id:pb;objectName:"cablePortB";model:conn.free(conn.b);currentIndex:Math.max(0,model.indexOf(app.pendingCable.pb))
+                    Accessible.name:"Порт устройства "+(conn.b.name||"");Layout.fillWidth:true;Layout.preferredWidth:180
+                }
             }
             readonly property real metres:Theme.planMetres(a,b)
+            readonly property real manualMetres:Number(distance.text.replace(",","."))
+            readonly property bool invalid:distance.visible&&!(manualMetres>=1&&manualMetres<=100)
             RowLayout {
                 width:parent.width
                 Choice {
@@ -308,14 +324,22 @@ Popup {
                     help:"Длина по схеме меняется при переносе устройств. Вручную можно учесть запас кабеля."
                 }
                 Txt {visible:lengthMode.currentIndex===0;text:Theme.distanceLabel(conn.metres);strong:true}
-                Field {visible:lengthMode.currentIndex===1;id:distance;objectName:"connectMetres";text:"5";Layout.preferredWidth:90;help:"Длина медного кабеля в метрах от 1 до 100"}
+                Field {
+                    visible:lengthMode.currentIndex===1;id:distance;objectName:"connectMetres";text:"5";Layout.preferredWidth:100
+                    placeholderText:"12,5";help:"Длина медного кабеля в метрах от 1 до 100"
+                    Accessible.name:"Длина кабеля в метрах";onAccepted:if(submitCable.enabled)submitCable.clicked()
+                }
                 Txt {visible:distance.visible;text:"м"}
             }
-            Para {text:distance.visible?"Эта длина сохранится, даже если передвинуть устройства.":conn.metres>100?"Свыше 100 м связь моделируется без потерь. Для реальной линии нужен промежуточный коммутатор или оптика.":"Показаны свободные порты. Передвиньте устройство, и длина линии изменится."}
-            Btn {sound:"";text:"Подключить";symbol:"plugs";primary:true;enabled:pa.count>0&&pb.count>0;anchors.right:parent.right
+            Para {
+                objectName:conn.invalid?"lengthIssue":""
+                color:conn.invalid?Theme.red:Theme.sub
+                text:conn.invalid?"Введите длину от 1 до 100 м. Например, 12,5.":distance.visible?"Эта длина сохранится, даже если передвинуть устройства.":conn.metres>100?"Свыше 100 м связь моделируется без потерь. Для реальной линии нужен промежуточный коммутатор или оптика.":"Показаны свободные порты. Передвиньте устройство, и длина линии изменится."
+            }
+            Btn {id:submitCable;sound:"";text:"Подключить";symbol:"plugs";primary:true;enabled:pa.count>0&&pb.count>0&&!conn.invalid;anchors.right:parent.right
                 onClicked:{
-                    let n=distance.visible?Number(distance.text.replace(",",".")):5
-                    if(!(n>=1&&n<=100)){app.message("Введите длину от 1 до 100 м.",true);return}
+                    if(!enabled)return
+                    let n=distance.visible?conn.manualMetres:5
                     let id=sim.connectPorts(conn.a.id,pa.currentText,conn.b.id,pb.currentText,app.cableType==="manual"?"auto":app.cableType,n,distance.visible)
                     if(id>0){uiAudio.play("plug");app.cancelTool();app.select(id);app.closeModal();app.board.latch(id)}
                 }
