@@ -12,24 +12,30 @@ RowLayout {
         Layout.fillHeight:true;Layout.preferredWidth:312
         color:Theme.navy;radius:6
         Row{
-            x:21;y:14;spacing:10
-            Image {source:"qrc:/art/runner.svg";width:37;height:37;sourceSize:Qt.size(96,96);anchors.verticalCenter:parent.verticalCenter}
+            id:identity
+            x:14;y:4;spacing:9
+            Image {
+                objectName:"welcomeNetCat";source:"qrc:/art/netcat/main.png"
+                width:114;height:114;sourceSize:Qt.size(512,512)
+                fillMode:Image.PreserveAspectFit;mipmap:true;Accessible.ignored:true
+            }
             Column {
-                spacing:1
-                Txt {text:"NetRunner";font.pixelSize:23;font.weight:Font.Bold;color:"white"}
+                anchors.verticalCenter:parent.verticalCenter;spacing:2
+                Wordmark {objectName:"welcomeWordmark";pixels:22}
                 Txt {objectName:"welcomeAuthor";text:"Разработчик  ·  raskek";color:Theme.trace;small:true}
             }
         }
         Item {
             id:map
             visible:app.demo
-            anchors.left:parent.left;anchors.right:parent.right;height:236;y:64
+            anchors.left:parent.left;anchors.right:parent.right
+            anchors.top:identity.bottom;anchors.bottom:divider.top
             readonly property var nodes:app.board.nodes
             readonly property var hop:app.currentHop
             function point(id){
                 let d=nodes[id]
                 if(!d)return Qt.point(0,0)
-                return Qt.point(40+(width-80)*d.x/732,34+(height-83)*d.y/250)
+                return Qt.point(40+(width-80)*d.x/732,28+(height-78)*d.y/250)
             }
             Repeater {
                 model:map.visible?app.board.wires:[]
@@ -75,12 +81,16 @@ RowLayout {
             }
         }
         Column {
-            visible:!app.demo;anchors.centerIn:parent;width:parent.width-42;spacing:15
+            visible:!intro.app.demo;x:21;width:parent.width-42;spacing:12
+            y:Math.round((identity.y+identity.height+divider.y-height)/2)
             Glyph {symbol:"pulse";ink:"#6de0c8";size:42}
-            Para {text:sim.title;strong:true;color:"white";font.pixelSize:17}
+            Txt {
+                text:sim.title;strong:true;color:"white";font.pixelSize:17;width:parent.width
+                wrapMode:Text.Wrap;maximumLineCount:2;elide:Text.ElideRight;Accessible.name:text
+            }
             Para {text:"Текущая схема останется открытой, пока вы не выберете другую.";color:"#d5e7ee"}
         }
-        Rectangle {x:20;width:parent.width-40;height:1;color:"#45616e";y:parent.height-78}
+        Rectangle {id:divider;x:20;width:parent.width-40;height:1;color:"#45616e";y:parent.height-78}
         Column{
             x:21;anchors.bottom:parent.bottom;anchors.bottomMargin:19;spacing:5
             Txt {text:app.demo?"Сеть учебного центра":"Текущая схема";color:"#ddf2f5";strong:true;font.pixelSize:14}

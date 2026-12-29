@@ -240,6 +240,36 @@ Item {
                 x:-(Theme.motion?cat.frame:0)*cat.width
                 y:-cat.spriteRow*cat.height
             }
+            // Reflect the live arrow itself. The queue, frozen hops and the
+            // lingering wire highlight have no position for NetCat to follow.
+            Item {
+                id:lens
+                readonly property bool open:cat.pose==="sit"&&(cat.frame<3||cat.frame>5)
+                readonly property var flight:cat.visible&&open&&Theme.motion&&!cat.interested&&!grab.pressed&&
+                    cat.app.isPlaying&&cat.graph.flights.length?cat.graph.flights[0]:null
+                // Native right lens centre in the 128 × 112 sitting frames
+                // (tools/art/netcat.h, sit and head). Keep the original blink.
+                transformOrigin:Item.TopLeft;scale:cat.width/128
+                x:scale*(72+(cat.frame===2?1:cat.frame===8?-1:0))
+                y:scale*(37+(cat.frame===2?-1:cat.frame>=8&&cat.frame<=10?1:0))
+                readonly property real dx:flight?flight.x-cat.x-x:0
+                readonly property real dy:flight?flight.y-cat.y-y:0
+                readonly property real distance:Math.hypot(dx,dy)
+                readonly property color reflection:flight?Qt.lighter(flight.ink,Theme.dark?1:1.7):Theme.trace
+                visible:!!flight&&flight.visible&&!flight.sticky&&distance<cat.width*1.35&&
+                    flight.x>=0&&flight.x<cat.graph.width&&flight.y>=0&&flight.y<cat.graph.height
+                opacity:visible?Math.min(1,(1.35-distance/cat.width)*1.8)*(Theme.dark ? .86:1):0
+                Rectangle {x:10;y:0;width:3;height:2;color:lens.reflection}
+                Item {
+                    objectName:"packetGlint"
+                    x:Math.round(3*lens.dx/Math.max(24,lens.distance))
+                    y:Math.round(2*lens.dy/Math.max(24,lens.distance))
+                    Rectangle {x:-3;width:7;height:1;color:"#ffb1ea"}
+                    Rectangle {y:-3;width:1;height:7;color:"#ffb1ea"}
+                    Rectangle {x:-1;y:-1;width:3;height:3;color:lens.reflection}
+                    Rectangle {width:1;height:1;color:"white"}
+                }
+            }
         }
     }
     // Transparent corners and gaps between paws belong to the canvas.

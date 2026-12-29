@@ -6,6 +6,7 @@ Item {
     required property var app
     property alias findButton:findIt
     property bool menuOpen:fileMenu.opened
+    function saved(){wordmark.confirmWrite()}
     height:108
     Rectangle {
         id:header
@@ -14,13 +15,20 @@ Item {
             objectName:"titleControls"
             anchors.fill:parent;anchors.leftMargin:16;anchors.rightMargin:14;spacing:6
             Row {spacing:8;Layout.rightMargin:12
-                Image {source:"qrc:/art/runner.svg";width:34;height:34;sourceSize:Qt.size(96,96);anchors.verticalCenter:parent.verticalCenter}
-                Txt {text:"NetRunner";objectName:"runnerWordmark";font.pixelSize:21;font.weight:Font.Bold;color:"white";anchors.verticalCenter:parent.verticalCenter}
+                Image {
+                    objectName:"runnerLogo";source:"qrc:/art/netcat/compact.png"
+                    width:34;height:34;sourceSize:Qt.size(96,96);anchors.verticalCenter:parent.verticalCenter
+                    fillMode:Image.PreserveAspectFit;mipmap:true;Accessible.ignored:true
+                }
+                Wordmark {
+                    id:wordmark;objectName:"runnerWordmark"
+                    pixels:top.app.viewWidth<1150?19:21;anchors.verticalCenter:parent.verticalCenter
+                }
             }
             Rectangle {implicitWidth:1;implicitHeight:24;color:"#42515c";Layout.rightMargin:6}
             Btn {id:fileBtn;text:"Файл";symbol:"caret-down";inverse:true;onClicked:fileMenu.open()}
-            Btn {visible:app.fullPanel;symbol:"folder-open";inverse:true;help:"Открыть схему  ·  Ctrl+O";onClicked:app.openFile()}
-            Btn {visible:app.fullPanel||sim.dirty;symbol:"floppy-disk";inverse:true;help:"Сохранить  ·  Ctrl+S";onClicked:app.save()}
+            Btn {helpArt:"open";visible:app.fullPanel;symbol:"folder-open";inverse:true;help:"Открыть схему  ·  Ctrl+O";onClicked:app.openFile()}
+            Btn {helpArt:"save";visible:app.fullPanel||sim.dirty;symbol:"floppy-disk";inverse:true;help:"Сохранить  ·  Ctrl+S";onClicked:app.save()}
             Item {
                 Layout.fillWidth:true;Layout.minimumWidth:54;implicitHeight:32;Layout.preferredWidth:180
                 Row {
@@ -33,10 +41,10 @@ Item {
                     Btn {id:rename;visible:app.fullPanel;symbol:"pencil-simple";inverse:true;compact:true;help:"Переименовать схему";onClicked:app.openModal("title")}
                 }
             }
-            Btn {symbol:"graduation-cap";text:"Практикум";inverse:true;onClicked:app.openModal("library");help:"Примеры и лабораторные работы"}
+            Btn {helpArt:"practice";symbol:"graduation-cap";text:"Практикум";inverse:true;onClicked:app.openModal("library");help:"Примеры и лабораторные работы"}
             Btn {symbol:"book-open";text:"База знаний";objectName:"openKnowledge";inverse:true;help:"Теория, задания и руководство  ·  F1";onClicked:app.openDictionary()}
             Btn {
-                objectName:"reportProblem";symbol:"bug";inverse:true
+                objectName:"reportProblem";symbol:"bug";inverse:true;helpArt:"report"
                 text:app.viewWidth>=(app.fullPanel?1230:1100)?"Сообщить о проблеме":app.fullPanel?"":"Сообщить"
                 help:"Сообщить о проблеме  ·  Ctrl+F12\nОпишите, что произошло, и проверьте данные перед отправкой."
                 Accessible.name:"Сообщить о проблеме"
@@ -49,7 +57,7 @@ Item {
                 iconInk:"#ffac8f";help:"Доступна версия "+updater.version+". Посмотреть изменения"
                 onClicked:app.showUpdates()
             }
-            Btn {symbol:"gear";inverse:true;help:"Параметры редактора";onClicked:app.openModal("settings")}
+            Btn {helpArt:"settings";symbol:"gear";inverse:true;help:"Параметры редактора";onClicked:app.openModal("settings")}
         }
     }
     Popup {
@@ -91,16 +99,16 @@ Item {
             Divider {}
             Btn {symbol:"cursor";text:app.viewWidth<1350&&app.fullPanel?"":"Выбор";active:app.tool==="select";onClicked:app.changeTool("select");help:app.board.leftPan?"Выбор  ·  Esc\nПотяните за пустое место левой кнопкой, чтобы сдвинуть схему. Для рамки зажмите колёсико или удерживайте Shift с левой кнопкой.":"Выбор  ·  Esc\nПотяните левой кнопкой, чтобы выделить рамкой. Зажмите колёсико для сдвига схемы."}
             Btn {visible:app.fullPanel||app.tool==="hand";symbol:"hand-palm";active:app.tool==="hand";onClicked:app.changeTool("hand");help:"Перемещать холст. Также доступно средней кнопкой мыши."}
-            Btn {symbol:"plugs-connected";objectName:"Кабель";text:app.viewWidth<1170&&app.fullPanel?"":"Кабель";active:app.tool==="cable";onClicked:app.changeTool(active?"select":"cable");help:"Щёлкните по двум устройствам  ·  C"}
-            Btn {symbol:"envelope-simple";text:app.viewWidth<1120&&app.fullPanel?"":"Ping";objectName:"probeTool";active:app.tool==="probe";onClicked:app.startProbeTool();help:"Проверить связь  ·  P\nСначала выберите отправителя, затем получателя. В ответ придёт ICMP."}
+            Btn {helpArt:"cable";symbol:"plugs-connected";objectName:"Кабель";text:app.viewWidth<1170&&app.fullPanel?"":"Кабель";active:app.tool==="cable";onClicked:app.changeTool(active?"select":"cable");help:"Подключить кабель  ·  C\nВыберите два устройства или нажмите прямо на свободные разъёмы."}
+            Btn {helpArt:"ping";symbol:"envelope-simple";text:app.viewWidth<1120&&app.fullPanel?"":"Ping";objectName:"probeTool";active:app.tool==="probe";onClicked:app.startProbeTool();help:"Проверить связь  ·  P\nСначала выберите отправителя, затем получателя. При доступном узле и разрешённом ICMP вы увидите ответ."}
             Btn {visible:app.fullPanel||app.tool==="note";symbol:"note-pencil";text:app.viewWidth<1460?"":"Заметка";active:app.tool==="note";onClicked:app.changeTool("note");help:"Нажмите в свободном месте схемы, чтобы добавить подпись"}
             Btn {visible:app.fullPanel||app.tool==="group";symbol:"rectangle";active:app.tool==="group";onClicked:app.changeTool("group");help:"Обозначить область сети. Растяните рамку на холсте."}
             Divider {}
-            Btn {id:findIt;objectName:"actionFinder";symbol:"magnifying-glass";text:app.viewWidth>=(app.fullPanel?1320:1180)?"Действия":"";help:"Поиск действий  ·  Ctrl+K\nНайти настройку, добавить заметку или выделить область.";onClicked:app.tools()}
+            Btn {helpArt:"hint";id:findIt;objectName:"actionFinder";symbol:"magnifying-glass";text:app.viewWidth>=(app.fullPanel?1320:1180)?"Действия":"";help:"Поиск действий  ·  Ctrl+K\nНайти настройку, добавить заметку или выделить область.";onClicked:app.tools()}
             Btn {visible:app.fullPanel||sim.undoAvailable;symbol:"arrow-counter-clockwise";enabled:sim.undoAvailable;help:"Отменить изменение  ·  Ctrl+Z";onClicked:sim.undo(false)}
             Btn {visible:app.fullPanel||sim.redoAvailable;symbol:"arrow-clockwise";enabled:sim.redoAvailable;help:"Повторить изменение  ·  Ctrl+Y";onClicked:sim.undo(true)}
             Btn {visible:app.fullPanel;symbol:"copy";enabled:app.selection.length>0&&app.pane!=="wire";help:"Дублировать выделение  ·  Ctrl+D";onClicked:app.copy()}
-            Btn {visible:app.fullPanel||app.selection.length>0;symbol:"trash";enabled:app.selection.length>0;help:"Удалить выбранное  ·  Delete";sound:"";onClicked:app.remove()}
+            Btn {helpArt:"delete";visible:app.fullPanel||app.selection.length>0;symbol:"trash";enabled:app.selection.length>0;help:"Удалить выбранное  ·  Delete";sound:"";onClicked:app.remove()}
             Item {Layout.fillWidth:true}
             Btn {
                 id:assist;objectName:"suggest";symbol:"wrench";text:app.fullPanel?app.viewWidth>=1610?"Автодонастройка":"":app.viewWidth>=1320?"Автонастройка":""
@@ -115,7 +123,7 @@ Item {
                 TabStrip {
                     id:switches;objectName:"modeTabs";spacing:0;anchors.centerIn:parent
                     Btn {text:"Реальное время";symbol:"pulse";active:!app.simulation;Layout.preferredHeight:32;onClicked:app.beginSimulation(false);help:"Наблюдайте за сетью, пока время идёт непрерывно."}
-                    Btn {text:"Симуляция";symbol:"steps";active:app.simulation;Layout.preferredHeight:32;onClicked:app.beginSimulation(true);help:"Остановить время и открыть журнал пакетов"}
+                    Btn {helpArt:"packet";text:"Симуляция";symbol:"steps";active:app.simulation;Layout.preferredHeight:32;onClicked:app.beginSimulation(true);help:"Остановить время и открыть журнал пакетов"}
                 }
             }
             Btn {

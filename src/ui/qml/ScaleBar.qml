@@ -17,11 +17,11 @@ Btn {
     onClicked:if(graph.rangeOrigin)graph.showDistances=!graph.showDistances
     Txt {
         anchors.horizontalCenter:parent.horizontalCenter
-        y:bar.down?2:1;height:14
+        y:bar.down?1:0
         text:bar.caption;color:bar.fg;small:true;strong:true
     }
     Item {
-        x:Math.round((parent.width-width)/2);y:bar.down?17:16
+        x:Math.round((parent.width-width)/2);y:bar.down?16:15
         width:bar.span+6+totalText.implicitWidth;height:13
         Rectangle {y:9;width:bar.span+1;height:1;color:bar.fg}
         Repeater {
@@ -32,6 +32,6 @@ Btn {
                 width:1;height:index===0||index===bar.cells?7:4;color:bar.fg
             }
         }
-        Txt {id:totalText;x:bar.span+6;height:13;font.pixelSize:11;strong:true;text:bar.total;color:bar.fg}
+        Txt {id:totalText;x:bar.span+6;font.pixelSize:11;strong:true;text:bar.total;color:bar.fg}
     }
 }

@@ -15,6 +15,9 @@ Rectangle {
     }
     readonly property var socket:(record.ports||[]).find(p=>p.name===port)||({})
     readonly property var line:graph.byWire[graph.linkIds[device+"-"+port]]||({})
+    readonly property bool atStart:line.a===device&&line.pa===port
+    readonly property string peerName:graph.nodes[atStart?line.b:line.a]?.name||socket.peer||""
+    readonly property string peerPort:(atStart?line.pb:line.pa)||""
     readonly property bool free:!!socket.name&&!socket.used
     readonly property bool wifi:!!socket.radio
     readonly property bool up:socket.state==="forwarding"
@@ -56,13 +59,23 @@ Rectangle {
     Column {
         id:body
         x:14;y:12;width:parent.width-28;spacing:6
-        RowLayout{
+        RowLayout {
             width:parent.width
-            Txt {text:(tip.record.name||"")+"  ·  "+tip.port;strong:true;color:"white";Layout.fillWidth:true;elide:Text.ElideRight}
-            Rectangle {width:8;height:8;radius:4;color:tip.lamp}
-            Txt {text:tip.condition;small:true;strong:true;color:tip.lamp}
+            Txt {text:tip.record.name||"";strong:true;color:"white";Layout.fillWidth:true;elide:Text.ElideMiddle}
+            Txt {objectName:"tipLocalPort";text:tip.port;strong:true;mono:true;color:"white";Layout.minimumWidth:implicitWidth}
         }
-        Txt {text:(tip.socket.peer?"→  "+tip.socket.peer+"    ":"")+(tip.line.speed||tip.socket.speed||0)+" Мбит/с";font.pixelSize:13;color:"#dce8f3";width:parent.width;elide:Text.ElideRight}
+        RowLayout {
+            width:parent.width;visible:!!tip.peerName
+            Txt {text:"↳";color:"#72e7ec"}
+            Txt {text:tip.peerName;color:"#dce8f3";font.pixelSize:13;Layout.fillWidth:true;elide:Text.ElideMiddle}
+            Txt {objectName:"tipPeerPort";text:tip.peerPort;mono:true;color:"#dce8f3";Layout.minimumWidth:implicitWidth}
+        }
+        RowLayout {
+            width:parent.width
+            Rectangle {width:8;height:8;radius:4;color:tip.lamp}
+            Txt {text:tip.condition;small:true;strong:true;color:tip.lamp;Layout.fillWidth:true;elide:Text.ElideRight}
+            Txt {text:(tip.line.speed||tip.socket.speed||0)+" Мбит/с";small:true;color:"#dce8f3"}
+        }
         Para {text:tip.why();color:"#ebf3fa";font.pixelSize:13}
         Txt {visible:!tip.free;text:"RX  "+(tip.socket.rx||0)+"     TX  "+(tip.socket.tx||0)+"   кадров";small:true;mono:true;color:"#bcd1df"}
         Txt {text:graph.cabling?"Выберите свободный порт":"Щелчок открывает настройки";small:true;color:"#a9c5d6"}

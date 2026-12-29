@@ -121,10 +121,19 @@ Column {
         color:app.study.feedback?.ok?Theme.green:app.study.feedback?.waiting?Theme.sub:Theme.amber
     }
     Btn {
+        id:repair
         objectName:"dhcpFix";width:parent.width;compact:true;outline:true;symbol:"arrow-up-right"
         visible:panel.guided&&!!app.study.feedback?.button
         text:app.study.feedback?.button||""
+        onVisibleChanged:if(visible)showRepair.restart()
+        onYChanged:if(visible)showRepair.restart()
         onClicked:app.study.fixDhcp()
+    }
+    // Let the explanation wrap and the inspector settle before revealing its action.
+    Timer {
+        id:showRepair
+        interval:40
+        onTriggered:if(repair.visible&&panel.guided)panel.app.revealGoal(repair)
     }
     Component {id:monitor;MonitorPane {panel:deviceSelector.owner}}
     Component {id:ipv6;Ipv6Pane {panel:deviceSelector.owner}}

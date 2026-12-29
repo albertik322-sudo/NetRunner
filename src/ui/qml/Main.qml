@@ -9,7 +9,7 @@ ApplicationWindow {
     visible: false
     flags:Qt.Window|Qt.WindowTitleHint|Qt.WindowSystemMenuHint|Qt.WindowMinimizeButtonHint|Qt.WindowMaximizeButtonHint|Qt.WindowCloseButtonHint
     width: 1500; height: 900
-    title: (sim.dirty?"* ":"")+sim.title+" · NetRunner"
+    title: (sim.dirty?"* ":"")+sim.title+" · "+Application.displayName
     color: Theme.desk; font.family: Theme.family
     palette.text: Theme.ink;palette.windowText:Theme.ink;palette.buttonText:Theme.ink
     palette.base: Theme.paper;palette.window:Theme.paper;palette.button:Theme.desk
@@ -324,6 +324,7 @@ ApplicationWindow {
     property string dragKind: ""
     property bool moving: false
     property point dragPoint
+    property int dragModifiers:0
     property int packet: 0
     property int filterWire: 0
     property string protocol: ""
@@ -400,7 +401,7 @@ ApplicationWindow {
     function writeProject(thenContinue){
         let kind=thenContinue?"before":"project"
         if(!sim.path){saveAs(kind);return}
-        if(sim.save("")){if(thenContinue)proceed();return}
+        if(sim.save("")){top.saved();if(thenContinue)proceed();return}
         if(sim.fileConflict()){fileAction=kind;openModal("conflict");return}
         if(thenContinue)action=null
     }
@@ -479,6 +480,7 @@ ApplicationWindow {
             stage.demonstrateRoom(id,data)
             return
         }
+        if(stage.abortDeviceDrag())return
         if(stage.relief)stage.relief=false
         if(kind==="plan"){openPlanner();return}
         if(kind==="diagnose"){diagnose();return}
@@ -610,16 +612,17 @@ ApplicationWindow {
             if(sourceId===id){sourceId=0;return}
             if(cableType==="auto"){
                 let wire=sim.connectPorts(sourceId,sourcePort,id,anchorPort,"auto")
-                if(wire>0){uiAudio.play("plug");cancelTool();select(wire);message("Кабель подключён")}
+                if(wire>0){uiAudio.play("plug");cancelTool();select(wire);stage.latch(wire);message("Кабель подключён")}
             } else {pendingCable={a:sourceId,b:id,pa:sourcePort,pb:anchorPort};openModal("connect")}
             return
         }
         if(modifiers&(Qt.ControlModifier|Qt.ShiftModifier))selectMany(selection.includes(id)?selection.filter(x=>x!==id):selection.concat(id))
         else select(id,"config",anchorPort)
     }
-    function put(type,x,y){
+    function put(type,x,y,modifiers=0){
         let guiding=study.starting&&study.open&&study.step.action==="place"&&tool===type&&study.step.extra===type
-        let id=sim.add(type,stage.align(x),stage.align(y))
+        const spot=stage.placement(x,y,modifiers)
+        let id=sim.add(type,spot.x,spot.y)
         if(id<=0)return
         uiAudio.play("place");cancelTool()
         if(guiding)clearPick()
@@ -768,6 +771,7 @@ ApplicationWindow {
             else if(win.fileAction==="shown")sim.exportShown(selectedFile)
             else if(win.fileAction==="pcap"||win.fileAction==="txt")sim.exportFile(selectedFile,win.fileAction==="txt"?win.selected:0,win.filterWire)
             else if(sim.save(selectedFile)){
+                top.saved()
                 if(win.fileAction==="before")win.proceed()
             }else if(sim.fileConflict())win.openModal("conflict")
             else if(win.fileAction==="before")win.action=null
@@ -885,7 +889,7 @@ ApplicationWindow {
             }
         }
         Item {
-            visible:win.moving;z:11;x:win.dragPoint.x-32;y:win.dragPoint.y-30;width:64;height:60
+            visible:win.moving&&!stage.previewing;z:11;x:win.dragPoint.x-32;y:win.dragPoint.y-30;width:64;height:60
             Rectangle {anchors.fill:parent;radius:7;color:Theme.paper;border.width:2;border.color:Theme.accent}
             DeviceMark {anchors.centerIn:parent;kind:win.dragKind;size:51}
         }

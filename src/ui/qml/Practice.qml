@@ -56,7 +56,7 @@ ColumnLayout {
             RowLayout{
                 Layout.fillWidth:true;spacing:6
                 Txt {text:"Пройдено  "+catalog.done+" из "+catalog.total;strong:true;font.pixelSize:15;Layout.fillWidth:true}
-                Glyph {symbol:"star-fill";ink:Theme.dark?"#ffc669":"#ae6206";size:19}
+                AwardStar {objectName:"catalogStar";size:19}
                 Txt {text:catalog.stars+" / "+3*catalog.total;strong:true;mono:true}
             }
             Rectangle {

@@ -1,3 +1,4 @@
+pragma ComponentBehavior: Bound
 import QtQuick
 Item {
     id:casework
@@ -55,10 +56,14 @@ Item {
             id:socket
             required property int index
             readonly property string name:casework.ports[index]||""
-            readonly property string stateName:graph.portStates[casework.uid+"-"+name]||""
+            readonly property string stateName:casework.graph.portStates[casework.uid+"-"+name]||""
             readonly property bool active:name===casework.hoveredPort&&casework.over
             readonly property bool lit:stateName!==""
-            readonly property bool touched:graph.active.wire>0&&graph.linkIds[casework.uid+"-"+name]===graph.active.wire
+            readonly property int link:casework.graph.linkIds[casework.uid+"-"+name]||0
+            readonly property bool traced:!!link&&casework.graph.inspectedWire===link
+            readonly property bool touched:!!link&&Theme.motion&&
+                ((casework.graph.txDevice===casework.uid&&casework.graph.txWire===link)||
+                 (casework.graph.rxDevice===casework.uid&&casework.graph.rxWire===link))
             readonly property color lamp:!lit?(casework.radio?"#f2ae4e":casework.rack?"#667b8b":Theme.dark?"#495d6e":"#b9c7d0"):
                 stateName==="forwarding"?(casework.rack||casework.server?"#55f2ad":"#079466"):stateName==="down"||stateName==="disabled"?"#ff735d":"#ffc255"
             x:casework.xStart+(index%casework.columns)*casework.step
@@ -81,7 +86,12 @@ Item {
                 border.width:casework.rack?0:1
                 border.color:casework.server?"#213344":Theme.dark?"#13202d":"#ffffff"
             }
-            Rectangle {anchors.fill:parent;visible:socket.active;radius:2;color:"transparent";border.width:1.5;border.color:casework.rack||casework.server?"white":Theme.accent}
+            Rectangle {
+                anchors.fill:parent;visible:socket.active||socket.traced
+                radius:2;color:"transparent";border.width:1.5
+                border.color:socket.traced?(socket.stateName==="down"||socket.stateName==="disabled"?"#ff735d":
+                              casework.rack||casework.server?"#59f2e5":Theme.accent):casework.rack||casework.server?"white":Theme.accent
+            }
         }
     }
     Rectangle {

@@ -40,14 +40,17 @@ QtObject {
     readonly property color action: "#006e70"
     readonly property color beacon: "#d7fc55"
     readonly property color trace: "#42f4dc"
+    readonly property color starFill: dark ? "#54eaff" : "#f72783"
+    readonly property color starOutline: dark ? "#ff58a6" : "#0085bc"
     readonly property color tint: dark ? "#153f46" : "#dbf6f2"
     readonly property color green: dark ? "#63dfba" : "#08765e"
     readonly property color success: dark ? "#153d37" : "#e1f4ec"
     readonly property color red: dark ? "#ff968c" : "#b92924"
     readonly property color amber: dark ? "#ffce77" : "#935800"
     readonly property color navy: "#101a30"
-    readonly property string mono: Qt.platform.os==="windows"?"Consolas":"DejaVu Sans Mono"
-    readonly property string family: "Golos Text"
+    readonly property string mono: "JetBrains Mono"
+    readonly property string family: "Manrope"
+    readonly property string logoFamily: "Exo 2"
     readonly property var labels: ({"ap":"Точка доступа","pc":"Компьютер","server":"Сервер","router":"Маршрутизатор","switch":"Коммутатор","laptop":"Ноутбук","printer":"Принтер","camera":"IP-камера","phone":"IP-телефон","iot":"Датчик IoT","firewall":"Межсетевой экран"})
     readonly property var icons: ({"ap":"broadcast","pc":"desktop","server":"hard-drives","router":"arrows-out-cardinal","switch":"arrows-left-right","laptop":"laptop","printer":"printer","camera":"security-camera","phone":"phone-call","iot":"cpu","firewall":"shield-check"})
     function duration(seconds){

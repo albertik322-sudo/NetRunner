@@ -8,7 +8,7 @@ Popup {
     padding:0;modal:true;focus:true
     closePolicy:kind==="updates"&&["downloading","installing"].includes(updater.state)?Popup.NoAutoClose:Popup.CloseOnEscape
     property string kind:app.modal
-    property var titles:({"updates":updater.state==="downloading"?"Загружаем обновление":updater.state==="error"?"Обновление отложено":updater.available?"Доступна новая версия":"Обновления NetRunner","exchange":"Обмен на схеме","subnet":sim.practiceId===30?"Размер сети":"Граница подсети","letter":"Как компьютер находит соседа","arp":"Как работает ARP","gallery":"Готовые сети","welcome":"Знакомство с NetRunner","library":"Практикум","teacher":"Редактор заданий","connect":"Соединить устройства","title":"Название схемы","name":"Имя устройства","conflict":"Файл изменился на диске","confirm":"Сохранить изменения?","recovery":"Найдена резервная копия","packet":"Разбор кадра","config":"Конфигурация устройства","batch":"Выполнить команды","calc":"Расчёт подсети","note":app.pendingNote.w?"Область сети":"Заметка","settings":"Настройки редактора"})
+    property var titles:({"updates":updater.state==="downloading"?"Загружаем обновление":updater.state==="error"?"Обновление отложено":updater.available?"Доступна новая версия":"Обновления "+Application.displayName,"exchange":"Обмен на схеме","subnet":sim.practiceId===30?"Размер сети":"Граница подсети","letter":"Как компьютер находит соседа","arp":"Как работает ARP","gallery":"Готовые сети","welcome":"Знакомство с "+Application.displayName,"library":"Практикум","teacher":"Редактор заданий","connect":"Соединить устройства","title":"Название схемы","name":"Имя устройства","conflict":"Файл изменился на диске","confirm":"Сохранить изменения?","recovery":"Найдена резервная копия","packet":"Разбор кадра","config":"Конфигурация устройства","batch":"Выполнить команды","calc":"Расчёт подсети","note":app.pendingNote.w?"Область сети":"Заметка","settings":"Настройки редактора"})
     property var story:kind==="letter"?body.item:null
     property var walker:kind==="arp"?body.item:null
     property var practice:kind==="library"?body.item:null
@@ -39,6 +39,12 @@ Popup {
         objectName:"dialogBody"
         RowLayout{
             anchors.left:parent.left;anchors.right:parent.right;anchors.margins:sheet.kind==="success"?10:22;height:sheet.kind==="success"?48:60;z:2
+            Image {
+                objectName:"studyCat";visible:sheet.kind==="library"
+                Layout.preferredWidth:44;Layout.preferredHeight:44;Layout.rightMargin:4
+                source:visible?"qrc:/art/netcat/study.png":""
+                fillMode:Image.PreserveAspectFit;mipmap:true;Accessible.ignored:true
+            }
             Txt {font.pixelSize:20;font.weight:Font.Bold;text:sheet.titles[sheet.kind]||"";Layout.fillWidth:true}
             Btn {
                 symbol:"bug";objectName:"reportInDialog";help:"Сообщить о проблеме в этом окне  ·  Ctrl+F12"
@@ -208,12 +214,16 @@ Popup {
                 Check {text:"Показывать сетку";checked:app.board.grid;onClicked:{app.board.grid=checked;app.remember()}}
                 Check {
                     objectName:"showNetCat";text:"NetCat на схеме";checked:app.showCat
-                    help:"Нажмите на кота, чтобы поиграть, или перенесите его мышью. При разборе пакетов и измерении Wi-Fi он прячется."
+                    help:"Перенесите кота мышью или нажмите, чтобы поиграть. При отключении кот исчезнет со схемы, из подсказок и пустого журнала."
                     onClicked:app.setCat(checked)
                 }
                 Item {Layout.fillWidth:true}
             }
-            Check {text:"Привязывать устройства к сетке";checked:app.board.snap;onClicked:{app.board.snap=checked;app.remember()}}
+            Check {
+                text:"Привязывать к сетке и соседним устройствам";checked:app.board.snap
+                help:"Тонкие линии помогают выровнять ряд и интервалы. Для точного размещения одного устройства удерживайте Alt."
+                onClicked:{app.board.snap=checked;app.remember()}
+            }
             Check {text:"Анимация пакетов и интерфейса";objectName:"motionToggle";checked:Theme.motion;onClicked:{Theme.motion=checked;app.remember()}}
             Rule {}
             RowLayout {
@@ -259,7 +269,7 @@ Popup {
                 width:parent.width;spacing:4
                 Txt {
                     objectName:"developerCredit";small:true;muted:true;Layout.fillWidth:true;elide:Text.ElideRight
-                    text:"NetRunner "+Qt.application.version+"   ·   "+(incident.deferred||updater.failureStage?"":"Разработчик  ")+"raskek"+
+                    text:Application.displayName+" "+Qt.application.version+"   ·   "+(incident.deferred||updater.failureStage?"":"Разработчик  ")+"raskek"+
                          (incident.deferred||updater.failureStage?"":"   ·   Автосохранение каждые 15 с")
                 }
                 Btn {
@@ -307,7 +317,7 @@ Popup {
                     let n=distance.visible?Number(distance.text.replace(",",".")):5
                     if(!(n>=1&&n<=100)){app.message("Введите длину от 1 до 100 м.",true);return}
                     let id=sim.connectPorts(conn.a.id,pa.currentText,conn.b.id,pb.currentText,app.cableType==="manual"?"auto":app.cableType,n,distance.visible)
-                    if(id>0){uiAudio.play("plug");app.cancelTool();app.select(id);app.closeModal()}
+                    if(id>0){uiAudio.play("plug");app.cancelTool();app.select(id);app.closeModal();app.board.latch(id)}
                 }
             }
         }

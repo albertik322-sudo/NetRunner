@@ -10,6 +10,9 @@
 #include <QMouseEvent>
 #include <QScreen>
 #include <QGuiApplication>
+#include <QIcon>
+#include <QFontInfo>
+#include <QFontMetricsF>
 #include <QJSValue>
 #include "Bridge.h"
 #include <QQmlEngine>
@@ -369,6 +372,17 @@ int runInteractions(QQuickWindow* w,Bridge* b){
     }
     if(QCoreApplication::arguments().contains("--stars-check")){
         auto item=[&](QString label){return findItem(w->contentItem(),label);};
+        auto artReady=[&](QString label){
+            auto image=item(label);
+            return image&&image->property("status").toInt()==1&&!image->property("sourceSize").toSize().isEmpty();
+        };
+        auto picture=[&](const QString& label){
+            if(!QCoreApplication::arguments().contains("--stars-images"))return;
+            if(w->screen()!=startingScreen||!startingScreen->availableGeometry().contains(w->geometry())){++failed;return;}
+            settle(175);
+            QDir().mkpath(".work/netcat");
+            expect(w->grabWindow().save(".work/netcat/"+label+".png"),"capture "+label);
+        };
         auto meter=w->property("learning").value<QObject*>();
         auto count=[&](){return meter?meter->property("done").toInt():-1;};
         auto fill=[&](){return meter?meter->property("fill").toDouble():-1.;};
@@ -378,13 +392,52 @@ int runInteractions(QQuickWindow* w,Bridge* b){
         auto waitFor=[&](auto condition){for(int i=0;i<65&&!condition();++i)settle(30);return condition();};
         auto host=[&](int id,QString ip){return b->configure(id,{{"op","host"},{"ip",ip},{"prefix",24}});};
         auto drawn=[&](QString label){auto mark=item(label);return mark?mark->property("drawn").toDouble():-1.;};
+        // Read the result after compositing. A coloured outline alone must
+        // never count as a filled star, even at smaller UI scales.
+        auto awardColours=[&](const QString& name,bool night=false,bool half=false){
+            auto mark=item(name);
+            if(!mark||!mark->isVisible()||w->screen()!=startingScreen)return false;
+            const auto view=w->grabWindow();
+            if(view.isNull())return false;
+            const auto bounds=mark->mapRectToScene(mark->boundingRect());
+            const auto device=QTransform::fromScale(view.width()/double(w->width()),view.height()/double(w->height()));
+            const auto rect=device.mapRect(bounds);
+            const auto pixels=rect.toAlignedRect().intersected(view.rect());
+            auto pink=[](QColor c){return c.red()>c.green()+67&&c.blue()>c.green()+33;};
+            auto blue=[](QColor c){return c.blue()>c.red()+62&&c.green()>c.red()+44;};
+            int outline=0;
+            for(int y=pixels.top();y<=pixels.bottom();++y){
+                for(int x=pixels.left();x<=pixels.right();++x){
+                    const auto color=view.pixelColor(x,y);
+                    outline+=night?pink(color):blue(color);
+                }
+            }
+            if(outline<4)return false;
+            // A 1½ rating straddles the middle of the second star. At other
+            // scores test the first filled star, or the single course badge.
+            const auto mid=half?rect.center().x():rect.left()+rect.height()*.5;
+            auto sample=[&](double dx,double dy=0.){
+                const QPoint at(qRound(mid+rect.height()*dx-.5),qRound(rect.center().y()+rect.height()*dy-.5));
+                return pixels.contains(at)?view.pixelColor(at):QColor{};
+            };
+            const QColor left=sample(-.12),right=sample(.12);
+            if(!left.isValid()||!right.isValid()||!(night?blue(left):pink(left)))return false;
+            if(name=="successStars"){
+                // Both points are inside the face, away from the border.
+                const auto upper=sample(0,-.17),lower=sample(0,.14);
+                if(!upper.isValid()||!lower.isValid()||upper.lightness()<=lower.lightness()+7)return false;
+            }
+            return half?(!pink(right)&&!blue(right)):(night?blue(right):pink(right));
+        };
         expect(b->example(2),"two addresses and ping");settle(190);
         expect(meter&&count()==0&&item("earnedStars"),"new attempt has zero stars");
+        expect(!awardColours("earnedStars"),"empty progress has no fill");
         click("coachNext");click("coachNext");settle(150);
         expect(count()==0&&fill()==0,"no stars just for next");
         expect(host(1,"192.168.1.87"),"first alternative address");
         expect(waitFor([&](){return count()==1&&drawn("earnedStars")==1;}),"one real step, one filled star");
         expect(last()=="checkpoint","quiet step sound");
+        expect(awardColours("earnedStars"),"pink and blue ink on first earned star");
         expect(host(2,"192.168.1.88"),"second alternative address");
         expect(waitFor([&](){return count()==2&&drawn("earnedStars")==2;}),"second filled star");
         expect(!flag(b->bestResult(),"complete")&&!b->bestResult().contains("attempts"),"no hidden grade");
@@ -395,6 +448,12 @@ int runInteractions(QQuickWindow* w,Bridge* b){
         expect(prop("modal")=="success"&&item("successNext")&&item("successStay"),"central success actions");
         expect(last()=="solved","completion sound");
         expect(waitFor([&](){return drawn("successStars")==3;}),"complete star sweep");
+        expect(awardColours("successStars"),"pink and blue ink on completion");
+        auto badge=item("successCat"),stars=item("successStars");
+        expect(artReady("successCat")&&stars&&qFuzzyCompare(badge->scale(),1.)&&
+               stars->mapRectToScene(stars->boundingRect()).bottom()<badge->mapRectToScene(badge->boundingRect()).top(),
+               "NetCat settles below the stars without covering them");
+        picture("success");
         expect(num(b->bestResult(),"stars")==3&&num(b->bestResult(),"attempts")==1,"one result");
         auto mainButton=item("successNext"),more=item("successStay");
         if(mainButton&&more){
@@ -409,7 +468,13 @@ int runInteractions(QQuickWindow* w,Bridge* b){
         click("continueAfterTest");expect(b->practiceId()==26,"go to next unfinished after edit");
         expect(b->resumeLesson(2,true)&&b->info(1)["ip"]=="192.168.1.87","preserved best solution");
         b->example(24);settle(150);expect(b->configure(2,{{"op","power"}}),"turn second PC on");
-        expect(waitFor([&](){return fill()==1.5;}),"two stages use halves");
+        expect(waitFor([&](){return fill()==1.5&&drawn("earnedStars")==1.5;}),"two stages use halves");
+        expect(awardColours("earnedStars",false,true),"partial rating in day theme");
+        picture("partial");
+        QMetaObject::invokeMethod(w,"toggleTheme");settle(260);
+        expect(drawn("earnedStars")==1.5&&awardColours("earnedStars",true,true),"partial rating in night theme");
+        picture("partial-dark");
+        QMetaObject::invokeMethod(w,"toggleTheme");settle(180);
         click("Проверить решение");expect(prop("modal")=="success","power lab passed");
         key(Qt::Key_Escape,"");settle(120);expect(prop("modal").isEmpty(),"Escape stays");
         b->example(1);settle(140);
@@ -428,9 +493,16 @@ int runInteractions(QQuickWindow* w,Bridge* b){
         b->example(3);settle(140);
         expect(b->connectPorts(1,"",3,"","auto",5)>0,"draft edit");
         expect(waitFor([&](){return count()==1;}),"draft star");
-        click("coachNext");click("Практикум");click("resumeCourse");
+        click("coachNext");click("Практикум");
+        expect(artReady("studyCat"),"practice header artwork");
+        expect(awardColours("catalogStar"),"course total uses the completion palette");
+        picture("practice");
+        click("resumeCourse");
         expect(fill()==.75&&b->practiceId()==3,"draft retains step");
+        expect(!item("missingLinkCat"),"no premature warning on a draft");
         click("Проверить решение");expect(prop("modal").isEmpty()&&!flag(b->bestResult(),"complete"),"incomplete never opens success");
+        expect(artReady("missingLinkCat")&&item("fixLesson"),"missing cable artwork accompanies the repair action");
+        picture("missing");
         b->example(9);settle(125);
         b->execute(3,"en\nconf t\nip route 0.0.0.0 0.0.0.0 10.0.1.2\nend");
         expect(waitFor([&](){return count()>0&&fill()<3;}),"background partial grading");
@@ -439,11 +511,34 @@ int runInteractions(QQuickWindow* w,Bridge* b){
         b->execute(4,"en\nconf t\nip route 10.0.0.10 255.255.255.255 10.0.1.1\nend");
         expect(waitFor([&](){return fill()==2;}),"paid hint reflected in maximum");
         click("Проверить решение");expect(num(b->bestResult(),"stars")==2&&prop("modal")=="success","two-star finish");
+        QMetaObject::invokeMethod(w,"toggleTheme");settle(290);
+        expect(waitFor([&](){return drawn("successStars")==2;})&&awardColours("successStars",true),"two stars in night theme");
+        picture("success-dark");
+        QMetaObject::invokeMethod(w,"toggleTheme");settle(160);
         click("successStay");
         b->example(24);settle(120);
         QMetaObject::invokeMethod(w,"setSound",Q_ARG(QVariant,false),Q_ARG(QVariant,32));
         auto before=n();b->configure(2,{{"op","power"}});settle(300);click("Проверить решение");
         expect(before==n()&&prop("modal")=="success","mute includes completion");
+        // Supply only the result view with a course summary. Do not edit the learner's records.
+        auto summary=item("lessonSuccess");
+        expect(summary&&artReady("successCat"),"course result view");
+        if(summary){
+            const auto original=summary->property("app");
+            QVariantMap history;
+            for(int id=1;id<b->library().size();++id)history[QString::number(id)]=QVariantMap{{"complete",true}};
+            auto icon=[&](){
+                summary->setProperty("app",QVariantMap{{"track",w->property("track")},{"progress",history},
+                    {"nextLesson",0},{"award",w->property("award")},{"score",100}});
+                return artReady("successCat")?item("successCat")->property("source").toString():QString();
+            };
+            expect(icon()=="qrc:/art/netcat/actions/trophy.png","trophy for an entirely completed course");
+            expect(waitFor([&](){return drawn("successStars")==3;}),"course star sweep complete");
+            picture("trophy");
+            history.remove("1");
+            expect(icon()=="qrc:/art/netcat/success.png","no trophy with an earlier gap even without a next lesson");
+            summary->setProperty("app",original);
+        }
         qInfo()<<"stars checks"<<passed<<"failed"<<failed;
         return failed?7:0;
     }
@@ -1455,6 +1550,10 @@ int runInteractions(QQuickWindow* w,Bridge* b){
         expect(repairButton&&w->contentItem()->contains(repairButton->mapToScene(repairButton->boundingRect().center())),
                "server shortcut fits the window");
         if(!repairButton)return 7;
+        auto repairPane=item("inspectorScroll");
+        expect(repairPane&&repairPane->boundingRect().adjusted(-1,-1,1,1).contains(
+                   repairButton->mapRectToItem(repairPane,repairButton->boundingRect())),
+               "the entire server shortcut fits the visible inspector after DHCP feedback wraps");
         click("dhcpFix");
         expect(prop("selected")=="3"&&prop("section")=="config"&&action("fillExample"),
                "open IPv4 on the serving adapter");

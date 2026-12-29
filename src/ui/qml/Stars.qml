@@ -8,7 +8,6 @@ Row {
     property bool animate:false
     property bool celebrate:false
     property string description:"Три звезды за полное решение. Бесплатные подсказки на оценку не влияют. Одна платная оставляет две звезды, несколько — одну."
-    readonly property color gold:Theme.dark?"#ffca73":"#cb770b"
     readonly property real bounded:Math.max(0,Math.min(3,value))
     property real drawn:0
     property bool ready:false
@@ -31,18 +30,12 @@ Row {
     Connections {target:Theme;function onMotionChanged(){if(!Theme.motion)rating.update()}}
     Repeater {
         model:3
-        delegate:Item {
+        delegate:AwardStar {
             id:star
             required property int index
-            readonly property real part:Math.max(0,Math.min(1,rating.drawn-index))
-            width:rating.size;height:rating.size
+            part:Math.max(0,Math.min(1,rating.drawn-index))
+            size:rating.size
             y:rating.celebrate&&index===1?-6:0
-            Glyph {symbol:"star";size:rating.size;ink:star.part>0?rating.gold:Theme.sub}
-            Item {
-                width:rating.size*star.part;height:rating.size
-                clip:true
-                Glyph {symbol:"star-fill";size:rating.size;ink:rating.gold}
-            }
             onPartChanged:if(part===1&&rating.ready&&rating.animate&&Theme.motion&&sweep.running)pulse.restart()
             SequentialAnimation {
                 id:pulse

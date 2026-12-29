@@ -156,6 +156,8 @@ if(QCoreApplication::arguments().contains("--pet-check")){
         clickAt(p);
     }
     expect(!item("netCat")&&!w->property("showCat").toBool(),"dismissed");
+    mouse(center("Кабель"),QEvent::MouseMove,Qt::NoButton);settle(635);
+    expect(item("tipBubble")&&!item("tipNetCat"),"hiding the cat keeps command help as text");
     expect(original==b->snapshot()&&!b->dirty(),"pet does not affect a lesson or document");
     expect(b->example(0),"change network");settle(225);
     expect(!item("netCat"),"still hidden after switching networks");
@@ -164,13 +166,79 @@ if(QCoreApplication::arguments().contains("--pet-check")){
     expect(option&&!option->property("checked").toBool(),"settings match");snap("settings");
     click("showNetCat");click("Закрыть  ·  Esc");settle(290);
     expect(w->property("showCat").toBool(),"enabled again");
+    mouse(center("probeTool"),QEvent::MouseMove,Qt::NoButton);settle(640);
+    auto actionArt=item("tipNetCat");
+    expect(actionArt&&actionArt->property("status").toInt()==1&&
+           actionArt->property("source").toUrl().path().endsWith("/actions/ping.png"),"ping has an illustrated hint");
+    if(auto tip=item("tipBubble")){
+        const auto bounds=tip->mapRectToScene(tip->boundingRect());
+        const auto button=item("probeTool");
+        expect(w->contentItem()->boundingRect().contains(bounds)&&button&&
+               !button->mapRectToScene(button->boundingRect()).intersects(bounds),"illustrated help clears its control");
+    }
+    snap("ping-hint");
+    b->example(-1);settle(150);
     click("Симуляция");settle(200);
     expect(w->property("simulation").toBool()&&!item("netCat"),"no pet in packet analysis");
+    expect(item("timelineNetCat"),"sleeping NetCat in an empty unfiltered journal");snap("quiet-journal");
+    w->setProperty("protocol","ARP");settle(85);
+    expect(!item("timelineNetCat"),"an active protocol filter is not an idle network");
+    w->setProperty("protocol","");settle(85);
+    expect(item("timelineNetCat"),"no filters and no packets");
+    b->add("pc",-125,0);b->add("pc",125,0);b->connectPorts(1,"",2,"","auto");
+    for(int id:{1,2})b->configure(id,{{"op","host"},{"ip","192.0.2."+QString::number(id)},{"prefix",24}});
+    b->probe(1,2);b->advance(20*MS);settle(140);
+    expect(!item("timelineNetCat")&&b->count()>0,"the first network frame replaces the empty journal");
     click("Реальное время");settle(245);
     mouse({15,1},QEvent::MouseMove,Qt::NoButton);
     QMetaObject::invokeMethod(w,"startDemo",Qt::DirectConnection);settle(620);
     snap("network");
     click("themeSwitch");settle(350);snap("night");
+    // Sample one actual arrow from the live queue, between event-loop turns.
+    // Only its visual progress changes here, not the simulated packet timing.
+    expect(b->example(-1)&&b->add("pc",-125,0)==1&&b->add("pc",125,0)==2,"pair for NetCat ping");
+    for(int id:{1,2})expect(b->configure(id,{{"op","host"},{"ip","192.0.2."+QString::number(id)},{"prefix",24}}),"address");
+    expect(b->connectPorts(1,"",2,"","auto")>0,"wire for NetCat ping");settle(280);
+    mouse({15,1},QEvent::MouseMove,Qt::NoButton);
+    QMetaObject::invokeMethod(cat,"start",Qt::DirectConnection,Q_ARG(QVariant,QVariant("sit")));
+    expect(!item("packetGlint")&&b->probe(1,2),"idle implant before ping");b->advance(20*MS);
+    auto packet=item("flight");
+    expect(packet&&num(b->probeStatus(),"received")==1,"actual packet on screen");
+    if(packet){
+        packet->setProperty("progress",.5);
+        cat->setProperty("cx",packet->x()-8*cat->width()/128);
+        cat->setProperty("cy",packet->y()+cat->height()*.76);
+        auto glint=item("packetGlint");
+        expect(glint&&pose()=="sit"&&inside(cat),"passing packet lights the implant");
+        if(glint){
+            packet->setProperty("progress",.15);const auto x0=packet->x(),look=glint->x();
+            packet->setProperty("progress",.85);
+            expect((glint->x()-look)*(packet->x()-x0)>0,"reflection follows the arrow");
+            packet->setProperty("progress",.5);
+            bool aligned=true;
+            for(int frame=0;frame<12;++frame){
+                cat->setProperty("frame",frame);
+                const bool open=frame<3||frame>5;
+                aligned&=glint->isVisible()==open;
+                if(!open)continue;
+                auto lens=glint->parentItem()->mapToItem(cat,QPointF(.5,.5));
+                aligned&=sheet.pixel(frame*128+int(lens.x()*128/cat->width()),int(lens.y()*112/cat->height()))==0xffffb1eau;
+            }
+            expect(aligned,"reflection respects breathing, right implant and blink");
+            cat->setProperty("frame",0);
+            for(const auto& busy:rows.mid(1)){
+                cat->setProperty("pose",busy);
+                expect(!glint->isVisible(),"no reflection while "+busy);
+            }
+            cat->setProperty("pose","sit");
+            auto here=cat->property("cx");cat->setProperty("cx",packet->x()+cat->width()*2);
+            expect(!glint->isVisible(),"distant packet");cat->setProperty("cx",here);
+            b->play(false,1);expect(!glint->isVisible(),"frozen packet");b->play(true,1);
+            expect(glint->isVisible()&&hit(72,37,true)&&hit(13,79,false),"resume without changing click targets");
+            QMetaObject::invokeMethod(board,"clearPackets",Qt::DirectConnection);
+            expect(!glint->isVisible()&&pose()=="sit","clearing traffic removes the reflection");
+        }
+    }
     b->example(2);settle(295);
     expect(inside(item("netCat")),"pet returns on simple topology");snap("study");
     click("Параметры редактора");settle(180);click("motionToggle");click("Закрыть  ·  Esc");settle(285);

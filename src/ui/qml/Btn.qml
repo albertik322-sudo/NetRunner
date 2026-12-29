@@ -5,6 +5,7 @@ AbstractButton {
     objectName: text || help
     property string symbol: ""
     property string help: ""
+    property string helpArt: ""
     property string sound:"tap"
     onClicked:{incident.control(b,"button");if(sound)uiAudio.play(sound)}
     property bool primary: false
@@ -46,6 +47,12 @@ AbstractButton {
             Behavior on anchors.verticalCenterOffset {enabled:Theme.motion;NumberAnimation {duration:b.down?45:105;easing.type:Easing.OutCubic}}
             Glyph {
                 symbol:b.symbol;size:b.glyphSize;ink:b.iconInk;anchors.verticalCenter:parent.verticalCenter
+                // The header has a dark background in both themes. Keep
+                // explicit status colours on selected or unavailable actions.
+                readonly property bool twoTone:(b.inverse||b.hovered||b.visualFocus)&&
+                    b.symbol!=="x"&&!b.symbol.startsWith("corners-")&&!b.symbol.startsWith("caret-")
+                treatment:!b.enabled||b.active||b.primary||b.danger||b.iconInk!==b.fg?""
+                          :(b.inverse||Theme.dark?"dark":"light")+(twoTone?"-duo":"")
                 scale:Theme.motion?(b.down?0.92:b.hovered?1.09:1):1
                 Behavior on scale {enabled:Theme.motion;NumberAnimation {duration:b.down?55:125;easing.type:Easing.OutCubic}}
             }

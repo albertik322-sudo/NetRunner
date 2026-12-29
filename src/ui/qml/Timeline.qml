@@ -120,8 +120,23 @@ Rectangle {
             Rule {anchors.bottom:parent.bottom;color:Theme.line}
             MouseArea {id:hit;anchors.fill:parent;hoverEnabled:true;cursorShape:Qt.PointingHandCursor;onClicked:app.showPacket(row.modelData.serial)}
         }
+    }
+    Column {
+        id:emptyLog
+        visible:timeline.visible&&packets.count===0
+        anchors.centerIn:packets;width:Math.max(0,packets.width-32);spacing:4
+        Image {
+            objectName:"timelineNetCat";anchors.horizontalCenter:parent.horizontalCenter
+            // The hint keeps its full width and wraps before we decide if the cat fits.
+            width:Math.max(0,Math.min(96,Math.floor(packets.height-emptyHint.height-16)));height:width
+            source:emptyLog.visible&&timeline.app.showCat&&!timeline.compactBar&&width>=56&&
+                   !sim.count&&!timeline.paging&&!timeline.limited&&!timeline.app.protocol&&!timeline.app.filterWire
+                   ?"qrc:/art/netcat/actions/sleep.png":""
+            visible:status===Image.Ready
+            sourceSize:Qt.size(192,192);fillMode:Image.PreserveAspectFit;mipmap:true;Accessible.ignored:true
+        }
         Para {
-            visible:!parent.count;anchors.centerIn:parent;width:parent.width-32;horizontalAlignment:Text.AlignHCenter
+            id:emptyHint;width:parent.width;horizontalAlignment:Text.AlignHCenter
             text:sim.count?sim.traceMask.exchange?"Пока нет подходящих кадров. Нажмите «Шаг» или снимите фильтр обмена.":timeline.limited?"Пакетов с такими полями нет. Проверьте фильтры журнала.":"В этом фильтре пакетов нет. Выберите «Все».":"Отправьте ping, затем нажмите «Шаг» или «Пуск». Нажмите на строку для разбора кадра."
         }
     }

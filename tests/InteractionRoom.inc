@@ -30,6 +30,29 @@ if(QCoreApplication::arguments().contains("--room-check")){
     const auto initial=b->snapshot();
     const auto previous=graph->property("zoom").toDouble();
     expect(b->walls().size()==22&&b->devices().size()==6,"two APs and four clients, 22 panel segments");
+    // Test the actual room before switching to the compact plan symbols.
+    // Mouse hit areas include empty space and cannot stand in for the chassis.
+    for(int id=1;id<=6;++id){
+        const auto suffix=QString::number(id);
+        auto label=item("labelBox"+suffix);
+        auto title=label?label->childItems().value(0):nullptr;
+        auto address=item("nodeAddress"+suffix);
+        expect(title&&title->property("truncated").isValid()&&!title->property("truncated").toBool(),
+               "full device name on the two-room map "+suffix);
+        expect(!address||!address->isVisible()||!address->property("truncated").toBool(),
+               "no ambiguous partial IPv4 address or network name on the two-room map "+suffix);
+        if(!label)continue;
+        const auto bounds=label->mapRectToScene(label->boundingRect());
+        bool clear=w->contentItem()->boundingRect().contains(bounds);
+        for(int other=1;other<=6;++other){
+            auto node=item("node"+QString::number(other));
+            auto face=node?node->parentItem()->property("equipment").value<QQuickItem*>():nullptr;
+            auto caption=item("labelBox"+QString::number(other));
+            clear=clear&&face&&caption&&!bounds.intersects(face->mapRectToScene(face->boundingRect()))&&
+                  (other==id||!bounds.intersects(caption->mapRectToScene(caption->boundingRect())));
+        }
+        expect(clear,"room label clears every device and neighbouring label "+suffix);
+    }
     click("fieldPlan");settle(100);
     expect(graph->property("planMode").toBool()&&graph->property("zoom").toDouble()>previous,
            "frame the floor plan without the radio horizon");

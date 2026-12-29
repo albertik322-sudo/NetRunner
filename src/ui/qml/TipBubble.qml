@@ -9,11 +9,15 @@ Rectangle {
     property var graph:null
     property bool showing:false
     property bool preview:false
+    // One shared image, loaded only after the pointer has actually dwelled.
+    // Reserve its space before measuring the text so the bubble never jumps.
+    readonly property string action:graph?.app?.showCat&&!preview?(owner?.helpArt||""):""
+    readonly property int inset:action?66:0
     visible:showing&&!!owner&&owner.visible&&(preview||owner.hovered)&&!owner.down&&!owner.pressed&&(!Theme.bubble||!Theme.bubble.visible)
     color:"#f01b2c39"
     border.color:"#536a7d";radius:6
-    width:Math.min(321,Math.ceil(copy.implicitWidth)+26)
-    height:Math.ceil(copy.contentHeight)+20
+    width:Math.min(action?350:321,Math.ceil(copy.implicitWidth)+26+inset)
+    height:Math.max(action?76:0,Math.ceil(copy.contentHeight)+20)
     function ask(source,help){
         if(!help||!source.visible)return
         owner=source
@@ -51,9 +55,9 @@ Rectangle {
     }
     function present(){
         if(!owner||!owner.visible||(!preview&&!owner.hovered)||!parent)return
-        let p=owner.mapToItem(parent,0,0)
-        x=Math.floor(Math.max(8,Math.min(parent.width-width-8,p.x+(owner.width-width)/2)))
-        let under=p.y+owner.height+7
+        let p=owner.mapToItem(parent,0,0,owner.width,owner.height)
+        x=Math.floor(Math.max(8,Math.min(parent.width-width-8,p.x+(p.width-width)/2)))
+        let under=p.y+p.height+7
         y=Math.floor(under+height<parent.height-9?under:Math.max(8,p.y-height-7))
         // Keep the goal and its editable fields in view while comparing a
         // live example. Measure the actual dock edge, including UI scaling.
@@ -63,7 +67,7 @@ Rectangle {
             const left=dock?dock.mapToItem(parent,0,0).x:0
             if(left>width+22){
                 x=Math.round(left-width-12)
-                y=clearLabels(Math.round(Math.max(8,Math.min(parent.height-height-8,p.y+(owner.height-height)/2))))
+                y=clearLabels(Math.round(Math.max(8,Math.min(parent.height-height-8,p.y+(p.height-height)/2))))
             }
         }
         showing=true
@@ -72,8 +76,18 @@ Rectangle {
     Component.onCompleted:Theme.tip=tip
     Timer {id:delay;interval:415;onTriggered:tip.present()}
     Timer {id:closeTimer;interval:8500;onTriggered:tip.showing=false}
+    Image {
+        id:mascot;objectName:"tipNetCat"
+        x:10;anchors.verticalCenter:parent.verticalCenter;width:58;height:58
+        visible:!!tip.action
+        source:tip.visible&&tip.action?"qrc:/art/netcat/actions/"+tip.action+".png":""
+        fillMode:Image.PreserveAspectFit;mipmap:true;Accessible.ignored:true
+        onVisibleChanged:if(visible&&Theme.motion)arrive.restart()
+        NumberAnimation {id:arrive;target:mascot;property:"scale";from:.92;to:1;duration:145;easing.type:Easing.OutCubic}
+    }
     Txt {
-        id:copy;x:13;y:10;width:Math.max(1,parent.width-26)
+        id:copy;x:13+tip.inset;anchors.verticalCenter:parent.verticalCenter
+        width:Math.max(1,parent.width-26-tip.inset)
         font.pixelSize:13;color:"white";textFormat:Text.PlainText;wrapMode:Text.Wrap;lineHeight:1.24
     }
 }

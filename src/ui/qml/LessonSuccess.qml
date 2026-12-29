@@ -2,22 +2,33 @@ import QtQuick
 import QtQuick.Layouts
 
 Column {
-    id:finish
+    id:finish;objectName:"lessonSuccess"
     required property var app
-    readonly property bool courseEnd:!!sim.practiceId&&!app.nextLesson
+    readonly property bool courseEnd:!!sim.practiceId&&total>0&&finished===total
     readonly property int points:app.award.stars||0
     readonly property string nextTitle:app.nextLesson?sim.library[app.nextLesson].name:""
     readonly property int finished:app.track.filter(t=>t.id&&app.progress[t.id]?.complete).length
-    readonly property int total:app.track.length-1
+    readonly property int total:app.track.filter(t=>t.id).length
     spacing:14
 
     Item {
-        width:parent.width;height:75
+        width:parent.width;height:156
         Stars {
-            objectName:"successStars"
+            id:stars;objectName:"successStars"
             anchors.horizontalCenter:parent.horizontalCenter
             y:12;size:52;value:finish.points
             animate:true;celebrate:true
+        }
+        Image {
+            objectName:"successCat"
+            anchors.horizontalCenter:parent.horizontalCenter;anchors.bottom:parent.bottom
+            width:84;height:84;fillMode:Image.PreserveAspectFit;mipmap:true
+            source:finish.courseEnd?"qrc:/art/netcat/actions/trophy.png":"qrc:/art/netcat/success.png"
+            Accessible.ignored:true
+            // Settle during the first half of the existing star sweep.
+            readonly property real reveal:Theme.motion&&finish.points>0?Math.min(1,2*stars.drawn/finish.points):1
+            scale:1-.14*(1-reveal)*(1-reveal)
+            opacity:.6+.4*reveal
         }
     }
     Column {

@@ -65,6 +65,7 @@ Rectangle {
                             }
                             onPositionChanged:function(e){
                                 if(!pressed||!unit.device)return
+                                app.dragModifiers=e.modifiers
                                 app.dragPoint=mapToItem(app.surface,e.x,e.y)
                                 if(Math.abs(e.x-down.x)+Math.abs(e.y-down.y)>6)app.moving=true
                             }
@@ -72,7 +73,7 @@ Rectangle {
                             onReleased:function(e){
                                 if(!unit.device){uiAudio.play(unit.type);app.select(unit.modelData.id);app.board.centerDevice(unit.modelData);return}
                                 let p=mapToItem(app.board,e.x,e.y)
-                                if(app.moving&&app.board.contains(p))app.put(unit.type,app.board.worldX(p.x),app.board.worldY(p.y))
+                                if(app.moving&&app.board.contains(p))app.put(unit.type,app.board.worldX(p.x),app.board.worldY(p.y),e.modifiers)
                                 else if(!app.moving){uiAudio.play(unit.type);app.changeTool(app.tool===unit.type?"select":unit.type)}
                                 app.moving=false;app.dragKind=""
                             }
@@ -141,7 +142,7 @@ Rectangle {
     Column {
         id:foot;anchors.bottom:parent.bottom;anchors.bottomMargin:12;x:12;width:parent.width-24;spacing:5
         Rule {}
-        Btn {width:parent.width;alignLeft:true;symbol:"file-plus";text:"Новая схема";help:"Начать с пустого холста  ·  Ctrl+N";onClicked:app.loadExample(-1)}
+        Btn {helpArt:"new";width:parent.width;alignLeft:true;symbol:"file-plus";text:"Новая схема";help:"Начать с пустого холста  ·  Ctrl+N";onClicked:app.loadExample(-1)}
         Btn {visible:app.fullPanel||!!sim.lesson.goal;width:parent.width;alignLeft:true;symbol:"calculator";text:"Расчёт подсети";help:"Получить маску, диапазон адресов и размер подсети";onClicked:app.openModal("calc")}
         Btn {visible:app.fullPanel;width:parent.width;alignLeft:true;symbol:"chalkboard-teacher";text:"Редактор заданий";help:"Создать свою лабораторную с проверкой";onClicked:app.openModal("teacher")}
     }

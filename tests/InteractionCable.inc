@@ -2,7 +2,7 @@
 if(QCoreApplication::arguments().contains("--cable-check")){
     if(!allowedDisplay)return 8;
     auto item=[&](QString label){return findItem(w->contentItem(),label);};
-    auto snap=[&](QString name){
+    auto snap=[&](const QString& name){
         if(!QCoreApplication::arguments().contains("--cable-images"))return;
         if(w->screen()!=startingScreen||!startingScreen->availableGeometry().contains(w->geometry())){++failed;return;}
         QDir().mkpath(".work/netcat");
@@ -13,16 +13,27 @@ if(QCoreApplication::arguments().contains("--cable-check")){
     b->add("pc",-125,0);b->add("pc",125,0);
     for(int id:{1,2})expect(b->configure(id,{{"op","host"},{"ip","192.0.2."+QString::number(id)},{"prefix",24}}),"address");
     settle(220);
-    click("Кабель");click("node1");click("node2");settle(260);
+    click("Кабель");click("node1");click("node2");
+    expect(item("cableLatch3-0")&&item("cableLatch3-1"),"attach both plugs to the actual new cable");
+    snap("cable-latch");settle(485);
+    expect(!item("cableLatch3-0")&&!item("cableLatch3-1"),"release short-lived plug artwork");
     expect(b->links().size()==1,"quick connect");
     if(b->links().size()!=1)return 7;
     int line=num(b->links().first().toMap(),"id");
     auto wire="wire"+QString::number(line),reading="wireMeasure"+QString::number(line);
+    auto endpoint=[&](int cable,int side,const QString& name,const QString& port){
+        const auto key=QString::number(cable)+"-"+QString::number(side);
+        auto host=item("wireHost"+key),jack=item("wireJack"+key);
+        return host&&jack&&host->property("text").toString()==name&&jack->property("text").toString()==port&&
+               !jack->property("truncated").toBool()&&!host->mapRectToScene(host->boundingRect()).intersects(jack->mapRectToScene(jack->boundingRect()));
+    };
     expect(num(b->info(line),"length")==25&&!flag(b->info(line),"fixed"),"automatic 25 m");
     auto selectWire=[&](){click(wire);settle(175);};
     selectWire();
     auto delay=[&](){auto obj=item("lineDelay");return obj?obj->property("text").toString():QString();};
     expect(item("editCableLength")&&item(reading)&&delay().contains("125 нс"),"distance and signal time");
+    expect(endpoint(line,0,str(b->info(1),"name"),"eth0")&&endpoint(line,1,str(b->info(2),"name"),"eth0"),
+           "same port names still identify both PCs");
     snap("cable");
     click("editCableLength");settle(125);
     if(auto input=item("editMetres"))input->setProperty("text","5");
@@ -62,6 +73,8 @@ if(QCoreApplication::arguments().contains("--cable-check")){
     auto delaySpec=b->info(line)["physical"].toMap()["transit"].toMap();
     expect(num(delaySpec,"fiberKm")==2040&&num(delaySpec,"delayAB")==210&&num(delaySpec,"delayBA")==370,"WAN persisted values");
     expect(delay().contains("220,000125 мс")&&delay().contains("380,000125 мс"),"separate one-way paths");snap("cable-carrier");
+    expect(endpoint(line,0,str(b->info(1),"name"),"eth0")&&endpoint(line,1,str(b->info(2),"name"),"eth0"),
+           "provider details keep both endpoints");
     click("lineModel");click("lineTransit");settle(200);
     expect(item("transitBA")&&item("transitBA")->property("text").toString()=="370","restore WAN field");
     click("clearTransit");click("applyLineModel");settle(202);
@@ -87,7 +100,8 @@ if(QCoreApplication::arguments().contains("--cable-check")){
     expect(b->example(-1),"restore cold probe");
     expect(b->add("pc",-125,0)==1&&b->add("pc",125,0)==2,"new pair");
     for(int id:{1,2})expect(b->configure(id,{{"op","host"},{"ip","192.0.2."+QString::number(id)},{"prefix",24}}),"address");
-    expect(b->connectPorts(1,"",2,"","auto")==line,"same layout");settle(220);selectWire();
+    expect(b->connectPorts(1,"",2,"","auto")==line,"same layout");settle(100);
+    expect(!item("cableLatch3-0"),"restoring a topology never replays a plug action");settle(120);selectWire();
     board->setProperty("fitted",false);
     auto oldZoom=board->property("zoom").toDouble();
     board->setProperty("zoom",oldZoom*.86);settle(90);
@@ -97,6 +111,7 @@ if(QCoreApplication::arguments().contains("--cable-check")){
     mouse(dragStart,QEvent::MouseButtonPress,Qt::LeftButton);
     mouse(to,QEvent::MouseMove,Qt::LeftButton);settle(200);
     expect(item(reading)&&num(b->info(line),"length")==25,"preview precedes commit");snap("distance");
+    expect(!item("wireHost"+QString::number(line)+"-0"),"dragging keeps only the compact distance preview");
     mouse(to,QEvent::MouseButtonRelease,Qt::NoButton);settle(220);
     auto updated=b->info(line);
     expect(updated["length"].toDouble()>32&&num(updated,"propagationNs")>160,"drag changes delay");
@@ -117,7 +132,13 @@ if(QCoreApplication::arguments().contains("--cable-check")){
     // The timer starts at actual arrival. At a low display refresh the two
     // flights may span more frames than an assumed 60 Hz render budget.
     QElapsedTimer clock;clock.start();
-    while(item("flight")&&clock.elapsed()<3200)settle(25);
+    bool sawRx=false,sawTx=false;
+    while(item("flight")&&clock.elapsed()<3200){
+        sawTx|=board->property("txDevice").toInt()==2&&board->property("txWire").toInt()==line;
+        sawRx|=board->property("rxDevice").toInt()==2&&board->property("rxWire").toInt()==line;
+        settle(20);
+    }
+    expect(sawTx&&sawRx,"receive the request and transmit the reply on the far jack");
     expect(!item("flight"),"both directions complete after resume");
     auto highlighted=[&](){
         auto active=board->property("active");
@@ -127,6 +148,7 @@ if(QCoreApplication::arguments().contains("--cable-check")){
     while(highlighted()&&clock.elapsed()<1200)settle(25);
     qInfo()<<"Highlight cleared after ms"<<clock.elapsed();
     expect(!item("flight")&&!highlighted(),"highlight expires after long pause");snap("echo");
+    expect(!board->property("txDevice").toInt()&&!board->property("rxDevice").toInt(),"idle ports do not stay lit");
     int id=0;for(auto event:b->events("ICMP",line))id=qMax(id,num(event.toMap(),"serial"));
     expect(id&&QMetaObject::invokeMethod(w,"showPacket",Qt::DirectConnection,Q_ARG(QVariant,id)),"open OSI");
     settle(265);expect(prop("modal")=="packet"&&item("physicalTiming"),"show timing outside decoded headers");snap("packet");
@@ -202,6 +224,59 @@ if(QCoreApplication::arguments().contains("--cable-check")){
             }else expect(false,"preserve the frozen arrow");
         }
     }
+    // Both horizontal links run right to left. The vertical one crosses them
+    // bottom to top. Hover a visible part of each lane, never set hoveredCable.
+    expect(b->example(-1),"empty document for cable crossings");settle(125);
+    int west=b->add("switch",-150,0),east=b->add("switch",150,0);
+    int north=b->add("switch",0,-142),south=b->add("switch",0,142);
+    const QString westName="Коммутатор-лаборатории-запад-01",eastName="Коммутатор-лаборатории-восток-2";
+    expect(b->configure(west,{{"op","name"},{"name",westName}})&&b->configure(east,{{"op","name"},{"name",eastName}}),"long device names");
+    int upper=b->connectPorts(east,"Fa0/4",west,"Fa0/1","auto");
+    int lower=b->connectPorts(east,"Fa0/6",west,"Fa0/3","auto");
+    int across=b->connectPorts(south,"Fa0/7",north,"Fa0/2","auto");
+    expect(upper>0&&lower>0&&across>0,"two parallel wires and a crossing");settle(170);
+    board->setProperty("fitted",false);board->setProperty("zoom",1.);
+    board->setProperty("panX",board->width()/2);board->setProperty("panY",board->height()/2);settle(90);
+    auto hoverLane=[&](int cable,double t){
+        const auto id=QString::number(cable);
+        auto lane=item("wire"+id);
+        if(!lane){expect(false,"missing hover lane "+id);return;}
+        mouse(lane->mapToScene({lane->width()*t,lane->height()/2}),QEvent::MouseMove,Qt::NoButton);settle(95);
+        auto card=item("wireMeasure"+id);
+        expect(board->property("hoveredCable").toInt()==cable&&card,"hover the actual lane "+id);
+        if(card)expect(board->boundingRect().contains(card->mapRectToItem(board,card->boundingRect())),"ruler stays on the board "+id);
+    };
+    hoverLane(upper,.35);
+    expect(endpoint(upper,0,westName,"Fa0/1")&&endpoint(upper,1,eastName,"Fa0/4"),"reverse cable keeps names paired with full ports");
+    expect(item("wireHalo"+QString::number(upper)+"-0")&&item("wireHalo"+QString::number(upper)+"-1")&&
+           !item("wireHalo"+QString::number(lower)+"-0"),"only the hovered pair of LEDs is marked");
+    snap("cable-parallel");
+    mouse(center("jack"+QString::number(east)+"-Fa0/6"),QEvent::MouseMove,Qt::NoButton);settle(275);
+    expect(item("portTip")&&board->property("inspectedWire").toInt()==lower&&
+           item("wireHalo"+QString::number(lower)+"-1")&&!item("wireHalo"+QString::number(upper)+"-1"),
+           "occupied jack traces only its actual peer");
+    auto addressable=[&](QString label,QString name){
+        auto text=item(label);
+        return text&&text->property("text").toString()==name&&!text->property("truncated").toBool();
+    };
+    expect(addressable("tipLocalPort","Fa0/6")&&addressable("tipPeerPort","Fa0/3"),
+           "preserve both jack numbers with long switch names");
+    snap("cable-jack");
+    hoverLane(lower,.35);
+    expect(endpoint(lower,0,westName,"Fa0/3")&&endpoint(lower,1,eastName,"Fa0/6")&&
+           !item("wireMeasure"+QString::number(upper)),"nearest lane replaces the previous ports");
+    hoverLane(across,.36);
+    expect(endpoint(across,0,str(b->info(north),"name"),"Fa0/2")&&endpoint(across,1,str(b->info(south),"name"),"Fa0/7"),
+           "vertical cable reads from top to bottom");
+    snap("cable-vertical");
+    expect(b->configure(upper,{{"op","line"},{"enabled",false}}),"cut the reverse cable");
+    board->setProperty("panX",board->width()+30);settle(125);
+    hoverLane(upper,.68);
+    expect(endpoint(upper,0,westName,"Fa0/1")&&endpoint(upper,1,eastName,"Fa0/4")&&
+           item("wireFault"+QString::number(upper)),"cut wire with midpoint and far end outside the board");
+    snap("cable-clipped");
+    mouse(board->mapToScene({30,90}),QEvent::MouseMove,Qt::NoButton);settle(90);
+    expect(!item("wireMeasure"+QString::number(upper))&&!item("wireHalo"+QString::number(upper)+"-0"),"leaving an unselected cable clears the preview");
     expect(fits()&&w->screen()==startingScreen,"dedicated display maintained");
     qInfo()<<"cable checks"<<passed<<"failed"<<failed;
     return failed?7:0;

@@ -17,6 +17,7 @@
 #include "NetCatArt.h"
 #include <QSvgRenderer>
 #include <QPainter>
+#include <QPainterPath>
 #include <QFile>
 #include <QFileInfo>
 #include <QDir>
@@ -26,6 +27,7 @@
 #include <QTranslator>
 #include <QLocale>
 #include <cmath>
+#include <utility>
 #include "Bridge.h"
 #include "Glossary.h"
 #include "Knowledge.h"
@@ -52,11 +54,81 @@ class WindowShortcuts final : public QObject {
 };
 
 class Icons final : public QQuickImageProvider {
+    // Both layers use the same rounded path. Qt Quick caches each size
+    // and tint, so animating progress never redraws the artwork.
+    static QImage award(const QSize& px,const QColor& ink,bool outline){
+        QPainterPath star;
+        star.moveTo(50,8);
+        star.cubicTo(57,8,60,20,64,27);
+        star.quadTo(65.5,30.5,69.5,31);
+        star.cubicTo(78,32.5,91,32,93,39);
+        star.cubicTo(95,46,85,52.5,79.5,58);
+        star.quadTo(76.5,61,77.5,65);
+        star.cubicTo(79,74,83,86,76.5,89.5);
+        star.cubicTo(70,93,61,85.5,54,82.5);
+        star.quadTo(50,80,46,82.5);
+        star.cubicTo(39,85.5,30,93,23.5,89.5);
+        star.cubicTo(17,86,21,74,22.5,65);
+        star.quadTo(23.5,61,20.5,58);
+        star.cubicTo(15,52.5,5,46,7,39);
+        star.cubicTo(9,32,22,32.5,30.5,31);
+        star.quadTo(34.5,30.5,36,27);
+        star.cubicTo(40,20,43,8,50,8);
+        star.closeSubpath();
+
+        QImage image(px,QImage::Format_ARGB32_Premultiplied);
+        image.fill(Qt::transparent);
+        QPainter painter(&image);
+        painter.setRenderHint(QPainter::Antialiasing);
+        painter.scale(px.width()/100.,px.height()/100.);
+        QLinearGradient light(37,12,60,88);
+        light.setColorAt(0,ink.lighter(outline?111:127));
+        light.setColorAt(.55,ink);
+        light.setColorAt(1,ink.darker(outline?112:120));
+        if(outline){
+            painter.strokePath(star,QPen(light,6.1,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));
+        }else{
+            painter.fillPath(star,light);
+            painter.setClipPath(star);
+            QLinearGradient edge(45,12,55,89);
+            edge.setColorAt(0,QColor(255,255,255,100));
+            edge.setColorAt(.48,QColor(255,255,255,12));
+            edge.setColorAt(1,QColor(55,17,95,58));
+            painter.strokePath(star,QPen(edge,16,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));
+            // Reserve the small accent for the larger completion screen.
+            if(px.width()>=72){
+                QPainterPath glint;
+                glint.moveTo(43,27);
+                glint.quadTo(46,19,49.5,18);
+                painter.strokePath(glint,QPen(QColor(255,255,255,160),4,Qt::SolidLine,Qt::RoundCap));
+            }
+        }
+        painter.end();
+        return image;
+    }
+
+    // Both palettes in NetCat-Kit use the same paths as our 338 Phosphor
+    // glyphs. Keep just the two inks and layer opacity for each treatment.
+    static QByteArray themed(QByteArray svg,const QString& name,bool dark){
+        const auto key=name.endsWith("-duotone")?name.chopped(8):name;
+        const bool alert=key=="bug"||key=="lightning"||key=="shield-warning"||
+                         key=="speaker-slash"||key=="trash"||key=="warning"||key=="wifi-slash";
+        const char* ink=dark?(alert?"#FF709F":"#46F5FA"):(alert?"#AF004E":"#07334B");
+        const char* fill=dark?(alert?"#34F5FF":"#FF1880"):(alert?"#00B9CE":"#FF0076");
+        svg.replace("currentColor",ink);
+        svg.replace("opacity=\"0.2\"",QByteArray("fill=\"")+fill+"\" opacity=\""+(dark?"0.55":"0.35")+"\"");
+        return svg;
+    }
 public:
     Icons():QQuickImageProvider(QQuickImageProvider::Image){}
     QImage requestImage(const QString& id,QSize* size,const QSize& requested)override{
-        const QString name=id.section('/',0,0);
+        QString name=id.section('/',0,0);
         const auto color=QColor::fromString("#"+id.section('/',1,1));
+        if(name=="award-face"||name=="award-rim"){
+            const QSize px=requested.isEmpty()?QSize(48,48):requested;
+            if(size)*size=px;
+            return award(px,color,name=="award-rim");
+        }
         if(name=="dotted"){
             QImage pattern(3,1,QImage::Format_ARGB32_Premultiplied);
             pattern.fill(Qt::transparent);
@@ -64,9 +136,15 @@ public:
             *size=pattern.size();
             return pattern;
         }
+        if(name.contains('.'))return {};
+        const auto variant=id.section('/',2,2);
+        if(variant.endsWith("-duo")&&QFile::exists(":/art/icons/"+name+"-duotone.svg"))name+="-duotone";
         QFile f(":/art/icons/"+name+".svg");
-        if(name.contains('.')||!f.open(QIODevice::ReadOnly)){qWarning()<<"Missing icon"<<name;return {};}
-        QSvgRenderer svg(f.readAll().replace("currentColor",color.name().toLatin1()));
+        if(!f.open(QIODevice::ReadOnly)){qWarning()<<"Missing icon"<<name;return {};}
+        auto data=f.readAll();
+        if(variant.isEmpty())data.replace("currentColor",color.name().toLatin1());
+        else data=themed(std::move(data),name,variant.startsWith("dark"));
+        QSvgRenderer svg(data);
         QSize px=requested.isValid()?requested:QSize(48,48);*size=px;
         QImage image(px,QImage::Format_ARGB32_Premultiplied);
         image.fill(Qt::transparent);QPainter painter(&image);svg.render(&painter);
@@ -94,7 +172,7 @@ int main(int argc,char** argv){
 #endif
     // The existing application/organization IDs own the user's QSettings,
     // draft files, and progress. Change only the product shown to the user.
-    app.setApplicationName("NetTracer");app.setApplicationDisplayName("NetRunner");
+    app.setApplicationName("NetTracer");app.setApplicationDisplayName(">_NetRunner");
     app.setApplicationVersion(NETTRACER_VERSION);
     QLocale::setDefault(QLocale(QLocale::Russian,QLocale::Russia));
     QTranslator base,declarative;
@@ -104,7 +182,10 @@ int main(int argc,char** argv){
             app.installTranslator(&translator);
     };
     translate(base,"qtbase_ru");translate(declarative,"qtdeclarative_ru");
-    app.setWindowIcon(QIcon(":/app/nettracer.png"));
+    // The launcher has hand-picked faces at small sizes and a full cat
+    // with an Ethernet cable at large sizes. PNG covers Qt kits without ICO.
+    const QIcon launcher(":/app/NetTracer.ico");
+    app.setWindowIcon(launcher.availableSizes().isEmpty()?QIcon(":/app/nettracer.png"):launcher);
     app.setOrganizationName("NetTracer");
     const auto args=app.arguments();
 #ifdef NETTRACER_QA
@@ -132,8 +213,10 @@ int main(int argc,char** argv){
     QScreen* display=app.primaryScreen();
     constexpr bool automated=false;
 #endif
-    if(QFontDatabase::addApplicationFont(":/art/GolosText.ttf")<0)qWarning()<<"Font missing";
-    QFont font("Golos Text");font.setPixelSize(14);app.setFont(font);
+    for(const auto* file:{":/art/Manrope.ttf",":/art/Exo2.ttf",":/art/JetBrainsMono.ttf"}){
+        if(QFontDatabase::addApplicationFont(QString::fromLatin1(file))<0)qWarning()<<"Font missing"<<file;
+    }
+    QFont font("Manrope");font.setWeight(QFont::Normal);font.setPixelSize(14);app.setFont(font);
     Bridge bridge(nullptr,automated);
 #ifdef NETTRACER_QA
     Feedback feedbackPlayer(automated);

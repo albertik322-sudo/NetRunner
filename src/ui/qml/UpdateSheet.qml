@@ -16,7 +16,7 @@ Column {
     // Popup handles Escape for keyboard and mouse focus alike.
     RowLayout{
         width:parent.width;spacing:10
-        Txt {text:"NetRunner "+Qt.application.version;muted:true}
+            Txt {text:Application.displayName+" "+Qt.application.version;muted:true}
         Glyph {visible:sheet.hasNotes;symbol:"arrow-right";size:17;ink:Theme.sub}
         Txt {visible:sheet.hasNotes;text:updater.version;strong:true;font.pixelSize:16;objectName:"releaseVersion"}
         Item {Layout.fillWidth:true}

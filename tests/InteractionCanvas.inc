@@ -5,6 +5,39 @@ if(QCoreApplication::arguments().contains("--canvas-check")){
     auto left=findItem(w->contentItem(),"panLeft");
     auto wheel=findItem(w->contentItem(),"panWheel");
     if(!board||!left||!wheel)return 7;
+    auto readyIcon=[&](const QString& label,const QString& file){
+        auto it=findItem(w->contentItem(),label);
+        return it&&it->property("status").toInt()==1&&it->property("source").toUrl().path().endsWith("/netcat/"+file+".png");
+    };
+    expect(readyIcon("runnerLogo","compact"),"NetCat header mark loaded");
+    auto product=[&](const QString& label){
+        const auto mark=findItem(w->contentItem(),label);
+        return mark&&mark->property("text").toString()==">_NetRunner"&&mark->width()>95;
+    };
+    expect(product("runnerWordmark")&&w->title().endsWith(">_NetRunner"),"terminal prompt in window and header");
+    auto fontOf=[](QQuickItem* it){return it?it->property("font").value<QFont>():QFont();};
+    auto logoType=[&](const QString& name){
+        const auto mark=findItem(w->contentItem(),name);
+        if(!mark)return false;
+        const auto logo=findItem(mark,"logoType"),prompt=findItem(mark,"logoPrompt");
+        if(!logo||!prompt)return false;
+        const auto font=fontOf(logo);
+        const auto lower=logo->mapToItem(mark,QPointF(0,logo->height()));
+        const auto upper=logo->mapToItem(mark,QPointF(0,0));
+        const QFontMetricsF mono(fontOf(prompt));
+        return QFontInfo(font).family()=="Exo 2"&&font.weight()==QFont::ExtraBold&&
+               QFontInfo(fontOf(prompt)).family()=="JetBrains Mono"&&
+               qAbs(mono.horizontalAdvance("111")-mono.horizontalAdvance("WWW"))<.1&&
+               qAbs(upper.x()-lower.x()-.158384*logo->height())<.2;
+    };
+    expect(logoType("runnerWordmark"),"header uses Exo 2 ExtraBold, nine-degree lean and fixed-width prompt");
+    expect(QFontInfo(QGuiApplication::font()).family()=="Manrope","Manrope is the application default");
+#ifdef Q_OS_WIN
+    const auto launcher=QGuiApplication::windowIcon();
+    for(int px:{16,20,24,28,32,36,40,44,48,64,72,80,96,128,256})
+        expect(launcher.availableSizes().contains(QSize(px,px))&&!launcher.pixmap(px,px).isNull(),
+               "launcher has native image at "+QString::number(px));
+#endif
     auto panel=[&](){return findItem(w->contentItem(),"inspectorScroll");};
     auto statusLabel=[&](){
         auto label=findItem(w->contentItem(),"documentState");
@@ -20,7 +53,19 @@ if(QCoreApplication::arguments().contains("--canvas-check")){
     click("Показать подсказки для схемы");
     expect(panel()&&findItem(w->contentItem(),"Разместить ПК"),"first steps remain available on request");
     // The QA window cannot take OS focus for global shortcuts.
-    click("Файл");click("Стартовое окно");click("Пустая схема");settle(140);
+    click("Файл");click("Стартовое окно");settle(115);
+    expect(readyIcon("welcomeNetCat","main"),"full NetCat illustration loaded");
+    expect(product("welcomeWordmark"),"startup and workspace wordmarks agree");
+    expect(logoType("welcomeWordmark"),"startup uses the same logo lettering");
+    const auto author=findItem(w->contentItem(),"welcomeAuthor");
+    expect(author&&QFontInfo(fontOf(author)).family()=="Manrope"&&
+           QFontMetricsF(fontOf(author)).inFont(QChar(0x401)),"welcome text uses Manrope with Cyrillic");
+    if(QCoreApplication::arguments().contains("--canvas-images")&&w->screen()==startingScreen&&
+       startingScreen->availableGeometry().contains(w->geometry())){
+        settle(145);QDir().mkpath(".work/preview132");
+        expect(w->grabWindow().save(".work/preview132/welcome.png"),"capture the startup panel");
+    }
+    click("Пустая схема");settle(140);
     expect(prop("modal").isEmpty()&&fullCanvas(),"a new document closes even a manually opened guide");
     b->example(1);settle();
     expect(prop("pane")=="lab"&&panel(),"a lesson still opens its assignment");
@@ -103,6 +148,63 @@ if(QCoreApplication::arguments().contains("--canvas-check")){
         settle(90);
     };
     auto close=[](QPointF a,QPointF b){return QLineF(a,b).length()<1.6;};
+    // Two off-grid neighbours make a real snap distinguishable from ordinary grid rounding.
+    b->example(-1);settle();
+    b->add("pc",-163,-52);b->add("pc",163,-52);b->add("server",0,72);
+    settle(150);reset();
+    auto placeOf=[&](int index){
+        const auto row=b->devices().value(index).toMap();
+        return QPointF(row.value("x").toDouble(),row.value("y").toDouble());
+    };
+    auto guide=[&](const QString& name){return findItem(board,name)!=nullptr;};
+    auto moveServer=[&](Qt::KeyboardModifiers mods,bool guided){
+        const auto start=board->mapFromScene(center("node3"));
+        const auto end=start+QPointF(3,-120);
+        pointer(start,QEvent::MouseButtonPress,Qt::LeftButton,mods);
+        pointer(end,QEvent::MouseMove,Qt::LeftButton,mods);settle(55);
+        expect(guide("alignRow")==guided&&guide("equalRow")==guided,"show a row and balanced gaps only when snapping");
+        expect(close(placeOf(2),{0,72}),"a live guide does not modify the model");
+        if(guided)image("align");
+        pointer(end,QEvent::MouseButtonRelease,Qt::LeftButton,mods);settle(90);
+        expect(!guide("alignRow")&&!guide("equalRow"),"no stale guides on release");
+        expect(close(placeOf(2),guided?QPointF(0,-52):QPointF(3,-48)),"drop matches the guide or the precision gesture");
+        b->undo(false);settle(110);
+        expect(close(placeOf(2),{0,72}),"one undo restores the original device");
+        if(panel())click("Снять выделение");
+        reset();
+    };
+    moveServer(Qt::NoModifier,true);
+    moveServer(Qt::AltModifier,false);
+    board->setProperty("snap",false);
+    moveServer(Qt::NoModifier,false);
+    board->setProperty("snap",true);
+    {
+        const auto start=board->mapFromScene(center("node3"));
+        const auto end=start+QPointF(3,-120);
+        const auto original=b->snapshot();
+        pointer(start,QEvent::MouseButtonPress,Qt::LeftButton,Qt::NoModifier);
+        pointer(end,QEvent::MouseMove,Qt::LeftButton,Qt::NoModifier);settle(55);
+        auto alt=[&](QEvent::Type type){
+            QKeyEvent e(type,Qt::Key_Alt,Qt::NoModifier);
+            QCoreApplication::sendEvent(w,&e);settle(35);
+        };
+        alt(QEvent::KeyPress);
+        expect(!guide("alignRow")&&close(board->mapFromScene(center("node3")),end),"press Alt without moving the mouse");
+        alt(QEvent::KeyRelease);
+        expect(guide("alignRow"),"release Alt restores the exact guide");
+        key(Qt::Key_Escape,"");settle(45);
+        pointer(end+QPointF(15,9),QEvent::MouseMove,Qt::LeftButton,Qt::NoModifier);
+        pointer(end+QPointF(15,9),QEvent::MouseButtonRelease,Qt::LeftButton,Qt::NoModifier);settle(85);
+        expect(!guide("alignRow")&&b->snapshot()==original&&fullCanvas(),"Escape cancels the gesture through mouse release");
+    }
+    w->setProperty("tool","router");reset();
+    const auto dropPoint=pan()+QPointF(-160,67);
+    pointer(dropPoint,QEvent::MouseMove,Qt::NoButton,Qt::NoModifier);settle(90);
+    expect(guide("alignColumn")&&guide("alignRow")&&guide("deviceGhost"),"palette tool previews both axes");
+    image("placement");
+    pointer(dropPoint,QEvent::MouseButtonPress,Qt::LeftButton,Qt::NoModifier);
+    pointer(dropPoint,QEvent::MouseButtonRelease,Qt::LeftButton,Qt::NoModifier);settle(110);
+    expect(close(placeOf(3),{-163,72})&&!guide("deviceGhost"),"preview and committed coordinates match");
     // Reproduce a free floor plan. Moving an item must not open the inspector
     // halfway through the gesture or hide the selected node behind it.
     b->example(-1);settle();

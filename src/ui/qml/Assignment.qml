@@ -103,7 +103,21 @@ Column {
     Column {
         visible:!lesson.complete&&lesson.firstFailure>=0
         width:parent.width;spacing:7
-        Para {strong:true;color:Theme.amber;text:"Осталось выполнить   "+(lesson.rules.length-lesson.done)+" из "+lesson.rules.length}
+        Row {
+            width:parent.width;spacing:9
+            Image {
+                id:missingLink;objectName:"missingLinkCat"
+                visible:lesson.rules[lesson.firstFailure]?.type==="link"
+                source:visible?"qrc:/art/netcat/error.png":""
+                width:38;height:38;fillMode:Image.PreserveAspectFit;mipmap:true;Accessible.ignored:true
+            }
+            Para {
+                anchors.verticalCenter:parent.verticalCenter
+                width:parent.width-(missingLink.visible?missingLink.width+parent.spacing:0)
+                strong:true;color:Theme.amber
+                text:"Осталось выполнить   "+(lesson.rules.length-lesson.done)+" из "+lesson.rules.length
+            }
+        }
         Para {
             text:!parent.visible?"":lesson.repair?.text||lesson.explain(lesson.rules[lesson.firstFailure])||lesson.rules[lesson.firstFailure]?.label||""
             muted:false

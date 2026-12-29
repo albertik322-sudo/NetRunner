@@ -27,13 +27,14 @@ Rectangle {
                     onPressed:app.dragKind=entry.modelData
                     onPositionChanged:function(e){
                         if(!pressed)return
+                        app.dragModifiers=e.modifiers
                         app.dragPoint=mapToItem(app.surface,e.x,e.y)
                         if(e.x>width)app.moving=true
                     }
                     onCanceled:{app.moving=false;app.dragKind=""}
                     onReleased:function(e){
                         let p=mapToItem(app.board,e.x,e.y)
-                        if(app.moving&&app.board.contains(p))app.put(entry.modelData,app.board.worldX(p.x),app.board.worldY(p.y))
+                        if(app.moving&&app.board.contains(p))app.put(entry.modelData,app.board.worldX(p.x),app.board.worldY(p.y),e.modifiers)
                         else if(!app.moving){uiAudio.play(entry.modelData);app.changeTool(app.tool===entry.modelData?"select":entry.modelData)}
                         app.moving=false;app.dragKind=""
                     }
@@ -47,7 +48,7 @@ Rectangle {
     }
     Column {
         anchors.bottom:parent.bottom;anchors.bottomMargin:8;anchors.horizontalCenter:parent.horizontalCenter;spacing:6
-        Btn {symbol:"file-plus";help:"Новая схема";width:44;onClicked:app.loadExample(-1)}
+        Btn {helpArt:"new";symbol:"file-plus";help:"Новая схема";width:44;onClicked:app.loadExample(-1)}
         Btn {visible:app.fullPanel||!!sim.lesson.goal;symbol:"calculator";help:"Расчёт подсети";width:44;onClicked:app.openModal("calc")}
         Btn {visible:app.fullPanel;symbol:"chalkboard-teacher";help:"Редактор заданий";width:44;onClicked:app.openModal("teacher")}
     }

@@ -29,7 +29,7 @@ if(QCoreApplication::arguments().contains("--arrival-check")){
         expect(!fx->acceptedMouseButtons(),kind+" no mouse grab");
     };
     auto add=[&](QString kind,double x,double y){
-        expect(QMetaObject::invokeMethod(w,"put",Q_ARG(QVariant,kind),Q_ARG(QVariant,x),Q_ARG(QVariant,y)),
+        expect(QMetaObject::invokeMethod(w,"put",Q_ARG(QVariant,kind),Q_ARG(QVariant,x),Q_ARG(QVariant,y),Q_ARG(QVariant,0)),
                "place "+kind);
         return w->property("selected").toInt();
     };
@@ -89,6 +89,10 @@ if(QCoreApplication::arguments().contains("--arrival-check")){
     click("Параметры редактора");click("motionToggle");click("Закрыть  ·  Esc");
     const int quiet=add("camera",100,170);
     expect(quiet>0&&!cue(quiet),"respect reduced motion");
+    b->example(-1);settle();
+    b->add("pc",-125,0);b->add("pc",125,0);settle(110);
+    click("Кабель");click("node1");click("node2");
+    expect(b->links().size()==1&&!findItem(w->contentItem(),"cableLatch3-0"),"reduced motion plugs the cable without a cue");
     settle(1000);
     expect(!count(),"no remaining timers after disabling motion");
     qInfo()<<"Placement checks"<<passed<<"failed"<<failed;

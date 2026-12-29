@@ -58,6 +58,7 @@ Rectangle {
                 delegate:Btn {
                     required property var modelData
                     compact:true;text:modelData[1];Layout.fillWidth:true
+                    helpArt:({"cli":"console","routes":"route","radio":"router"})[modelData[0]]||""
                     help:({"equipment":"Управление устройством и журнал обмена с другими узлами","config":side.host?"Выбрать сетевую карту, настроить адрес и проверить связь":"Включить порт и настроить передачу данных","radio":"Задать имя сети, настройки подключения и канал Wi-Fi","table":"Посмотреть выученные адреса и состояние сети","routes":"Добавить статический маршрут и проверить таблицу маршрутизации","web":"Открыть сайт внутри схемы и настроить прокси","cli":"Ввести команды и просмотреть ответы устройства","physical":"Питание, разъёмы и модули расширения"})[modelData[0]]||""
                     Layout.minimumWidth:36
                     active:app.section===modelData[0]||((app.section==="subinterfaces"||app.section==="ipv6"&&side.router)&&modelData[0]==="config")||(app.section==="proxy"&&modelData[0]==="web");onClicked:{app.section=modelData[0];app.desiredPort=""}
@@ -66,10 +67,11 @@ Rectangle {
         }
         TabStrip {
             objectName:"deviceMore";width:parent.width;spacing:3;visible:side.dev&&!app.study.focusForm
-            Btn {visible:Theme.station(side.selectedData.type);objectName:"radioStationTab";text:"Wi-Fi";symbol:"wifi-high";compact:true;active:app.section==="radio";onClicked:app.section="radio"}
+            Btn {visible:Theme.station(side.selectedData.type);objectName:"radioStationTab";text:"Wi-Fi";symbol:"wifi-high";compact:true;active:app.section==="radio";onClicked:app.section="radio"
+                helpArt:"wifi";help:"Посмотреть доступные сети, выбрать точку доступа и подключиться к ней."}
             Btn {visible:side.isSwitch;objectName:"switchingTab";text:"Коммутация";compact:true;help:"Виртуальные сети, дерево STP, группы каналов и VTP";active:app.section==="switching";onClicked:app.section="switching"}
             Btn {visible:side.isSwitch;objectName:"protectionTab";text:"Защита";symbol:"shield-check";compact:true;help:"DHCP Snooping, DAI, IP Source Guard, учебная проверка и журнал блокировок";active:app.section==="protection";onClicked:app.section="protection"}
-            Btn {visible:side.router;objectName:"routerProtocols";text:side.selectedData.type==="firewall"?"Экран и протоколы":"Протоколы";compact:true;help:"Маршрутизация OSPF, OSPFv3 для IPv6, RIPv2, EIGRP и BGP, фильтрация ACL, резервный шлюз HSRP, NAT и VPN";active:app.section==="protocols";onClicked:app.section="protocols"}
+            Btn {helpArt:side.selectedData.type==="firewall"?"firewall":"route";visible:side.router;objectName:"routerProtocols";text:side.selectedData.type==="firewall"?"Экран и протоколы":"Протоколы";compact:true;help:"Маршрутизация OSPF, OSPFv3 для IPv6, RIPv2, EIGRP и BGP, фильтрация ACL, резервный шлюз HSRP, NAT и VPN";active:app.section==="protocols";onClicked:app.section="protocols"}
             Btn {visible:side.accessPoint||side.isSwitch;objectName:"snmpEntry";text:side.accessPoint||parent.width>363?"SNMP":"";active:app.section==="snmp";symbol:"pulse";compact:true;help:"IPv4 управления, агент SNMP, нагрузка портов и события";onClicked:app.section="snmp"}
             Btn {visible:side.server;text:"Службы";help:"Настроить выдачу адресов, имена, сайт, время, журнал и файлы";symbol:"gear";compact:true;active:app.section==="services";onClicked:app.section="services"}
             Btn {visible:side.host||side.router;objectName:"networkTools";text:!side.router&&(!side.server&&!Theme.station(side.selectedData.type)||parent.width>378)?"Инструменты":"";symbol:"wrench";help:"Инструменты сети, время, журнал и передача файлов";compact:true;active:app.section==="tools"||app.section==="snmp";onClicked:app.section="tools"}
