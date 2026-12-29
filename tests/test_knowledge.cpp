@@ -91,7 +91,7 @@ int main(int argc,char** argv){
                 expect((values.size()==count||values.size()==count+1)&&!values.contains("")&&values.value(count-1).size()>=20,id+" cells");
                 for(auto term:values.value(count).split(' ',Qt::SkipEmptyParts))expect(keys.contains(term),id+" related "+term);
             }
-        }else expect(QStringList{"cost","route","radio","subnet","air","shadow"}.contains(kind),id+" diagram type");
+        }else expect(QStringList{"cost","route","radio","spectrum","subnet","air","shadow"}.contains(kind),id+" diagram type");
     }
     expect(illustrated.size()==terms.size(),"complete coverage of figures");
     auto quiet=book.onAir(0,0),busy=book.onAir(22,0),away=book.onAir(22,2),shared=book.onAir(22,1);
@@ -111,6 +111,22 @@ int main(int argc,char** argv){
         previous=model["wavelength"].toDouble();
         expect(book.reflection(band,0,false).value("reflected").toDouble()<model["reflected"].toDouble(),"material effect");
         expect(book.reflection(band,2,true).value("phase")!=model["phase"],"position matters");
+    }
+    expect(!book.reflection(24,0,true).contains("spectrum"),"ordinary reflection lesson skips the plot");
+    expect(book.channelExample(24,0,true,80).isEmpty()&&book.channelExample(50,0,true,17).isEmpty(),
+           "reject invalid channel widths");
+    for(int band:{24,50,60})for(int width:{20,40,80,160}){
+        if(band==24&&width>40)continue;
+        const auto example=book.channelExample(band,0,true,width);
+        const auto chart=example["spectrum"].toMap();
+        const auto tones=chart["levels"].toList();
+        expect(!tones.isEmpty()&&tones.size()==chart["offsets"].toList().size(),"F1 spectrum bins");
+        expect(chart["center"]==example["frequency"]&&num(chart,"width")==width,"F1 channel metadata");
+        expect(chart["mean"]==example["power"],"F1 chart and diagram use one path");
+        expect(tones!=book.channelExample(band,2,true,width)["spectrum"].toMap()["levels"].toList(),
+               "moving the receiver changes actual carrier levels");
+        expect(tones!=book.channelExample(band,0,false,width)["spectrum"].toMap()["levels"].toList(),
+               "reflector affects carrier levels");
     }
     std::cout<<registry.size()<<" illustrations, "<<animated<<" animated flows with "<<steps<<" steps, "<<tables<<" tables\n";
     QSet<QString> prompts,tokens;
@@ -180,6 +196,22 @@ int main(int argc,char** argv){
         ++originalCount;
     }
     expect(originalCount==book.total(),"old key checked for every case");
+    const QMap<QString,int> investigations={
+        {"radiowave",45},{"wallloss",45},{"directray",45},
+        {"radioecho",46},{"excessdelay",46},{"rfcut",46},{"wavepulse",46},{"wavefront",46},
+        {"phy_rate",47},{"ofdm",47},{"subcarrier",47},{"selectivefade",47},{"fieldresponse",47},
+        {"adjacent",48},{"uplinkmargin",49},{"returnpath",49},{"rfshadow",50}
+    };
+    QSet<int> checkedLabs;
+    for(auto at=investigations.cbegin();at!=investigations.cend();++at){
+        const auto topic=book.topic(at.key());
+        expect(num(topic,"lesson")==at.value(),at.key()+" opens relevant wave practice");
+        if(checkedLabs.contains(at.value()))continue;
+        checkedLabs<<at.value();
+        expect(bridge.example(at.value())&&flag(bridge.lesson(),"wavePractice"),at.key()+" opens real topology");
+        expect(!bridge.waveSurvey(1.5,false)["meters"].toList().isEmpty(),at.key()+" on-site RF reading");
+        expect(bridge.grade().contains(false),at.key()+" no credit just for opening F1");
+    }
     // Open each editable laboratory that a topic can point to. Check all
     // actions in the laboratory, including steps after the initial jump.
     int labs=0,actions=0,alternates=0;

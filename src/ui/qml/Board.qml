@@ -323,7 +323,7 @@ Rectangle {
             if(board.planMode)board.togglePlan()
             board.relief=false;board.showDistances=false;board.clearTuning()
             board.airPage=false;board.initialRadio=({})
-            board.showCoverage=[13,14,15].includes(network.practiceId)
+            board.showCoverage=[13,14,15].includes(network.practiceId)||!!network.lesson.wavePractice
             board.suppressCoverage=false;board.heatMap=false;board.editedWall=null;board.offsets=({})
         }
     }
@@ -1042,6 +1042,7 @@ Rectangle {
                     cursorShape:board.probing?(Theme.hosts.includes(dev.modelData.type)?Qt.CrossCursor:Qt.ForbiddenCursor):board.cabling?(dev.incompatible?Qt.ForbiddenCursor:Qt.CrossCursor):pressed?Qt.ClosedHandCursor:Qt.PointingHandCursor
                     property point down
                     property bool dragging:false
+                    property bool keepLesson:false
                     property string token:"node"+dev.uid
                     property string portName:""
                     function hoverPort(x,y){
@@ -1055,21 +1056,24 @@ Rectangle {
                     ToolTip.text:board.probing?(!Theme.hosts.includes(dev.modelData.type)?"Выберите конечный узел":!dev.modelData.ip&&!dev.modelData.ip6?"Настроить адрес":app.sourceId?"Получатель ICMP":"Отправитель ICMP"):dev.incompatible?"Порт занят или нужен другой кабель":Theme.labels[dev.modelData.type]+" · "+dev.modelData.name+
                         (board.planMode&&dev.modelData.type==="ap"&&dev.modelData.ssid?"\nСеть   "+dev.modelData.ssid:"")+
                         (dev.modelData.ip?"\nIPv4   "+dev.modelData.ip:"")+(dev.modelData.ip6?"\nIPv6   "+dev.modelData.ip6:"")+"\n"+(board.cabling?"Выбрать конец кабеля":"Двойной щелчок открывает терминал")
-                    onPressed:function(e){board.forceActiveFocus();hoverPort(e.x,e.y);tooltip.hide(token);down=mapToItem(board,e.x,e.y);dragging=false}
+                    onPressed:function(e){board.forceActiveFocus();hoverPort(e.x,e.y);tooltip.hide(token);down=mapToItem(board,e.x,e.y);dragging=false;keepLesson=false}
                     onPositionChanged:function(e){
                         if(!pressed){hoverPort(e.x,e.y);return}
                         if(board.cabling||board.probing)return
                         let p=mapToItem(board,e.x,e.y)
                         if(!dragging&&Math.abs(p.x-down.x)+Math.abs(p.y-down.y)<4)return
-                        // Opening the inspector during a plan drag would
-                        // resize the viewport under the pointer.
-                        if(!dragging&&!dev.selected&&!board.planMode)board.app.select(dev.uid)
+                        // Keep the live readings in view during a radio exercise.
+                        // A click still opens the inspector and a group stays selected.
+                        if(!dragging){
+                            keepLesson=dev.modelData.type==="ap"&&board.app.pane==="lab"&&sim.lesson.wavePractice===true
+                            if(!dev.selected&&!board.planMode&&!keepLesson)board.app.select(dev.uid)
+                        }
                         dragging=true
-                        board.drag(board.planMode&&!dev.selected?[dev.uid]:board.app.selection,p.x-down.x,p.y-down.y)
+                        board.drag((board.planMode||keepLesson)&&!dev.selected?[dev.uid]:board.app.selection,p.x-down.x,p.y-down.y)
                     }
                     onReleased:function(e){
                         if(dragging){
-                            const pick=board.planMode&&!dev.selected?dev.uid:0
+                            const pick=board.planMode&&!dev.selected&&!keepLesson?dev.uid:0
                             board.finishDrag()
                             if(pick)board.app.select(pick)
                             return

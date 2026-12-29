@@ -3,6 +3,7 @@
 #include <QFile>
 #include <QSet>
 #include <iostream>
+#include <limits>
 
 static int checks=0,failures=0;
 #define EXPECT(expr) do{++checks;if(!(expr)){std::cerr<<"FAIL #"<<id<<" line "<<__LINE__<<": "<<#expr<<"\n";++failures;}}while(false)
@@ -119,6 +120,15 @@ int main(int argc,char** argv){
     b.moveItems({Map{{"id",1},{"x",229},{"y",-135}}});pass();
     b.moveItems({Map{{"id",1},{"x",10},{"y",10}}});fail(0);
     start(15);radio(4,1,"Other");radio(3,11);radio(1,11);pass();radio(4,10,"Other");fail(1);
+    // A silent or far-away AP stops contributing interference, but that
+    // does not change the occupied frequency bands in the channel-plan lab.
+    start(15);
+    auto other=b.info(4)["radio"].toMap();
+    other["op"]="radio";other["load"]=0;EXPECT(b.configure(4,other));fail(1);
+    other["load"]=55;EXPECT(b.configure(4,other));
+    b.moveItems({Map{{"id",4},{"x",10500},{"y",100}}});fail(1);
+    other["channel"]=13;EXPECT(b.configure(4,other));pass();
+    other["width"]=40;EXPECT(b.configure(4,other));fail(1);
     start(16);
     for(int n:{3,4,5})cli(n,"spanning-tree mode rapid-pvst\nspanning-tree priority "+QString::number((7-n)*4096));
     pass();
@@ -240,6 +250,7 @@ int main(int argc,char** argv){
     dns(6,"A booking.test 10.44.1.5");
     cli(5,"ip dhcp excluded-address 10.44.0.2 10.44.0.10\nip dhcp pool LAB\nnetwork 10.44.0.0 255.255.255.0\ndefault-router 10.44.0.1\ndns-server 10.44.0.65");
     fail(0);cli(5,"ip dhcp excluded-address 10.44.0.64 10.44.0.65");pass();
+#include "ChoiceWaves.inc"
     EXPECT(covered.size()==b.library().size()-1);
 
     // Reusing a lesson code must not loosen a teacher's literal criteria.
@@ -250,9 +261,12 @@ int main(int argc,char** argv){
     // old diagrams or filenames in NetTracer.
     if(app.arguments().size()==3&&app.arguments().at(1)=="--previous"){
         QFile source(app.arguments().at(2));EXPECT(source.open(QIODevice::ReadOnly));
-        auto rows=QJsonDocument::fromJson(source.readAll()).toVariant().toList();EXPECT(rows.size()==covered.size());
+        auto rows=QJsonDocument::fromJson(source.readAll()).toVariant().toList();
+        EXPECT(rows.size()==44||rows.size()==covered.size());
+        QSet<int> checked;
         for(const auto& item:rows){
             start(num(item.toMap(),"code"));
+            EXPECT(id>=1&&id<=rows.size()&&!checked.contains(id));checked.insert(id);
             auto doc=b.snapshot();auto lesson=item.toMap()["lesson"].toMap();
             lesson["used"]=List{0};doc["lesson"]=lesson;
             EXPECT(b.load(doc));EXPECT(b.practiceId()==id);EXPECT(num(b.lesson(),"edition")==2);EXPECT(b.lesson()["used"].toList()==List{0});

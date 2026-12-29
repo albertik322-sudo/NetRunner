@@ -116,6 +116,7 @@ struct Site {
     int streams=1;
     int guardNs=800;
     bool measured=false;
+    bool legacyControl=false; // Transient basic-rate PPDU on the primary 20 MHz.
     static constexpr double exponent=3.2;
     static double powerFromRadius(double radius){return 15+10*exponent*std::log10(radius/300.);}
     double levelAtOneMetre()const{
@@ -238,6 +239,7 @@ inline Sample sample(size_t apIndex,const std::vector<Site>& sites,const std::ve
     }
     const Site ap=client.link(sites[apIndex]);
     out.path=paths[apIndex];
+    if(ap.measured&&ap.wifi6!=sites[apIndex].wifi6)combine(out.path,ap);
     out.floor=ap.floorDbm();
     double share=1-ap.utilization;
     for(size_t j=0;j<sites.size();++j){

@@ -331,7 +331,7 @@ ApplicationWindow {
     property string leftTab: "devices"
     property bool editing: activeFocusItem && (activeFocusItem instanceof TextInput || activeFocusItem instanceof TextEdit)
     property bool freeKeys:!report.visible&&!knowledge.visible&&!finder.visible&&!modal&&!fileOpen.visible&&!fileSave.visible&&!top.menuOpen&&!timeline.optionsOpen
-    property bool canEdit: !editing && freeKeys
+    property bool canEdit: !editing && freeKeys && !stage.relief
     property var info: {let rev=revision; return sim.info(selected)}
     property alias board: stage
     property alias journal: timeline

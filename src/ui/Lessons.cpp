@@ -1,6 +1,7 @@
 #include "Bridge.h"
 #include "GuardTrial.h"
 #include "OspfWire.h"
+#include "RadioProbe.h"
 #include <QSet>
 #include <QCryptographicHash>
 #include <QFutureWatcher>
@@ -43,12 +44,14 @@ Map demo(){
 List builtins(){
     List list;
     list<<Map{{"name","Сеть учебного центра"},{"description","Две подсети, DNS и HTTP. Проверьте путь от ПК1 до Сервера6."},{"doc",demo()}};
-    auto store=[&](Network& n,QString title,QString goal,QString theory,List rules){
+    auto store=[&](Network& n,QString title,QString goal,QString theory,List rules,int waveLevel=0){
         n.title=title;
         int code=int(list.size());
         int level=code<=8||code==13||(code>=24&&code<=33)?1:code<=10||code==14||code==15||code==16||code==19||code==36||code==44?2:3;
+        if(waveLevel)level=waveLevel;
         n.lesson={{"goal",goal},{"theory",theory},{"rules",rules},{"starter",n.snapshot()},
                   {"code",code},{"level",level},{"hintPrice",level==1?0:level==2?2:4}};
+        if(waveLevel)n.lesson["wavePractice"]=true;
         const auto previous=QCryptographicHash::hash(QJsonDocument::fromVariant(n.lesson).toJson(QJsonDocument::Compact),QCryptographicHash::Sha256);
         courseGoals(code,n.lesson);
         // Keep the exact pre-1.6 edition for migrating existing drafts.
@@ -147,10 +150,13 @@ List builtins(){
 #include "DefenseLessons.inc"
 #include "InteriorLessons.inc"
 #include "AddressLessons.inc"
+#include "WaveLessons.inc"
     return list;
 }
 }
 List Bridge::library()const{static const List items=builtins();return items;}
+
+#include "WavePractice.inc"
 
 QString Network::validateLesson(const Map& lesson){
     auto rules=lesson.value("rules").toList();
@@ -168,16 +174,21 @@ QString Network::validateLesson(const Map& lesson){
         if(!ok||index<0||index>=rules.size()||revealed.contains(index))return "Неверный список открытых подсказок.";
         revealed.insert(index);
     }
-    static const QSet<QString> kinds={"poolSafe","eigrp","eigrpReserve","accessGuard","tunnel","bgpPeer","bgpRoute","publish","adapter","hsrp","gatewayFailover","lanBuild","inspect","staticPath","inSubnet","vlanGateway","loopGuard","secureWifi","wifi","signal","fixed","obstacle","band","clear","root","rapid","blocked","lacp","failover","vtp","dynamic","ntp","syslog","file","aclDrop","relay","abr","link","ip","ping","vlan","interface","route","dhcp","dns","http","ospf","rip","nat","gateway","power","trunk","deny"};
+    static const QSet<QString> kinds={"wave","poolSafe","eigrp","eigrpReserve","accessGuard","tunnel","bgpPeer","bgpRoute","publish","adapter","hsrp","gatewayFailover","lanBuild","inspect","staticPath","inSubnet","vlanGateway","loopGuard","secureWifi","wifi","signal","fixed","obstacle","band","clear","root","rapid","blocked","lacp","failover","vtp","dynamic","ntp","syslog","file","aclDrop","relay","abr","link","ip","ping","vlan","interface","route","dhcp","dns","http","ospf","rip","nat","gateway","power","trunk","deny"};
     QSet<int> seen;
     for(auto observation:lesson.value("inspected").toList()){
-        int i=observation.toInt();
-        if(i<0||i>=rules.size()||seen.contains(i)||str(rules[i].toMap(),"type")!="inspect")
-            return "Проверьте список изученных кадров.";
+        const int i=QJsonValue::fromVariant(observation).toInt(-1);
+        auto item=rules.value(i).toMap();
+        if(i<0||i>=rules.size()||seen.contains(i)||(str(item,"type")!="inspect"&&!waveObservation(item)))
+            return "Проверьте список наблюдений в задании.";
         seen.insert(i);
     }
     for(auto raw:rules){
         auto m=raw.toMap();auto k=str(m,"type");QString v=str(m,"value");
+        if(k=="wave"&&(!flag(lesson,"wavePractice")||!waveCondition(v)||
+           num(lesson,"code")<45||num(lesson,"code")>50||!lesson.contains("starter")||
+           (num(m,"id")!=3&&!(num(lesson,"code")==48&&num(m,"id")==4))))
+            return "Проверьте условие опыта с волнами.";
         if(k=="inspect"&&(v.isEmpty()||v.size()>24))return "Укажите протокол для разбора.";
         if(!kinds.contains(k)||(num(m,"id")<1&&k!="lanBuild")||str(m,"label").isEmpty()||str(m,"label").size()>500||str(m,"hint").size()>2000||v.size()>280)return "Укажите устройство и описание каждой проверки.";
         if((k=="link"||k=="ping"||k=="deny"||k=="failover"||k=="eigrpReserve"||k=="gatewayFailover"||k=="aclDrop"||k=="ntp"||k=="syslog")&&(num(m,"value")<1||num(m,"id")==num(m,"value")))return "Для связи нужен номер другого устройства.";
@@ -222,6 +233,7 @@ bool Bridge::assign(Map task){
             if(k!="vlanGateway"&&!str(m,"port").isEmpty()&&!d->node->port(str(m,"port").toStdString())&&!(k=="interface"&&d->router()&&str(m,"port").contains('.')))return fail("Проверьте имя порта на "+d->name()+".");
             if((k=="ping"||k=="deny"||k=="failover"||k=="eigrpReserve"||k=="gatewayFailover"||k=="aclDrop"||k=="syslog"||k=="ntp"||k=="link")&&!net_->get(num(m,"value")))return fail("Нет второго устройства с таким номером.");
             if((k=="wifi"||k=="secureWifi"||k=="signal")&&!d->radioClient())return fail("Выберите устройство с Wi-Fi.");
+            if(k=="wave")return fail("Эта проверка относится к встроенному опыту с волнами.");
             if((k=="clear"||k=="band")&&d->type!="ap")return fail("Выберите точку доступа.");
             if((k=="adapter"||k=="ping"||k=="deny"||k=="failover"||k=="eigrpReserve"||k=="gatewayFailover"||k=="aclDrop"||k=="file"||k=="syslog"||k=="ntp"||k=="dns"||k=="http"||k=="ip"||k=="inSubnet"||k=="dhcp"||k=="gateway")&&!d->host())return fail("Для этой проверки нужен ПК или сервер.");
             if((k=="accessGuard"||k=="loopGuard"||k=="vlan"||k=="trunk"||k=="rapid"||k=="blocked"||k=="lacp"||k=="dynamic"||k=="vtp"||k=="root")&&d->type!="switch")return fail("Выберите коммутатор.");

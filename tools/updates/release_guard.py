@@ -11,6 +11,7 @@ QA_MARKERS = (
     '--provider-check', '--lease-check', '--lease-images', '--native6-check', '--native6-images', '--gre-check', '--gre-images', '--station-check', '--station-images', '--screen-check', '--screen-images', '--dns-check', '--dns-images', '--air-images',
     '--cable-check', '--cable-images', '--speed-check', '--speed-images', '--tree-check', '--tree-images', '--ospf-check', '--ospf-images', '--bgp-check', '--bgp-images', '--ipv6-check', '--ipv6-images',
     '--room-check', 'roomDemoDark', 'roomFlat', 'InteractionRoom.inc',
+    'NetRunner-Updater-QA', 'NetRunner-Windows-QA', 'InteractionWaveClass.inc',
     '--arrival-check', '--palette-hover-check', '--canvas-check', '--canvas-images', '--choices-check', '--choices-images', '--pet-check', '--pet-images', '--draft-check',
     '--capture', '--test-ui', '--pan-test', '--dev-ui', '--ui-percent', '--qml-startup',
     '--samsung', '--virtual-display', '--screens', '--air-check',

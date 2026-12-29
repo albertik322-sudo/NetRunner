@@ -337,9 +337,53 @@ function gatewayStatus(port,router){
     if(!neighbors(port,router))return attention("Шлюз и компьютер должны иметь разные адреса в одной подсети. Сравните их префиксы.")
     return port.gateway===router.ip?null:attention("Сверьте поле «Основной шлюз» с адресом порта "+router.name+" со стороны компьютера.")
 }
-function status(s,id,sim,attempted,pingId){
+function waveMetric(v){
+    return Number.isFinite(v)?v.toFixed(1).replace(".",","):"—"
+}
+function waveLine(code,m){
+    if(!m?.id)return "Проверьте питание и радиомодули."
+    if(!m.intact)return "Верните исходные стены, этаж и место ноутбука. Включите расчёт волн на точке."
+    const level=waveMetric(m.level)+" дБм"
+    switch(code){
+    case 45:return "Потери  "+waveMetric(m.loss)+" дБ   ·   Приём  "+level
+    case 46:return "Путь  "+waveMetric(m.metres)+" м   ·   Эхо  "+m.echoes.length
+    case 47:return "Волна  "+waveMetric(m.wavelength)+" см   ·   PHY  "+m.phy+" Мбит/с"
+    case 48:return "AP"+m.id+" → Ноутбук"+m.station+"   ·   SINR  "+waveMetric(m.sinr)+" дБ"
+    case 49:return "Запас ответа  "+waveMetric(m.upMargin)+" дБ"
+    case 50:return "Прямой  "+waveMetric(m.direct)+" дБм   ·   Эхо  "+(m.strongest<=-300?"нет":waveMetric(m.strongest)+" дБм")
+    default:return level
+    }
+}
+function waveStatus(s,id,sim,attempted,survey){
+    const field=survey||sim.waveSurvey(1.5,false)
+    const row=s.options.row
+    const rule=sim.lesson.rules?.[row]
+    if(!rule||rule.type!=="wave")return null
+    const m=field?.meters?.[rule.id===4?1:0]
+    if(!m?.intact)return attention(waveLine(id,m))
+    if(field.checks[row]){
+        if(id===46)return good(["Импульс выпущен. Сравните приход прямой волны и эха.",
+            "Путь с отражением найден. Сравните задержки копий.",
+            "Нижний срез отмечен. Запомните уровень приёма.","Верхний срез отмечен. Сравните его с нижним."][row])
+        return good(({passage:"Прямой луч проходит без потерь в стенах.",
+            level:"Уровень достаточен, ноутбук подключён.",
+            short:"Теперь длина волны не превышает 6 см.",fast:"Радиолиния поддерживает требуемый режим.",
+            sinr:"На этом месте сигнал достаточно сильнее помех.",
+            budget:"Обе мощности в пределах задания.",reply:"Запаса хватает для ответа.",
+            shadow:"Экран по-прежнему пересекает прямой луч.",bounce:"До ноутбука дошло достаточно сильное отражение."})[rule.value]||"Условие выполнено.")
+    }
+    if(!attempted)return null
+    if(id===48&&!field.loadOk)return attention("Верните нагрузку AP3 от 20 % и AP4 от 55 %. Проверьте питание обеих точек и места ноутбуков.")
+    if(id===46&&sim.lesson.inspected?.includes(row)&&!m.linked)
+        return attention("Наблюдение записано. Проверьте связь ноутбука с AP3.")
+    if(id===46&&rule.value==="paths"&&!m.reflections)
+        return attention("Включите отражения в настройках Wi-Fi точки доступа.")
+    return attention(s.tip)
+}
+function status(s,id,sim,attempted,pingId,survey){
     let options=s.options||{},mode=options.check||""
     if(s.missing)return attention(s.missing)
+    if(mode==="wave")return waveStatus(s,id,sim,attempted,survey)
     if(s.action==="place"){
         let n=sim.devices.filter(x=>x.type===s.extra||s.extra==="pc"&&x.type==="laptop").length
         if(n>=options.count)return good(s.extra==="pc"?"Компьютеров на схеме — "+n+".":"Коммутатор на месте.")
@@ -501,6 +545,17 @@ function status(s,id,sim,attempted,pingId){
 // the student already has an alternative working pair of addresses.
 function recovery(code,steps,sim,rule){
     if(!rule||!steps?.length)return null
+    if(rule.type==="wave"){
+        const row=sim.lesson.rules.findIndex(r=>r.type==="wave"&&r.id===rule.id&&r.value===rule.value)
+        const index=steps.findIndex(s=>s.options?.check==="wave"&&s.options.row===row)
+        if(index<0)return null
+        const step=steps[index],field=sim.waveSurvey(1.5,false)
+        const m=field.meters?.[rule.id===4?1:0]
+        if(!m?.intact)return {index:index,text:waveLine(code,m)+" Если только что изменили схему, нажмите Ctrl+Z.",button:"К шагу",preview:true}
+        if(code===48&&!field.loadOk)return {index:index,text:"На AP3 верните нагрузку от 20 %, на AP4 от 55 %. Сохраните оба рабочих места.",button:step.button}
+        if(rule.value==="paths"&&!m.reflections)return {index:index,text:"Включите отражения в Wi-Fi точки AP3 и снова откройте «Пути».",button:"Wi-Fi точки AP3",action:"reflections"}
+        return {index:index,text:step.body,button:step.button}
+    }
     if(code===29){
         const issue=lessonServer(sim.info(3))
         if(issue?.serverPort)return {index:0,action:"serverIp",text:issue.text,button:issue.button}

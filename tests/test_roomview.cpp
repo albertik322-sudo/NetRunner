@@ -1,4 +1,5 @@
 #include "RoomView.h"
+#include "RoomAnalysis.h"
 #include "RadioModel.h"
 #include <QElapsedTimer>
 #include <QFutureWatcher>
@@ -62,6 +63,25 @@ void survey(){
         EXPECT(m["crossings"].toList().size()==int(path.hits.size()));
         EXPECT(m["echoes"]==int(path.echoes.size())&&m["reflected"].toList().size()==int(path.echoes.size()));
         EXPECT(m["edges"]==int(path.edges.size())&&m["diffracted"].toList().size()==int(path.edges.size()));
+        EXPECT(m["arrivalNs"].isValid()&&qAbs(m["arrivalNs"].toDouble()-path.metres*1.e9/c0)<1.e-7);
+        const auto radius=m["fresnelRadius"].toDouble();
+        const auto lambda=c0/2437.e6;
+        EXPECT(qAbs(2.*std::hypot(path.metres*.5,radius)-path.metres-lambda*.5)<1.e-8);
+        const auto arrivals=m["arrivals"].toList();
+        EXPECT(arrivals.size()==qsizetype(1+path.echoes.size()+path.edges.size()));
+        auto earlier=-1.;
+        QSet<int> keys;
+        for(const auto& record:arrivals){
+            const auto r=record.toMap();
+            const auto length=r["distance"].toDouble();
+            EXPECT(length>=earlier&&length>=path.metres-1.e-8);
+            EXPECT(qAbs(r["time"].toDouble()-length*1.e9/c0)<1.e-7);
+            EXPECT(qAbs(r["delay"].toDouble()-(length-path.metres)*1.e9/c0)<1.e-5);
+            EXPECT(!keys.contains(r["key"].toInt()));
+            keys.insert(r["key"].toInt());
+            earlier=length;
+        }
+        EXPECT(keys.contains(0));
     };
     comparePath(1);
     v.setPresentation({{"selected",1}});
@@ -138,6 +158,106 @@ void survey(){
     settle(v,1);
 }
 
+void analyse(){
+    const Point a{-50,0,0},b{50,0,0};
+    const auto zone=room::Fresnel::first(10.,2437.);
+    EXPECT(zone.radius>.55&&zone.radius<.56);
+    EXPECT(room::Fresnel::first(10.,5180.).radius<zone.radius);
+    EXPECT(room::Fresnel::first(0,2437).radius==0);
+    Wall side{1,{-40,5},{40,5}};
+    EXPECT(zone.touches(side,a,b)); // interior of the wall, not its endpoints
+    std::swap(side.start,side.end);
+    EXPECT(zone.touches(side,b,a));
+    side.start.y=side.end.y=6;
+    EXPECT(!zone.touches(side,a,b));
+    side={1,{0,5},{0,90}};
+    EXPECT(zone.touches(side,a,b)); // edge inside, direct segment clear
+    side.storey=2;
+    EXPECT(!zone.touches(side,a,b));
+    EXPECT(zone.touches({7,{0,-100},{0,100}},a,b));
+    EXPECT(!zone.touches({7,{52,-100},{52,100}},a,b));
+
+    RoomView v;
+    EXPECT(v.spectrum().isEmpty());
+    auto ap=radio(8,-50);
+    ap["wifi6"]=true;
+    ap["band"]=50;
+    ap["channel"]=36;
+    ap["rfWidth"]=160;
+    const QVariantMap mirror{{"id",42},{"x",-200},{"y",20},{"x2",200},{"y2",20},
+        {"db24",80},{"db5",80},{"db6",80},{"material","metal"},{"title","Metal"}};
+    v.setProbe({50,0,1.5f});
+    v.setLayout({{"devices",QVariantList{ap}},{"walls",QVariantList{mirror}}});
+    const auto r=v.reading(),c=v.spectrum();
+    const auto db=c["levels"].toList(),offset=c["offsets"].toList();
+    const auto lines=c["lines"].toList();
+    EXPECT(db.size()==1992&&offset.size()==1992&&lines.size()==4);
+    EXPECT(c["width"]==160&&c["center"]==r["frequency"]);
+    EXPECT(r["echoes"].toInt()>0&&r["obstructions"].toList().isEmpty());
+    v.setSize(QSizeF(600,420));
+    auto projected=[&]{return v.property("track").toList();};
+    EXPECT(projected().isEmpty());
+    v.setPresentation({{"pathKey",room::firstEcho}});
+    const auto way=projected();
+    EXPECT(way.size()==3);
+    if(way.size()==3){
+        const auto first=way[0].toMap(),bounce=way[1].toMap(),last=way[2].toMap();
+        EXPECT(first["metres"]==0&&last["at"].toPointF()==v.pin());
+        EXPECT(std::abs(bounce["metres"].toDouble()-std::hypot(5.,2.))<1.e-6);
+        EXPECT(std::abs(last["metres"].toDouble()-std::hypot(10.,4.))<1.e-6);
+        EXPECT(QLineF(v.onFloor(bounce["at"].toPointF()),{0.,20.}).length()<.001);
+        v.setOrbit({37,33,1.8f});
+        EXPECT(projected().value(1).toMap()["at"]!=bounce["at"]);
+        EXPECT(projected().value(1).toMap()["metres"]==bounce["metres"]);
+    }
+    v.setPresentation({{"pathKey",room::firstEcho},{"echoes",false}});
+    EXPECT(projected().isEmpty());
+    v.setPresentation({{"pathKey",room::directPath}});
+    EXPECT(projected().size()==2);
+    v.setPresentation({});
+    if(db.size()==1992&&offset.size()==db.size()){
+        double mean=0;
+        int lo=0,hi=0;
+        for(int i=0;i<db.size();++i){
+            const auto power=db[i].toDouble();
+            EXPECT(std::isfinite(power)&&(!i||offset[i].toDouble()>offset[i-1].toDouble()));
+            if(power<db[lo].toDouble())lo=i;
+            if(power>db[hi].toDouble())hi=i;
+            mean+=std::pow(10.,power/10.);
+        }
+        EXPECT(std::abs(10.*std::log10(mean/db.size())-r["pointLevel"].toDouble())<1.e-6);
+        EXPECT(db[lo]==db[c["weakest"].toInt()]&&db[hi]==db[c["strongest"].toInt()]);
+        QSet<int> visible;
+        int prev=-1;
+        for(const auto& line:lines){
+            auto points=line.toList();
+            EXPECT(!points.isEmpty()&&points.first().toInt()==prev+1);
+            for(const auto& index:points){
+                EXPECT(index.toInt()>prev&&index.toInt()<db.size());
+                prev=index.toInt();visible.insert(prev);
+            }
+        }
+        EXPECT(visible.size()<340&&prev==1991);
+        EXPECT(visible.contains(c["weakest"].toInt())&&visible.contains(c["strongest"].toInt()));
+    }
+    auto corner=mirror;
+    corner["x"]=corner["x2"]=0;
+    corner["y"]=2;
+    v.setLayout({{"devices",QVariantList{ap}},{"walls",QVariantList{corner}}});
+    const auto screen=v.reading()["obstructions"].toList();
+    EXPECT(screen.size()==1&&!screen[0].toMap()["crossed"].toBool());
+    if(!screen.isEmpty()){
+        const auto hit=screen[0].toMap();
+        EXPECT(std::abs(hit["along"].toDouble()-5.)<1.e-6);
+        EXPECT(std::abs(hit["offset"].toDouble()-.2)<1.e-6);
+    }
+    ap["measured"]=false;
+    v.setLayout({{"devices",QVariantList{ap}}});
+    EXPECT(v.spectrum().isEmpty());
+    v.setLayout({});
+    settle(v,0);
+}
+
 void pulseRange(){
     int updates=0;
     RoomView v;
@@ -175,6 +295,12 @@ void pulseRange(){
     v.setLayout({{"devices",QVariantList{pc,distant}}});
     settle(v,1);
     EXPECT(v.reading()["level"].toDouble()<-112.&&range()==12.);
+    // An explicitly inspected path must reach the probe even below the
+    // visibility threshold used to trim the overview timeline.
+    v.setPresentation({{"paths",true},{"pathKey",room::directPath}});
+    EXPECT(range()>v.reading()["distance"].toDouble()+3.3);
+    v.setPresentation({});
+    EXPECT(range()==12.);
 }
 
 QVariantMap batch(int count,int start){
@@ -229,6 +355,7 @@ int main(int argc,char** argv){
     QGuiApplication app(argc,argv);
     if(app.platformName()!="offscreen")return 2;
     survey();
+    analyse();
     pulseRange();
     cancellation();
     EXPECT(app.allWindows().isEmpty());

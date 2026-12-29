@@ -238,12 +238,12 @@ void Network::syncWireless(){
         for(size_t i=0;i<sources.size();++i){
             auto& peer=transmitters[i]->radio;
             if(peer.ssid!=radio.ssid||(radio.band&&radio.band!=peer.band)||
-               probe.path(i).signal<radio.clientMode().link(sources[i]).threshold()-1e-6)continue;
+               probe.level(i,radio.clientMode())<radio.clientMode().link(sources[i]).threshold()-1e-6)continue;
             if(peer.security()!=radio.security()||(peer.band==60&&!radio.wifi6)){mismatch=true;continue;}
             candidates.push_back(i);
         }
         // Keep the current AP until another one is at least 8 dB stronger.
-        auto score=[&](size_t i){return probe.path(i).signal+(sources[i].id==radio.ap?8.:0.);};
+        auto score=[&](size_t i){return probe.level(i,radio.clientMode())+(sources[i].id==radio.ap?8.:0.);};
         std::stable_sort(candidates.begin(),candidates.end(),[&](size_t a,size_t b){return score(a)>score(b);});
         Device* target=nullptr;
         rf::Sample best;

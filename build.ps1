@@ -22,6 +22,7 @@ $CTest = Join-Path $QtHome 'Tools\CMake_64\bin\ctest.exe'
 $Ninja = Join-Path $QtHome 'Tools\Ninja'
 $OriginalPath = $env:Path
 $OriginalLogging = $env:QT_FORCE_STDERR_LOGGING
+$OriginalComSpec = $env:ComSpec
 $env:Path = "$Qt\bin;$Compiler;$Ninja;$OriginalPath"
 if (!$BuildDirectory) {
     $suffix = if ($CoreOnly) {'core'} elseif ($NoTests) {'app'} else {'tests'}
@@ -29,9 +30,13 @@ if (!$BuildDirectory) {
 }
 Push-Location -LiteralPath $PSScriptRoot
 try {
+    # Ninja embeds ComSpec in its commands. Some launchers provide a mix of
+    # forward and backward slashes that cmd.exe parses as command switches.
+    if ($OriginalComSpec) { $env:ComSpec = [System.IO.Path]::GetFullPath($OriginalComSpec) }
     $options = @('-S', $PSScriptRoot, '-B', $BuildDirectory, '-G','Ninja',
         "-DCMAKE_CXX_COMPILER=$Compiler\g++.exe", "-DCMAKE_PREFIX_PATH=$Qt",
-        "-DCMAKE_BUILD_TYPE=$Configuration", "-DNETTRACER_GUI=$(!$CoreOnly)", "-DBUILD_TESTING=$(!$NoTests)")
+        "-DCMAKE_BUILD_TYPE=$Configuration", "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
+        "-DNETTRACER_GUI=$(!$CoreOnly)", "-DBUILD_TESTING=$(!$NoTests)")
     & $CMake @options
     if ($LASTEXITCODE) {throw 'CMake configure failed.'}
     & $CMake --build $BuildDirectory --parallel $Jobs
@@ -46,6 +51,7 @@ try {
     }
 } finally {
     $env:Path=$OriginalPath
+    $env:ComSpec=$OriginalComSpec
     $env:QT_FORCE_STDERR_LOGGING=$OriginalLogging
     Pop-Location
 }

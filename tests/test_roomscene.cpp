@@ -1,4 +1,6 @@
 #include "RoomScene.h"
+#include "RoomAnalysis.h"
+#include "RoomMesh.h"
 #include <iostream>
 
 using namespace room;
@@ -60,6 +62,73 @@ int main(){
         }
     auto zoomed=Camera::fit(scene.bounds,{430,220},-18.,47.,2.3,{33,-30});
     EXPECT(QLineF(zoomed.pick(zoomed.project({1,1},10),10),{1,1}).length()<.001);
+    // Verify what is actually submitted to the GPU, independently of the QML labels.
+    Frame frame;
+    frame.scene=std::make_shared<Scene>(scene);
+    frame.camera=zoomed;
+    frame.path=path;
+    frame.probe={135.75f,41.5f,1.5f};
+    frame.fresnel=true;
+    frame.pathKey=directPath;
+    const auto direct=buildRays(frame);
+    int vertices=0;
+    bool rightFocus=true,unitNormals=true;
+    const QVector3D tx(-23.25f,41.5f,0),rx(135.75f,41.5f,0);
+    for(const auto& v:direct)if(v.kind==13){
+        const QVector3D p(v.x,v.y,v.z);
+        const double sum=((p-tx).length()+(p-rx).length())*.1;
+        rightFocus&=std::abs(sum-path.metres-net::rf::c0/(2.*2437.e6))<.00001;
+        unitNormals&=std::abs(QVector3D(v.nx,v.ny,v.nz).length()-1.)<.00001;
+        ++vertices;
+    }
+    EXPECT(vertices>100&&vertices%3==0&&rightFocus&&unitNormals);
+    auto sampled=buildRoom(frame).interfaces;
+    EXPECT(sampled.size()==18); // One central sheet, without the upstairs wall.
+    bool valid=true;
+    for(size_t i=0;i+2<sampled.size();i+=3){
+        valid&=sampled[i]>=0&&sampled[i]<=1&&sampled[i+1]>=0&&sampled[i+1]<=1;
+        valid&=sampled[i+2]==-1||sampled[i+2]==-2;
+        valid&=std::abs(scene.bounds.left()+sampled[i]*scene.bounds.width()-41.75)<.0001;
+    }
+    EXPECT(valid);
+    frame.solid=true;
+    EXPECT(buildRoom(frame).interfaces.size()==36);
+    frame.fresnel=false;
+    auto multi=scene;
+    multi.bounces=true;
+    frame.scene=std::make_shared<Scene>(multi);
+    // At 4 m both floor/ceiling orders are above the path cutoff.
+    frame.probe={16.75f,41.5f,.1f};
+    frame.path=multi.path(3,{16.75,41.5},.1);
+    EXPECT(!frame.path.echoes.empty());
+    int copies=0,doubles=0;
+    for(const auto& echo:frame.path.echoes){
+        frame.pathKey=firstEcho+copies++;
+        const auto mesh=buildRays(frame);
+        bool first=false,second=false,last=false,isolated=true;
+        float furthest=0;
+        for(const auto& v:mesh){
+            if(v.kind==12){
+                first|=std::abs(v.s-echo.firstLeg)<.0001;
+                second|=std::abs(v.s-echo.firstLeg-echo.middleLeg)<.0001;
+                last|=std::abs(v.s-echo.metres)<.0001;
+            }else{
+                isolated&=v.kind==11&&v.extra==1;
+                furthest=std::max(furthest,v.s);
+            }
+        }
+        EXPECT(first&&last&&isolated&&std::abs(furthest-echo.metres)<.0001);
+        if(echo.twice()){++doubles;EXPECT(second);}
+    }
+    EXPECT(doubles>0);
+    frame.pathKey=firstEdge+10;
+    EXPECT(buildRays(frame).empty()); // A stale selection must not flash the direct arrival.
+    frame.pathKey=firstEcho;
+    frame.echoes=false;
+    EXPECT(buildRays(frame).empty());
+    frame.paths=false;
+    frame.pathKey=allPaths;
+    EXPECT(buildRays(frame).empty());
     std::cout<<"room scene checks "<<checks<<" failed "<<failures<<"\n";
     return failures?1:0;
 }

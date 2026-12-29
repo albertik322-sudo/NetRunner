@@ -26,8 +26,8 @@ void main(){
     vec3 light=normalize(vec3(-.44,-.35,.86));
     if(kind<.5){
         float direct=max(0.,dot(n,light));
-        float rim=pow(1.-abs(dot(n,f.view.xyz)),3.);
-        rgb=rgb*(.73+.33*direct+.09*n.z)+vec3(.019,.032,.04)*rim;
+        float rim=pow(max(0.,1.-abs(dot(n,f.view.xyz))),3.);
+        rgb=rgb*(.71+.34*direct+.08*n.z)+vec3(.05,.085,.10)*rim;
         rgb+=.04*max(0.,n.x);
     }else if(kind<1.5){
         vec2 st=(world.xy-f.area.xy)/f.area.zw;
@@ -79,9 +79,24 @@ void main(){
             tail=step(0.,age)*(1.-smoothstep(0.,2.7,age));
             alpha=.16+.72*max(head,tail);
         }else alpha=.51+.47*max(head,tail);
-        rgb=mix(rgb,vec3(1.),min(.95,.88*head+.29*tail));
-    }else{
+        alpha=mix(alpha,.64+.35*max(head,tail),info.w);
+        rgb=mix(rgb,vec3(1.),min(.95,.82*head+.24*tail));
+    }else if(kind<12.5){
+        // The glint is timed by distance along the entire broken ray.
+        float rel=f.propagation.x-uv.x;
+        float impact=step(-.0001,rel)*(1.-smoothstep(.0,.93,max(0.,rel)));
         rgb=rgb*(.84+.33*max(0.,dot(n,light)));
+        rgb=mix(rgb,vec3(1.),.92*impact);
+        if(f.propagation.x>=0.)alpha=.58+.42*impact;
+    }else{
+        float side=abs(dot(normalize(n),f.view.xyz));
+        float rim=1.-smoothstep(.04,.47,side);
+        float ring=1.-smoothstep(.0,max(.012,1.35*fwidth(uv.x)),abs(uv.x));
+        float section=abs(fract(uv.y*8.+.5)-.5);
+        float seam=(1.-smoothstep(.0,max(.021,fwidth(uv.y)*8.),section))
+                   *(1.-smoothstep(.75,1.,abs(uv.x)));
+        alpha=clamp(.06+.31*rim+.26*ring+.15*seam,0.,.78);
+        rgb=mix(rgb,vec3(.78,1.,.89),dark*(.5*rim+.24*ring));
     }
     fragColor=vec4(clamp(rgb,0.,1.),alpha);
 }

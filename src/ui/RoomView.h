@@ -25,6 +25,7 @@ class RoomView : public QQuickRhiItem {
     Q_PROPERTY(QRectF bounds READ bounds NOTIFY layoutChanged)
     Q_PROPERTY(QVariantList radios READ radios NOTIFY surveyChanged)
     Q_PROPERTY(QVariantList markers READ markers NOTIFY markersChanged)
+    Q_PROPERTY(QVariantList track READ track NOTIFY markersChanged)
     Q_PROPERTY(QVariantMap reading READ reading NOTIFY surveyChanged)
     Q_PROPERTY(QPointF pin READ pin NOTIFY markersChanged)
     Q_PROPERTY(double pixelsPerMetre READ pixelsPerMetre NOTIFY markersChanged)
@@ -54,11 +55,14 @@ public:
     QRectF bounds()const;
     QVariantList radios()const;
     QVariantList markers()const;
+    QVariantList track()const;
     QVariantMap reading()const;
     QPointF pin()const;
     double pixelsPerMetre()const;
     Q_INVOKABLE QPointF onFloor(QPointF at)const;
     Q_INVOKABLE QVariantMap hit(QPointF at)const;
+    // Computed on demand for the channel inspector, never per GPU frame.
+    Q_INVOKABLE QVariantMap spectrum()const;
 signals:
     void layoutChanged();
     void presentationChanged();

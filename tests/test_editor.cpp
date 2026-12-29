@@ -69,7 +69,7 @@ int main(int argc,char** argv){
         EXPECT(check.open(network)&&check.snapshot()==peer.snapshot());
         peer.discardRecovery();local.discardRecovery();
     }
-    EXPECT(b.library().size()==45);
+    EXPECT(b.library().size()==51);
     for(int i=0;i<b.library().size();++i){
         EXPECT(b.example(i));auto doc=b.snapshot();EXPECT(b.save(url("Сеть.ntt")));
         EXPECT(b.open(url("Сеть.ntt")));EXPECT(doc==b.snapshot());EXPECT(!b.dirty());
@@ -230,6 +230,28 @@ int main(int argc,char** argv){
                 EXPECT(path);
                 break;
             }
+            case 45:b.moveItems({Map{{"id",3},{"x",-80},{"y",160}}});break;
+            case 46:{
+                EXPECT(b.observeWave("pulse",3,120,0,1.5,1,false));
+                EXPECT(b.observeWave("paths",3,120,0,1.5,1,false));
+                EXPECT(b.observeWave("slice",3,120,0,.4,1,false));
+                EXPECT(b.observeWave("slice",3,120,0,2.1,1,false));
+                break;
+            }
+            case 47:case 48:{
+                auto ap=b.info(3)["radio"].toMap();
+                ap["op"]="radio";
+                if(i==47){ap["band"]=50;ap["width"]=80;ap["channel"]=36;}
+                else ap["channel"]=1;
+                EXPECT(b.configure(3,ap));
+                break;
+            }
+            case 49:{
+                auto ap=b.info(3)["radio"].toMap();ap["op"]="radio";ap["powerDbm"]=16;
+                EXPECT(b.configure(3,ap));
+                b.moveItems({Map{{"id",3},{"x",0},{"y",180}}});break;
+            }
+            case 50:b.moveItems({Map{{"id",3},{"x",-120},{"y",-110}}});break;
             case 36:{
                 EXPECT(b.configure(3,{{"op","power"}}));EXPECT(b.configure(3,{{"op","module"}}));
                 EXPECT(b.configure(3,{{"op","power"}}));EXPECT(b.connectPorts(2,"eth0",3,"eth1","auto",10)>0);

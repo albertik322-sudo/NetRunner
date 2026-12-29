@@ -1,4 +1,5 @@
 #include "RoomMesh.h"
+#include "RoomAnalysis.h"
 #include "RoomDevices.h"
 #include <map>
 
@@ -8,7 +9,7 @@ using V=QVector3D;
 using UV=QVector2D;
 constexpr float base=-15.f;
 constexpr float roof=15.f;
-enum Material { Hardware=0, Floor=1, Shadow=2, Beacon=3, Plaster=4, Edge=10, Pulse=11, Contact=12 };
+enum Material : int { Hardware=0, Floor=1, Shadow=2, Beacon=3, Plaster=4, Edge=10, Pulse=11, Contact=12, Zone=13 };
 
 Vertex vertex(V p,V n,const QColor& c,UV st,int kind,float extra,V local={}){
     return {p.x(),p.y(),p.z(),n.x(),n.y(),n.z(),c.redF(),c.greenF(),c.blueF(),c.alphaF(),
@@ -60,15 +61,28 @@ void addWall(Architecture& m,const Frame& f,const net::rf::Wall& wall){
     const QColor top=side.lighter(f.dark?164:134);
     side.setAlphaF(glass?.20f:f.solid?1.f:.46f);
     auto& shell=f.solid&&!glass?m.solid:m.partitions;
+    auto sampleFace=[&](V offset){
+        const auto& bounds=f.scene->bounds;
+        // Negative slice coordinates select a vertical face. Draw only the
+        // sampled interval (10 cm above the floor to 10 cm below the ceiling).
+        for(int i:{0,1,3,0,3,2}){
+            const V p=((i&1)?b:a)+offset;
+            m.interfaces.push_back(float((p.x()-bounds.left())/bounds.width()));
+            m.interfaces.push_back(float((p.y()-bounds.top())/bounds.height()));
+            m.interfaces.push_back(i&2?-2.f:-1.f);
+        }
+    };
     // Transparent partitions have a single two-sided central face. Drawing both
     // surfaces would double the opacity of every glass pane.
     if(f.solid&&!glass){
         for(int sign:{-1,1}){
             const auto v=across*sign;
             quad(shell,a+v,b+v,b+v+up,a+v+up,normal*sign,side,Plaster+id,length,up.z());
+            sampleFace(v*1.005f);
         }
     }else{
         quad(shell,a,b,b+up,a+up,normal,side,Plaster+id,length,up.z());
+        sampleFace({});
     }
     for(int sign:{-1,1}){
         V p=sign==1?b:a;
@@ -109,13 +123,38 @@ void segment(Mesh& out,V a,V b,float radius,QColor color,float start,float end,f
         out.insert(out.end(),{p,q,r,p,r,s});
     }
 }
-void contact(Mesh& m,V p,float r,const QColor& ink){
+void contact(Mesh& m,V p,float r,const QColor& ink,float distance){
     const V top(0,0,r),left(r,0,0),down(0,r,0);
     const V around[]={left,down,-left,-down,left};
     for(int i=0;i<4;i++)for(int sign:{-1,1}){
         const auto n=(top*sign+around[i]+around[i+1]).normalized();
         for(auto offset:{top*sign,around[i],around[i+1]})
-            m.push_back(vertex(p+offset,n,ink,{},Contact,0));
+            m.push_back(vertex(p+offset,n,ink,{distance,0},Contact,0));
+    }
+}
+void ellipse(Mesh& out,const V& start,const V& end,const Fresnel& zone,bool dark){
+    if(zone.radius<=0.||start==end)return;
+    const V mid=(start+end)*.5f,axis=(end-start).normalized();
+    const V right=V::crossProduct(axis,std::abs(axis.z())>.95?V{0,1,0}:V{0,0,1}).normalized();
+    const V up=V::crossProduct(right,axis);
+    constexpr int rings=32,sections=24;
+    const QColor tint(dark?"#69f7d8":"#007968");
+    const float a=10*zone.major,b=10*zone.radius;
+    // Both foci, the polar axis and the cross section are in plan units.
+    // No X40 enlargement here, even when the carrier is magnified.
+    auto sample=[&](int i,int j){
+        const auto angle=net::rf::pi*i/rings;
+        const auto t=net::rf::pi*2.*j/sections;
+        const V radial=right*std::cos(t)+up*std::sin(t);
+        const float u=std::cos(angle),v=std::sin(angle);
+        const V normal=(axis*(b*u)+radial*(a*v)).normalized();
+        return vertex(mid+axis*(a*u)+radial*(b*v),normal,tint,
+                      {u,float(j)/sections},Zone,0);
+    };
+    for(int i=0;i<rings;++i)for(int j=0;j<sections;++j){
+        auto x=sample(i,j),y=sample(i,j+1),z=sample(i+1,j+1),w=sample(i+1,j);
+        if(i)out.insert(out.end(),{x,y,z});
+        if(i+1<rings)out.insert(out.end(),{x,z,w});
     }
 }
 } // namespace
@@ -145,7 +184,7 @@ Architecture buildRoom(const Frame& f){
         }
         auto& mesh=cache[{d.type,d.power}];
         if(mesh.empty())mesh=deviceMesh(d.type,d.power);
-        for(auto& v:mesh)
+        for(const auto& v:mesh)
             m.solid.push_back({at.x(),at.y(),at.z(),v.nx,v.ny,v.nz,v.r,v.g,v.b,1,
                                0,0,Hardware,0,v.x,v.y,v.z});
     }
@@ -155,34 +194,51 @@ Mesh buildRays(const Frame& f){
     Mesh out;
     const auto* ap=f.scene->find(f.path.id);
     if(!ap||!f.paths)return out;
+    // A changed receiver or display filter can remove the selected ray.
+    // Do not leave an orphaned arrival marker at the direct-path time.
+    if(f.pathKey<allPaths)return out;
+    if(f.pathKey>=firstEdge){
+        if(size_t(f.pathKey-firstEdge)>=f.path.edges.size())return out;
+    }else if(f.pathKey>=firstEcho&&(!f.echoes||size_t(f.pathKey-firstEcho)>=f.path.echoes.size()))return out;
     const double level=net::rf::elevation(f.scene->storey);
     auto v=[&](net::rf::Point p){return V(p.x,p.y,p.z-level);};
     const V start=v(ap->at),end(f.probe.x(),f.probe.y(),f.z());
-    const float width=std::clamp(.94/f.camera.scale,.065,3.);
+    if(f.fresnel)ellipse(out,start,end,Fresnel::first(f.path.metres,ap->band.frequency()),f.dark);
+    const bool solo=f.pathKey!=allPaths;
+    const float width=std::clamp((solo?1.54:.94)/f.camera.scale,.065,3.);
     auto ray=[&](std::initializer_list<V> points,QColor color,float radius){
         float dist=0;
         V a=start;
         for(auto b:points){
             const float length=(a-b).length()*.1f;
-            segment(out,a,b,radius*width,color,dist,dist+length,0);
-            if(b!=end)contact(out,b,3.8f*width,color.lighter(123));
+            segment(out,a,b,radius*width,color,dist,dist+length,solo?1:0);
+            if(b!=end)contact(out,b,3.8f*width,color.lighter(123),dist+length);
             dist+=length;
             a=b;
         }
     };
-    ray({end},f.dark?QColor("#9afafa"):QColor("#087b90"),1.1f);
-    for(const auto& hit:f.path.hits)
-        contact(out,start+(end-start)*hit.position,width*3.1f,QColor("#fe7b40"));
-    int count=0;
-    if(f.echoes)for(const auto& e:f.path.echoes){
-        if(++count>3)break;
-        const QColor ink=e.id<0?QColor("#e79bff"):QColor(f.dark?"#ffc25a":"#d58720");
+    double length=f.path.metres;
+    if(!solo||f.pathKey==directPath){
+        ray({end},f.dark?QColor("#9afafa"):QColor("#087b90"),1.1f);
+        for(const auto& hit:f.path.hits)
+            contact(out,start+(end-start)*hit.position,width*3.1f,QColor("#fe7b40"),hit.position*length);
+    }
+    if(f.echoes)for(size_t i=0;i<f.path.echoes.size();++i){
+        if(solo?firstEcho+int(i)!=f.pathKey:i>=3)continue;
+        const auto& e=f.path.echoes[i];
+        const bool horizontal=e.id<0||(e.twice()&&e.secondId<0);
+        const QColor ink=horizontal?QColor(f.dark?"#efb1ff":"#ad42a4"):QColor(f.dark?"#ffc25a":"#bb6200");
         if(e.twice())ray({v(e.point),v(e.second),end},ink,.86f);
         else ray({v(e.point),end},ink,.86f);
+        if(solo)length=e.metres;
     }
-    if(!f.path.edges.empty())
-        ray({v(f.path.edges.front().point),end},QColor(f.dark?"#bbabff":"#7353d6"),.93f);
-    contact(out,end,width*4.4f,QColor("#f9ffff"));
+    for(size_t i=0;i<f.path.edges.size();++i){
+        if(solo?firstEdge+int(i)!=f.pathKey:i!=0)continue;
+        const auto& e=f.path.edges[i];
+        ray({v(e.point),end},QColor(f.dark?"#86f5b0":"#08754d"),.93f);
+        if(solo)length=e.metres;
+    }
+    contact(out,end,width*4.4f,QColor("#f9ffff"),length);
     return out;
 }
 } // namespace room

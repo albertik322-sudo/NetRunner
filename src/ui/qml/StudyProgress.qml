@@ -10,7 +10,7 @@ Item {
     readonly property var tutor:app.study
     readonly property bool guided:tutor.starting
     readonly property bool active:!!sim.lesson.rules?.length
-    readonly property bool watchLeases:guided&&!!tutor.guide?.steps.some(s=>s.options?.check==="lease")
+    readonly property bool watchNetwork:guided&&!!tutor.guide?.steps.some(s=>["lease","wifi","wave"].includes(s.options?.check))
     readonly property var rules:sim.lesson.rules||[]
     readonly property int count:guided?tutor.count:rules.length
     readonly property bool complete:!!app.award.complete
@@ -100,6 +100,7 @@ Item {
         if(!active||complete||reviewed)return
         if(!guided){sim.previewGrade();return}
         let devices=sim.devices,links=sim.links,seen=sim.lesson.inspected||[]
+        const survey=sim.lesson.wavePractice?tutor.survey||sim.waveSurvey(1.5,false):null
         let next=tutor.guide.steps.map((raw,i)=>{
             let s=Steps.resolve(raw,devices,links,sim,sim.practiceId),k=s.action
             if(k==="inspect"){
@@ -107,7 +108,7 @@ Item {
                 return seen.some(n=>rules[n]?.type==="inspect"&&rules[n].value===s.extra)
             }
             if(k==="cable"||k==="place"||s.options?.check&&k!=="web"){
-                return !!Steps.status(s,sim.practiceId,sim,false,-1)?.ok
+                return !!Steps.status(s,sim.practiceId,sim,false,-1,survey)?.ok
             }
             return !!checks[i]
         })
@@ -127,8 +128,9 @@ Item {
     Connections {
         target:sim
         function onEdited(){meter.schedule()}
-        // An address can become usable after the student has opened the next step.
-        function onChanged(){if(meter.watchLeases&&!checkLater.running)meter.schedule()}
+        // A lease or a Wi-Fi association can settle after the student has
+        // opened the next step. Observe changes, never poll at frame rate.
+        function onChanged(){if(meter.watchNetwork&&!checkLater.running)meter.schedule()}
         function onPreviewReady(checks){if(!meter.guided)meter.accept(checks,meter.quiet);meter.quiet=false}
     }
     Connections {

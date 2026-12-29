@@ -146,15 +146,31 @@ void pulseGeometry(){
     auto ap=station();
     ap.at={0,0};
     auto centre=[](const Volume& v){return 4*((v.nz/2*v.ny+v.ny/2)*v.nx+v.nx/2);};
-    // At 0.1 m above the floor, image-source heights differ by 1.6 and
-    // 4.4 m. The floor echo may arrive first but be the weaker of the two.
-    const auto room=buildVolume(ap,{},QRectF(30,-10,20,20),1,true);
-    const int low=4*(room.ny/2*room.nx+room.nx/2);
-    int a=code(room.pulses,low),b=code(room.pulses,low+1);
+    // At 5.18 GHz, 4 m across and 0.1 m above the floor, the first floor
+    // return is near the TM reflection minimum. Of four physical echoes the
+    // two strongest are the ceiling, then floor -> ceiling (1.5+3+2.9 m).
+    const QRectF box(30,-10,20,20);
+    const auto room=buildVolume(ap,{},box,1,true);
+    auto bottom=[](const Volume& v){return 4*(v.ny/2*v.nx+v.nx/2);};
+    const int low=bottom(room);
     const double direct=std::hypot(4.,1.4);
-    EXPECT(matchesLength(std::min(a,b),std::hypot(4.,1.6)-direct));
-    EXPECT(matchesLength(std::max(a,b),std::hypot(4.,4.4)-direct));
+    EXPECT(matchesLength(code(room.pulses,low),std::hypot(4.,4.4)-direct));
+    EXPECT(matchesLength(code(room.pulses,low+1),std::hypot(4.,7.4)-direct));
     EXPECT(code(room.levels,low+2)>code(room.pulses,low+3)&&code(room.pulses,low+3)>0);
+    const auto path=receive(ap,{40.,0.,-14.},{},-1.e9,8,nullptr,true);
+    EXPECT(path.echoes.size()==4);
+    checkPulses(room,low,path);
+    EXPECT(code(room.levels,low)==level(path.signal));
+
+    // The legacy profile keeps only the two first-order returns. The
+    // stronger ceiling echo must occupy slot 0 even though it arrives later.
+    auto legacy=ap;
+    legacy.measured=false;
+    const auto original=buildVolume(legacy,{},box,1,true);
+    const int old=bottom(original);
+    EXPECT(matchesLength(code(original.pulses,old),std::hypot(4.,4.4)-direct));
+    EXPECT(matchesLength(code(original.pulses,old+1),std::hypot(4.,1.6)-direct));
+    EXPECT(code(original.levels,old+2)>code(original.pulses,old+3)&&code(original.pulses,old+3)>0);
 
     Wall panel{9,{20,-5},{20,5},80,80,80,Material::Metal,0,1};
     const auto edge=buildVolume(ap,{panel},QRectF(30,-10,20,20),1,false);

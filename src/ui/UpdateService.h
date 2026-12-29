@@ -10,6 +10,7 @@
 #include <QTemporaryDir>
 #include <QTimer>
 #include <memory>
+#include <optional>
 
 class QNetworkAccessManager;
 class QNetworkReply;
@@ -31,6 +32,8 @@ class UpdateService final : public QObject {
     Q_PROPERTY(bool enabled READ enabled CONSTANT)
     Q_PROPERTY(bool portable READ portable CONSTANT)
     Q_PROPERTY(bool automatic READ automatic WRITE setAutomatic NOTIFY changed)
+    Q_PROPERTY(bool statistics READ statistics WRITE setStatistics NOTIFY changed FINAL)
+    Q_PROPERTY(bool statisticsSaveFailed READ statisticsSaveFailed NOTIFY changed FINAL)
 public:
 #ifdef NETTRACER_QA
     explicit UpdateService(bool review, QObject* parent=nullptr);
@@ -50,8 +53,12 @@ public:
     bool available() const;
     bool enabled() const;
     bool automatic() const { return autoCheck; }
+    bool statistics() const { return shareVersions; }
+    bool statisticsSaveFailed() const { return pendingStatistics.has_value(); }
     bool portable() const { return standalone; }
     void setAutomatic(bool on);
+    void setStatistics(bool on);
+    Q_INVOKABLE bool saveStatistics();
     void start();
     Q_INVOKABLE void check();
     Q_INVOKABLE void download();
@@ -72,6 +79,10 @@ private:
     static constexpr bool reviewMode=false;
 #endif
     bool standalone = false, autoCheck = true, background = false;
+    bool shareVersions = false;
+    std::optional<bool> pendingStatistics = std::nullopt;
+    QString previousVersion;
+    qint64 restartedAt = 0;
     bool gettingFile = false, pendingDownload = false;
     QString current = "idle", message;
     QString installed;
@@ -114,7 +125,9 @@ private:
     void ioFailure(const QString& reason, QFileDevice::FileError code, int line=__builtin_LINE());
     bool writable();
     void processFeed();
-    static QNetworkRequest request(const QString& filename, bool file);
+    static QString updatedFrom(const QStringList& arguments, const QString& installed);
+    QByteArray takeUserAgent(bool file);
+    QNetworkRequest request(const QString& filename, bool file);
     static bool isPortable(const QString& dir);
     static QStringList arguments(const QString& dir, const QString& version, bool standalone);
     bool runVerified();

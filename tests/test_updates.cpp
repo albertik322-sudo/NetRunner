@@ -5,6 +5,7 @@
 #include <QJsonObject>
 #include <QFile>
 #include <QDebug>
+#include <algorithm>
 #include <iostream>
 
 using namespace ntupdate;
@@ -98,6 +99,66 @@ int main(int argc,char** argv){
     QObject::connect(&u,&UpdateService::offered,[&]{++offered;});
     QObject::connect(&u,&UpdateService::downloaded,[&]{++downloaded;});
     ok(u.enabled()&&u.state()=="idle"&&!u.available(),"starts without network");
+    ok(u.property("statistics").isValid()&&!u.property("statistics").toBool(),
+       "version statistics requires explicit opt-in");
+    ok(u.property("statisticsSaveFailed").isValid()&&!u.property("statisticsSaveFailed").toBool(),
+       "no version preference error at startup");
+    {
+        int changes=0;
+        UpdateService client(true);
+        UpdateHarness transport(&client);
+        transport.installed("1.8.0");
+        const QStringList restart{"NetRunner.exe","--updated-from=1.7.3"};
+        transport.restarted(restart);
+        client.start();
+        ok(transport.versionHeader()=="NetTracer-Updater" && transport.versionHeader(true)=="NetTracer-Updater",
+           "normal traffic reveals no version without opt-in, even after restart");
+        client.setAutomatic(false);
+        QObject::connect(&client,&UpdateService::changed,&client,[&changes]{++changes;});
+        ok(client.setProperty("statistics",true)&&client.statistics(),"opt in through the QML property");
+        client.setStatistics(true);
+        ok(changes==1 && !client.automatic() && transport.net.calls.isEmpty(),
+           "statistics independent from automatic checks, no extra requests");
+        bool saved=false;
+        ok(QMetaObject::invokeMethod(&client,"saveStatistics",Qt::DirectConnection,Q_RETURN_ARG(bool,saved))&&saved&&
+           !client.property("statisticsSaveFailed").toBool()&&changes==1&&client.statistics()&&
+           !client.automatic()&&transport.net.calls.isEmpty(),"retry after success is a no-op");
+        ok(transport.versionHeader(true)=="NetRunner-Updater/1.8.0","no transition on an EXE download");
+        ok(transport.versionHeader()=="NetRunner-Updater/1.8.0 (from 1.7.3)" &&
+           transport.versionHeader()=="NetRunner-Updater/1.8.0","first opted-in catalog check, once per restart");
+        transport.restarted(restart);
+        client.setStatistics(false);
+        ok(transport.versionHeader()=="NetTracer-Updater","withdraw before check");
+        client.setStatistics(true);
+        ok(transport.versionHeader()=="NetRunner-Updater/1.8.0","withdrawal clears pending prior version");
+        transport.restarted(restart);
+        transport.clockOffset(24*60*60);
+        ok(transport.versionHeader()=="NetRunner-Updater/1.8.0","no transition after a day");
+        transport.resetClock();
+        transport.restarted(restart);
+        transport.clockOffset(-1);
+        ok(transport.versionHeader()=="NetRunner-Updater/1.8.0","discard transition on clock rollback");
+        transport.resetClock();
+        transport.restarted(restart);
+        transport.clockOffset(24*60*60-1);
+        ok(transport.versionHeader()=="NetRunner-Updater/1.8.0 (from 1.7.3)","opted-in check within one day");
+        transport.resetClock();
+        for(const auto& arguments:QList<QStringList>{{"NetRunner.exe"},
+                {"NetRunner.exe","--updated-from=1.8.0"},{"NetRunner.exe","--updated-from=1.9.9"},
+                {"NetRunner.exe","--updated-from=01.7.3"},{"NetRunner.exe","--updated-from=1.2.3\r\nX-Test: secret"},
+                {"NetRunner.exe","--updated-from=1.0.0","--updated-from=1.2.0"},{"NetRunner.exe","private.ntt"}}){
+            transport.restarted(arguments);
+            ok(transport.versionHeader()=="NetRunner-Updater/1.8.0","ignore malformed or unrelated launch input");
+        }
+        transport.installed("bad\nversion");
+        transport.restarted(restart);
+        ok(transport.versionHeader()=="NetTracer-Updater","no unvalidated text in version headers");
+        transport.installed("1.9.9");
+        transport.restarted(restart);
+        transport.manifest();client.check();waitUntilIdle(client);
+        ok(transport.net.calls.size()==1 && transport.net.calls.first().rawHeader("User-Agent")=="NetRunner-Updater-QA",
+           "QA transport is separate even after user consent");
+    }
     u.start();ok(mock.net.calls.empty(),"review never schedules checks");
     auto feed=[&](UpdateResponse response){
         mock.net.responses.append(response);u.check();waitUntilIdle(u);
@@ -284,6 +345,9 @@ int main(int argc,char** argv){
     }
     ok(!u.install()&&last()["stage"]=="launch"&&last()["reason"]=="fileCheck"&&!last().contains("http"),"post-download verification");
     ok(!mock.net.unexpected&&mock.net.responses.isEmpty(),"no unexpected network probes");
+    ok(std::all_of(mock.net.calls.cbegin(),mock.net.calls.cend(),[](const auto& req){
+        return req.rawHeader("User-Agent")=="NetRunner-Updater-QA";
+    }),"mark QA calls independently of version consent");
     auto installed=UpdateHarness::args(false),portable=UpdateHarness::args(true);
     ok(installed.contains("/SILENT")&&installed.contains("/NORESTART")&&installed.contains("/NTPORTABLE=0")&&
        installed.contains("/NTRESTART=1")&&installed.contains("/NOCLOSEAPPLICATIONS"),"in-place install arguments");

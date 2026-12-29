@@ -1,5 +1,6 @@
 #include "RoomView.h"
 #include "RoomFrame.h"
+#include "RoomAnalysis.h"
 #include <QFutureWatcher>
 #include <QThreadPool>
 #include <QtConcurrentRun>
@@ -33,6 +34,7 @@ void RoomView::setLayout(const QVariantMap& value){
     data->active=data->loaded=data->failed=0;
     updateCamera();
     survey();
+    emit markersChanged();
     emit layoutChanged();
     emit progressChanged();
     launch();
@@ -75,16 +77,20 @@ void RoomView::setPresentation(const QVariantMap& value){
     const int selected=value["selected"].toInt();
     const bool needsSurvey=f.selected!=selected||f.dark!=dark;
     const bool oldEchoes=f.echoes,oldPaths=f.paths;
+    const int oldKey=f.pathKey;
     if(f.dark!=dark||f.solid!=solid||(f.scene->sites.size()>180&&f.selected!=selected))
         ++f.staticRevision;
     f.dark=dark;f.solid=solid;
     f.selected=f.scene->find(selected)?selected:0;
     f.echoes=value.value("echoes",true).toBool();
     f.paths=value.value("paths",true).toBool();
+    f.fresnel=value["fresnel"].toBool();
+    f.pathKey=f.paths?value.value("pathKey",allPaths).toInt():allPaths;
+    if(f.pathKey<allPaths||f.pathKey>firstEdge+1)f.pathKey=allPaths;
     f.section=value["section"].toBool();
     ++f.pathRevision;
     if(needsSurvey)survey();
-    else if(f.echoes!=oldEchoes||f.paths!=oldPaths)emit pulseRangeChanged();
+    else if(f.echoes!=oldEchoes||f.paths!=oldPaths||f.pathKey!=oldKey)emit pulseRangeChanged();
     emit presentationChanged();
     emit markersChanged();
     update();
@@ -148,13 +154,23 @@ double RoomView::pulseRange()const{
     const auto& p=f.path;
     if(p.id){
         constexpr double threshold=-112.;
-        if(p.directLevel>threshold)reach=std::max(reach,p.metres);
+        if(p.directLevel>threshold||(f.paths&&f.pathKey==directPath))
+            reach=std::max(reach,p.metres);
         auto include=[&](const auto& rays,size_t count){
             for(size_t i=0;i<std::min(count,rays.size());++i)
                 if(rays[i].dbm>threshold)reach=std::max(reach,rays[i].metres);
         };
         if(f.echoes)include(p.echoes,f.paths?3:2);
         include(p.edges,1);
+        const auto inspect=[&](const auto& rays,int first){
+            const int index=f.pathKey-first;
+            if(index>=0&&size_t(index)<rays.size())
+                reach=std::max(reach,rays[size_t(index)].metres);
+        };
+        if(f.paths){
+            if(f.echoes)inspect(p.echoes,firstEcho);
+            inspect(p.edges,firstEdge);
+        }
     }
     // Leave room for the slowest fade (1.66 * 2 m in roomfield.frag).
     return std::max(12.,reach+3.4);
@@ -182,6 +198,11 @@ int RoomView::wallCount()const{
 QRectF RoomView::bounds()const{return data->frame.scene->bounds;}
 QVariantList RoomView::radios()const{return data->radios;}
 QVariantMap RoomView::reading()const{return data->reading;}
+QVariantMap RoomView::spectrum()const{
+    const auto& f=data->frame;
+    const auto* ap=f.scene->find(f.path.id);
+    return ap?channelResponse(*ap,f.path):QVariantMap{};
+}
 void RoomView::survey(){
     auto& f=data->frame;
     const Scene& scene=*f.scene;
@@ -212,9 +233,10 @@ void RoomView::survey(){
         m["echoes"]=int(p.echoes.size());
         m["edges"]=int(p.edges.size());
         m["floor"]=std::any_of(p.echoes.begin(),p.echoes.end(),
-            [](const auto& e){return e.id==net::rf::floorEchoId;});
+            [](const auto& e){return e.id==net::rf::floorEchoId||e.secondId==net::rf::floorEchoId;});
         m["ceiling"]=std::any_of(p.echoes.begin(),p.echoes.end(),
-            [](const auto& e){return e.id==net::rf::ceilingEchoId;});
+            [](const auto& e){return e.id==net::rf::ceilingEchoId||e.secondId==net::rf::ceilingEchoId;});
+        describePaths(m,scene,p,{at.x(),at.y(),net::rf::elevation(scene.storey)+f.z()});
         QVariantList details;
         for(const auto& hit:p.hits){
             const auto title=hit.id<0?QStringLiteral("Перекрытие %1–%2").arg(-hit.id).arg(1-hit.id):
@@ -250,6 +272,37 @@ QVariantList RoomView::markers()const{
         list<<QVariantMap{{"id",ap.id},{"name",f.scene->title(ap.id)},{"ink",f.ink(i)},{"at",pt}};
     }
     return list;
+}
+QVariantList RoomView::track()const{
+    // The camera is orthographic. Project only the vertices of the chosen
+    // ray when it or the camera changes, then interpolate by path length.
+    const auto& f=data->frame;
+    if(!f.paths||f.pathKey<directPath||f.fresnel)return {};
+    const auto* ap=f.scene->find(f.path.id);
+    if(!ap)return {};
+    QVariantList points;
+    auto add=[&](net::rf::Point p,double d,const QString& name){
+        const auto at=f.camera.project({p.x,p.y},p.z-net::rf::elevation(f.scene->storey));
+        points<<QVariantMap{{"at",at},{"metres",d},{"name",name}};
+    };
+    add(ap->at,0.,f.scene->title(ap->id));
+    double length=f.path.metres;
+    if(f.pathKey>=firstEdge){
+        const auto i=size_t(f.pathKey-firstEdge);
+        if(i>=f.path.edges.size())return {};
+        const auto& e=f.path.edges[i];
+        add(e.point,e.firstLeg,QStringLiteral("Край · ")+f.scene->title(e.id));
+        length=e.metres;
+    }else if(f.pathKey>=firstEcho){
+        const auto i=size_t(f.pathKey-firstEcho);
+        if(!f.echoes||i>=f.path.echoes.size())return {};
+        const auto& e=f.path.echoes[i];
+        add(e.point,e.firstLeg,f.scene->title(e.id));
+        if(e.twice())add(e.second,e.firstLeg+e.middleLeg,f.scene->title(e.secondId));
+        length=e.metres;
+    }
+    points<<QVariantMap{{"at",pin()},{"metres",length},{"name",QStringLiteral("Приём")}};
+    return points;
 }
 QPointF RoomView::pin()const{
     const auto& f=data->frame;

@@ -45,10 +45,10 @@ try {
     }
     $guides = Join-Path $app 'docs'
     New-Item -ItemType Directory -Force -Path "$guides\images" | Out-Null
-    foreach ($doc in @('START','GUIDE','CABLES','ENGINE','COURSE','COVERAGE','RADIO','THIRD_PARTY','BUILD','VALIDATION')) {
+    foreach ($doc in @('START','GUIDE','CABLES','ENGINE','COURSE','COVERAGE','RADIO','WAVES','THIRD_PARTY','BUILD','VALIDATION')) {
         Copy-Item -LiteralPath "$root\docs\$doc.md" -Destination $guides -Force
     }
-    foreach ($example in @('network.png','example.png','cable.png','netcat.gif')) {
+    foreach ($example in @('network.png','example.png','cable.png','netcat.gif','wifi.png')) {
         Copy-Item -LiteralPath "$root\docs\images\$example" -Destination "$guides\images" -Force
     }
     if (Test-Path -LiteralPath "$root\examples") {Copy-Item -LiteralPath "$root\examples" -Destination $app -Recurse -Force}

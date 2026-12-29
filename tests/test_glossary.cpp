@@ -54,6 +54,10 @@ int main(int argc, char** argv) {
     check("DNS? ping, TCP/IP, ICMP",{"dns/DNS","ping/ping","tcpip/TCP/IP","icmp/ICMP"});
     check("EIRP, QPSK, CCA и тепловой шум.",{"eirp/EIRP","qpsk/QPSK","cca/CCA","thermal/тепловой шум"});
     check("Дифракция у края зоны Френеля",{"diffraction/Дифракция","fresnel/зоны Френеля"});
+    check("Срез поля, прямой луч, радиоэхо, эхо, эхо-запрос.",
+          {"rfcut/Срез поля","directray/прямой луч","radioecho/радиоэхо","radioecho/эхо","echo/эхо-запрос"});
+    check("OFDM, поднесущие, PHY и запас обратной линии.",
+          {"ofdm/OFDM","subcarrier/поднесущие","phy_rate/PHY","uplinkmargin/запас обратной линии"});
     check("🛰️ Wi‑Fi, Wi‐Fi, WI–FI",{"wifi/Wi‑Fi","wifi/Wi‐Fi","wifi/WI–FI"});
     check("маска\t  подсети",{"mask/маска\t  подсети"});
     check("𐐷DNS DNS𐐷 🔌DNS",{"dns/DNS"});

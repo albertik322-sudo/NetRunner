@@ -6,7 +6,10 @@ namespace {
 constexpr Ns lockWindow=16*US;
 // A control frame in the model occupies the primary 20 MHz channel.
 rf::Site primary(rf::Site s,bool basic){
-    if(basic)s.band.width=20;
+    if(basic){
+        s.band.width=20;
+        s.legacyControl=s.band.ghz!=60;
+    }
     return s;
 }
 }

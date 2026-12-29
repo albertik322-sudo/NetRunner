@@ -85,6 +85,11 @@
         }
         if(name==="campus"){sim.example(23);pane="lab";checkLab()}
         if(name==="course"){sim.example(14);pane="lab";stage.showCoverage=true;checkLab();stage.fit()}
+        if(/^class4[5-9]$|^class50$|^classEcho$/.test(name)){
+            sim.example(name==="classEcho"?46:Number(name.slice(5)))
+            pane="lab";stage.showCoverage=true;checkLab();stage.fit()
+            if(name==="classEcho")Qt.callLater(()=>sceneItem(win.contentItem,"lessonEcho")?.clicked())
+        }
         if(name==="bundle"){sim.example(17);pane="lab"}
         if(name==="lab"||name==="terms"){sim.example(5);pane="lab";if(name==="terms")sampleDefinition.start()}
         if(name==="glossary")openDictionary("адрес")
@@ -476,10 +481,11 @@
             if(which)tutor.point({id:6,section:"services",part:which},"")
             else tutor.point({id:1,section:"tools",part:name==="ntpTool"?"ntp":"trace",extra:"192.168.20.10"},"")
         }
-        if(["roomDemo","roomDemoDark","roomSection","roomSingle","roomPlan","roomFlat","roomRays","roomCeiling","roomOptions","roomPaths","roomClose","roomReverse","roomPulse","roomReflect","roomRise","roomPair"].includes(name)){
+        const inspectRadio=["roomEcho","roomEchoDark","roomChannel","roomChannelDark","roomFresnel","roomFresnelDark"].includes(name)
+        if(inspectRadio||["roomDemo","roomDemoDark","roomSection","roomSingle","roomPlan","roomFlat","roomRays","roomCeiling","roomOptions","roomPaths","roomClose","roomReverse","roomPulse","roomReflect","roomRise","roomPair"].includes(name)){
             // Exercise the same editable project that ships in the gallery.
             if(!sim.openPreset("51-room"))return
-            Theme.dark=name==="roomDemoDark"
+            Theme.dark=name.endsWith("Dark")
             clearPick();collapsed=true
             stage.showCoverage=true;stage.relief=name!=="roomPlan"&&name!=="roomFlat"
             stage.fit()
@@ -490,12 +496,24 @@
                 if(name==="roomSection"){panel.section=true;panel.heightM=1.1}
                 if(name==="roomSingle"){panel.selected=2;panel.yaw=-34;panel.pitch=32}
                 if(name==="roomReverse"){panel.yaw=144;panel.pitch=28;panel.solid=true}
-                if(["roomRays","roomCeiling","roomPaths","roomClose"].includes(name)){
+                if(inspectRadio||["roomRays","roomCeiling","roomPaths","roomClose"].includes(name)){
                     panel.selected=1
                     panel.position(Qt.point(64,-24),"")
                     panel.yaw=-19;panel.pitch=34
                     if(name==="roomCeiling"){panel.horizontalEchoes=true;panel.heightM=2.2}
                     if(name==="roomPaths")sceneItem(panel,"surfacePaths").clicked()
+                    if(inspectRadio){
+                        panel.horizontalEchoes=true
+                        panel.heightM=1.9
+                        sceneItem(panel,"surfacePaths").clicked()
+                        Qt.callLater(()=>{
+                            const root=win.popupLayer
+                            if(name.startsWith("roomEcho")){
+                                sceneItem(root,"pickPath3").clicked()
+                                sceneItem(root,"viaStop0").clicked()
+                            }else sceneItem(root,name.startsWith("roomChannel")?"routePage1":"routePage2").clicked()
+                        })
+                    }
                     if(name==="roomClose")panel.detail()
                 }
                 if(name==="roomOptions")sceneItem(panel,"surfaceOptions").clicked()

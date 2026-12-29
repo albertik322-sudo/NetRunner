@@ -25,6 +25,7 @@ public:
     Q_INVOKABLE QVariantList find(const QString& query,int chapter,bool protocols) const;
     Q_INVOKABLE QVariantMap topic(const QString& key) const;
     Q_INVOKABLE QVariantMap reflection(int band,int cm,bool metal) const;
+    Q_INVOKABLE QVariantMap channelExample(int band,int cm,bool metal,int width) const;
     Q_INVOKABLE QVariantMap onAir(int dbm,int arrangement) const;
     Q_INVOKABLE QVariantMap screenEdge(int band,int cm) const;
     Q_INVOKABLE void refreshMarks();

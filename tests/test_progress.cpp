@@ -255,8 +255,58 @@ static void revertDraft(){
     EXPECT(b.add("pc",120,110)>0&&!b.safeToLeave());
     b.discardRecovery();another.discardRecovery();
 }
+static void waveDrafts(){
+    QTemporaryDir directory;EXPECT(directory.isValid());
+    const auto task=QUrl::fromLocalFile(directory.filePath("echo.ntt"));
+    {
+        Bridge b(nullptr,false,directory.path());
+        EXPECT(b.example(46));
+        const auto initial=b.snapshot();
+        EXPECT(b.grade()==List({false,false,false,false,true}));
+        EXPECT(!b.dirty()&&b.snapshot()==initial);
+        auto invalid=[&](List seen){
+            auto doc=initial;
+            auto lesson=doc["lesson"].toMap();lesson["inspected"]=seen;doc["lesson"]=lesson;
+            EXPECT(!b.load(doc));EXPECT(b.snapshot()==initial);
+        };
+        invalid({"unknown"});invalid({false});invalid({.25});invalid({0,0});invalid({4});invalid({-1});
+        EXPECT(!b.assign(b.lesson()));
+        EXPECT(b.observeWave("paths",3,120,0,1.5,1,false));
+        EXPECT(b.observeWave("slice",3,120,0,.4,1,false));
+        EXPECT(b.observeWave("pulse",3,120,0,.4,1,false));
+        EXPECT(b.dirty());EXPECT(b.revealHint(0));EXPECT(num(b.lesson(),"hintPrice")==0);
+        EXPECT(b.grade()==List({true,true,true,false,true}));
+        b.rememberSteps({true,true,true,false,false},3);
+        EXPECT(b.checkpointLesson());EXPECT(!flag(b.bestResult(),"complete"));
+        EXPECT(b.exportTask(task));
+        b.discardRecovery();
+    }
+    {
+        Bridge b(nullptr,false,directory.path());
+        EXPECT(b.resumeLesson(46));EXPECT(b.practiceId()==46);
+        EXPECT(num(b.savedSteps(),"cursor")==3);
+        EXPECT(b.savedSteps()["checks"].toList()==List({true,true,true,false,false}));
+        EXPECT(b.grade()==List({true,true,true,false,true}));
+        EXPECT(!b.observeWave("pulse",3,120,0,1.5,1,false));
+        EXPECT(b.observeWave("slice",3,120,0,2.4,1,true));
+        const auto evaluation=b.assess();
+        EXPECT(evaluation.size()==5&&!evaluation.contains(false));
+        EXPECT(num(b.bestResult(),"stars")==3&&num(b.bestResult(),"score")==100);
+        EXPECT(b.example(-2));EXPECT(b.lesson()["inspected"].toList().isEmpty());
+        EXPECT(b.grade().contains(false));EXPECT(num(b.bestResult(),"stars")==3);
+        EXPECT(b.resumeLesson(46,true));EXPECT(!b.grade().contains(false));
+        b.discardRecovery();
+    }
+    {
+        Bridge learner(nullptr,true);
+        EXPECT(learner.open(task));EXPECT(learner.practiceId()==46);
+        EXPECT(learner.lesson()["used"].toList().isEmpty());
+        EXPECT(learner.lesson()["inspected"].toList().isEmpty());
+        EXPECT(learner.grade()==List({false,false,false,false,true}));
+    }
+}
 int main(int argc,char** argv){
     QCoreApplication app(argc,argv);
-    alternativeSolutions();partialProgress();persist();independentDrafts();revertDraft();
+    alternativeSolutions();partialProgress();persist();independentDrafts();revertDraft();waveDrafts();
     std::cout<<checks<<" checks, "<<failed<<" failures\n";return failed?1:0;
 }

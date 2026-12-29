@@ -202,6 +202,10 @@ public:
     Q_INVOKABLE bool revealHint(int step);
     Q_INVOKABLE QVariantList inferChecks(QUrl completed);
     Q_INVOKABLE bool inspectPacket(int serial);
+    // Sample the current exercise without moving a device or running packets.
+    // Height is in metres above the floor, x/y in the drawing's native units.
+    Q_INVOKABLE QVariantMap waveSurvey(double height,bool bounces)const;
+    Q_INVOKABLE bool observeWave(QString action,int source,double x,double y,double height,int storey,bool bounces);
     Q_INVOKABLE bool exportTask(QUrl url);
     Q_INVOKABLE bool assign(QVariantMap task);
     Q_INVOKABLE void discardRecovery();

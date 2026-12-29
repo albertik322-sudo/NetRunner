@@ -1,4 +1,5 @@
 #include "Knowledge.h"
+#include "ChannelResponse.h"
 #include "RadioModel.h"
 #include <QCryptographicHash>
 #include <QDebug>
@@ -110,22 +111,32 @@ Knowledge::Knowledge(const QString& path,const QVariantList& terms,bool ephemera
 
 // Six metres along a smooth wall. Both radios are 1.5 m from the wall.
 // Use the actual floor-plan propagation model, without touching the project.
-QVariantMap Knowledge::reflection(int band,int cm,bool metal) const{
+static QVariantMap wallExample(int band,int cm,bool metal,int width,bool spectrum){
     using namespace net::rf;
     Site tx;
     tx.id=1;tx.at={0,15};tx.measured=tx.wifi6=true;
-    if(band==60)tx.band={60,113,20};
-    else if(band==50)tx.band={50,36,20};
-    else tx.band={24,6,20};
+    if(band==60)tx.band={60,113,width};
+    else if(band==50)tx.band={50,36,width};
+    else tx.band={24,6,width};
+    if(!tx.band.valid())return {};
     Point rx{60.+std::clamp(cm,-20,20)/10.,15.};
     Wall wall{2,{-5,0},{70,0},metal?30:4,metal?36:6,metal?39:7,metal?Material::Metal:Material::Wood,0,1};
     const auto readings=measure(rx,{tx},{wall},1);
     const auto& path=readings.front().path;
     if(path.echoes.empty())return {};
     const auto& ray=path.echoes.front();
-    return {{"direct",path.metres},{"echo",ray.metres},{"delay",ray.delay},{"angle",ray.angle},
-            {"frequency",tx.band.frequency()},{"phase",ray.phase*180./pi},{"spread",path.spread},
-            {"power",path.pointLevel},{"reflected",ray.dbm},{"wavelength",c0/tx.band.frequency()*1.e-4}};
+    QVariantMap response{{"direct",path.metres},{"echo",ray.metres},{"delay",ray.delay},{"angle",ray.angle},
+                         {"frequency",tx.band.frequency()},{"phase",ray.phase*180./pi},{"spread",path.spread},
+                         {"power",path.pointLevel},{"reflected",ray.dbm},{"wavelength",c0/tx.band.frequency()*1.e-4}};
+    if(spectrum)response["spectrum"]=room::channelResponse(tx,path);
+    return response;
+}
+QVariantMap Knowledge::reflection(int band,int cm,bool metal)const{
+    return wallExample(band,cm,metal,20,false);
+}
+QVariantMap Knowledge::channelExample(int band,int cm,bool metal,int width)const{
+    if(band!=24&&band!=50&&band!=60)return {};
+    return wallExample(band,cm,metal,width,true);
 }
 
 // Compare the same listener, useful signal and background against a

@@ -16,6 +16,8 @@ struct Frame {
     net::rf::Path path;
     QVector3D probe{0,0,1.5};
     int selected=0;
+    int pathKey=-1; // -1 overview, 0 direct, 1..8 echoes, 9..10 edges
+    bool fresnel=false;
     bool dark=false,echoes=true,section=false,paths=true,solid=false;
     float seconds=0,pulseMetres=-1;
     quint64 staticRevision=0,pathRevision=0;

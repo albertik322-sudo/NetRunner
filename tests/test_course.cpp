@@ -28,6 +28,7 @@ int main(int argc,char** argv){
     const QRegularExpression draft(R"(^(?:ping [0-9.]+|tracert [0-9.]+|ipconfig|nslookup [a-z.]+|show [a-z ]+|type [a-z.]+)$)");
     auto resolve=js.evaluate("(function(r,id,n){return links(r,id,function(i){return n[i]||{}},Object.keys(n).map(function(k){return n[k]}))})");
     Bridge b(nullptr,true);
+    expect(b.library().size()==51,"44 existing lessons plus six radio investigations");
     auto guide=js.globalObject().property("guide");
     // Run the same JavaScript as the inspector, not just its static template.
     // These calls also catch missing bindings before a button is clicked.
@@ -37,6 +38,7 @@ int main(int argc,char** argv){
         return {step:s,feedback:state?.text||""}
     }))JS");
     auto resolveRule=js.globalObject().property("ruleFor");
+    auto recovery=js.globalObject().property("recovery");
     QJSEngine::setObjectOwnership(&b,QJSEngine::CppOwnership);
     auto jsSim=js.newQObject(&b);
     const QRegularExpression ipv4(R"(\b(?:\d{1,3}\.){3}\d{1,3}\b)");
@@ -52,6 +54,22 @@ int main(int argc,char** argv){
         order.insert(place);
         auto rules=lesson["rules"].toList();
         expect(!rules.empty(),prefix+"rules");
+        if(id>=45&&id<=50){
+            expect(flag(lesson,"wavePractice"),prefix+"open coverage on entry");
+            expect(num(lesson,"level")==1+(id-45)/2,prefix+"wave difficulty");
+            auto initial=b.grade();
+            expect(initial.size()==rules.size()&&initial.contains(false),prefix+"requires an intervention");
+            auto readings=b.waveSurvey(1.5,false)["meters"].toList();
+            expect(readings.size()==(id==48?2:1),prefix+"station count");
+            for(const auto& entry:readings){
+                auto m=entry.toMap();
+                auto board=b.measureFor(m["x"].toDouble(),m["y"].toDouble(),num(m,"id"),m["replyPower"].toDouble(),
+                                        num(m,"station"),num(m,"storey")).value(0).toMap();
+                expect(board.contains("totalLevel")&&m["level"]==board["totalLevel"],prefix+"same signal as receiver");
+                for(auto name:{"sinr","phy","upMargin","wavelength"})
+                    expect(m.contains(name)&&m.value(name)==board.value(name),prefix+"board and guide "+name);
+            }
+        }
         auto tour=guide.call({id}).toVariant().toMap();
         Map nodes;
         for(auto raw:b.devices()){
@@ -76,6 +94,21 @@ int main(int argc,char** argv){
             auto list=result.toVariant().toList();
             QString label=prefix+str(rule,"type")+" "+str(rule,"value");
             expect(!result.isError()&&!list.isEmpty(),label+" link "+result.toString());
+            if(id==46&&str(rule,"type")=="wave"){
+                expect(str(list.value(0).toMap(),"action")=="waveRoom",label+" 3D classroom action");
+                expect(str(list.value(1).toMap(),"action")=="waveEcho",label+" software classroom action");
+            }
+            if(str(rule,"type")=="wave"){
+                auto result=recovery.call({id,js.toScriptValue(tour["steps"]),jsSim,js.toScriptValue(rule)});
+                auto plan=result.toVariant().toMap();
+                auto task=tour["steps"].toList().value(num(plan,"index",-1)).toMap();
+                expect(!result.isError()&&num(task["options"].toMap(),"row",-1)==ruleIndex-1,label+" targeted retry");
+                expect(!str(plan,"button").isEmpty()&&str(plan,"text").size()>30&&clean(str(plan,"text")),label+" retry instructions");
+                if(str(rule,"value")=="passage")
+                    expect(str(plan,"text").contains("AP3")&&str(plan,"text").contains("0 дБ"),label+" action and exact target");
+                if(str(rule,"value")=="paths")
+                    expect(str(plan,"text").contains("нажмите «Пути»"),label+" require intentional path observation");
+            }
             for(auto value:list){
                 auto link=value.toMap();
                 auto target=num(link,"id");
@@ -164,6 +197,19 @@ int main(int argc,char** argv){
     checkScript("addresses({services:{zone:'A 10.0.0.1 10.0.0.1\\nAAAA student.test 2001:db8::1'}}).length===0");
     checkScript("numberOf('10.2.256.4')===-1&&numberOf('10.02.1.4')===-1&&numberOf('10.2.3')===-1");
     checkScript("sharedFile(i=>({files:i===2?[{name:'plan.txt',size:5},{name:'my-map.txt',size:24}]:[{name:'my-map.txt',size:24}]}))==='my-map.txt'");
+    auto watched=js.evaluate(R"JS((function(sim){
+        const survey=sim.waveSurvey(1.5,false)
+        const group=guide(46).steps.filter(s=>s.options.check==="wave")
+        return group.map(s=>!!status(s,46,sim,true,-1,survey)?.ok)
+    }))JS");
+    expect(b.example(46),"open echo practice");b.advance(2*SEC);
+    auto flags=[&](){return watched.call({jsSim}).toVariant().toList();};
+    expect(flags()==List({false,false,false,false}),"no progress just for reading the automatically shown echoes");
+    expect(b.observeWave("slice",3,120,0,2.1,1,false)&&flags()==List({false,false,false,true}),"accept high slice first");
+    expect(b.observeWave("pulse",3,120,0,2.1,1,false)&&flags()==List({true,false,false,true}),"pulse without viewing paths");
+    expect(b.observeWave("paths",3,120,0,2.1,1,false)&&flags()==List({true,true,false,true}),"explicit path display");
+    expect(b.observeWave("slice",3,120,0,.7,1,false)&&flags()==List({true,true,true,true}),"all four observations");
+    expect(b.bestResult().isEmpty(),"observation progress is separate from grading");
     // Inspect the same live DUAL table that appears next to the lesson.
     expect(b.example(43),"branch lab");
     auto reserve=guide.call({43}).toVariant().toMap()["steps"].toList().last().toMap();

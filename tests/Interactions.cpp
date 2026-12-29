@@ -94,6 +94,14 @@ int runInteractions(QQuickWindow* w,Bridge* b){
     auto startingSize=w->size();
     auto startingScreen=w->screen();
     auto workspace=findItem(w->contentItem(),"workspace");
+    auto shiftStudyAP=[&](QPointF delta){
+        auto board=findItem(w->contentItem(),"board");
+        expect(board&&workspace&&board->property("showCoverage").toBool(),"study on Wi-Fi canvas");
+        if(!board||!workspace)return;
+        const auto origin=center("node3");
+        drag(origin,origin+delta*(workspace->scale()*board->property("zoom").toDouble()));
+        b->advance(2*SEC);settle(230);
+    };
     auto fits=[&](){return workspace&&workspace->width()>=1049&&workspace->height()>=659&&
                        qAbs(workspace->width()*workspace->scale()-w->width())<1.6&&
                        qAbs(workspace->height()*workspace->scale()-w->height())<1.6;};
@@ -167,7 +175,24 @@ int runInteractions(QQuickWindow* w,Bridge* b){
         click("radioBand60");click("woodSurface");scroll("waveFarther");click("waveFarther");
         auto after=at("radioDemo","path").toMap();
         expect(!before.isEmpty()&&after["wavelength"].toDouble()<before["wavelength"].toDouble()&&qAbs(after["direct"].toDouble()-6.02)<.0001,"radio controls");
+        expect(!item("tonePlot")&&!after.contains("spectrum"),"ordinary topic skips channel response");
+        find("subcarrier");
+        auto use=[&](QString target){scroll(target);click(target);};
+        use("radioBand50");use("spectrumWidth20");
+        expect(at("tonePlot","count")==242,"F1 occupied tones at 20 MHz");
+        use("spectrumWidth80");
+        expect(at("tonePlot","count")==996,"F1 occupied tones at 80 MHz");
+        use("toneMin");const auto minimum=at("tonePlot","selected").toDouble();
+        use("toneMax");const auto maximum=at("tonePlot","selected").toDouble();
+        expect(maximum>minimum&&at("tonePlot","strongest")==at("tonePlot","cursor"),"compare channel extrema");
+        auto previous=at("radioDemo","path").toMap()["spectrum"].toMap()["levels"].toList();
+        use("waveFarther");
+        expect(previous.size()==996&&at("radioDemo","path").toMap()["spectrum"].toMap()["levels"].toList()!=previous,
+               "F1 displacement updates channel response");
+        use("radioBand24");
+        expect(at("tonePlot","count")==484&&!item("spectrumWidth80"),"2.4 GHz limits width to 40 MHz");
         find("sinr");
+        expect(!item("tonePlot"),"release channel chart on leaving the topic");
         auto air=[&](){return at("channelDemo","sample").toMap();};
         auto sinr=air()["sinr"].toDouble();
         scroll("airDemoDouble");click("airDemoDouble");
@@ -193,7 +218,7 @@ int runInteractions(QQuickWindow* w,Bridge* b){
         QMetaObject::invokeMethod(shelf,"home");settle(80);
         auto all=shelf->property("words").toList();
         if(all.isEmpty())all=shelf->property("words").value<QJSValue>().toVariant().toList();
-        expect(all.size()>=353,"all topics");
+        expect(all.size()>=450,"all topics");
         QSet<QString> rendered;
         int n=0;
         for(auto raw:all){
@@ -201,14 +226,19 @@ int runInteractions(QQuickWindow* w,Bridge* b){
             QMetaObject::invokeMethod(shelf,"selectAt",Q_ARG(QVariant,n++),Q_ARG(QVariant,false));
             settle(21);
             auto view=item("topicPage"),figure=item("illustration");
-            expect(figure&&view&&figure->width()>460&&figure->height()>=100&&figure->height()<360&&
+            // Spectrum adds a second interactive figure below the room diagram.
+            const auto peak=figure&&figure->property("kind")=="spectrum"?620.:360.;
+            expect(figure&&view&&figure->width()>460&&figure->height()>=100&&figure->height()<peak&&
                     figure->property("entry")==id&&figure->width()<=view->width()&&
                     figure->y()+figure->height()<=view->property("contentHeight").toDouble()+1,"visible illustration "+id);
             if(figure)rendered<<figure->property("kind").toString();
             if(n%35==0&&(!allowedDisplay||w->screen()!=startingScreen||!startingScreen->availableGeometry().contains(w->geometry())))return 8;
         }
-        expect(rendered.size()==9,"all figure types");
+        expect(rendered.size()==10&&rendered.contains("spectrum"),"all figure types");
         expect(!b->dirty()&&b->practiceId()==0,"lessons do not mutate the project");
+        find("wavepulse");click("topicLink");settle(160);
+        expect(b->practiceId()==46&&b->lesson().value("inspected").toList().isEmpty(),
+               "F1 starts the echo lesson without awarding observations");
         qInfo()<<"illustrations"<<n<<"checks"<<passed<<"failed"<<failed;
         return failed?7:0;
     }
@@ -1232,7 +1262,7 @@ int runInteractions(QQuickWindow* w,Bridge* b){
         };
         auto end=[&](bool already=false){
             if(!already){
-                if(id<=8||id==13||(id>=24&&id<=33)){
+                if(id<=8||id==13||(id>=24&&id<=33)||id==45){
                     settle(175);
                     auto meter=w->property("learning").value<QObject*>();
                     if(meter&&meter->property("fill").toDouble()!=3)
@@ -1461,6 +1491,9 @@ int runInteractions(QQuickWindow* w,Bridge* b){
         start(33);cable(3);next();apply("saveWireless");next();act();expect(textOf("fieldIPv4")=="10.7.0.1","studio gateway");
         next();apply();next();apply();next();ping();next();apply("saveService");next();
         browse("portal.test");next();browse("portal.test");end();
+        start(45);act();shiftStudyAP({20,160});ready();
+        expect(textOf("lessonSignal0").contains("0,0 дБ"),"direct ray through the opening");
+        next();act();expect(prop("pane")=="meter","a measurement at the fixed laptop");next();ping();end();
         qInfo()<<"school checks"<<passed<<"failed"<<failed;
         return failed?7:0;
     }
@@ -1516,6 +1549,32 @@ int runInteractions(QQuickWindow* w,Bridge* b){
         expect(prop("pane")=="meter","meter on laptop");next();ping();end();
         start(15);act();expect(prop("selected")=="4","guest channel");next();act();
         choice("apChannel",0);click("saveWireless");time(2);next();act();next();ping();end();
+        start(47);act();choice("apBand",1);click("saveWireless");time(2);next();
+        expect(b->info(3)["radio"].toMap()["band"]==50&&b->grade().contains(false),"5 GHz alone leaves a narrow channel");
+        act();choice("apWidth",2);click("saveWireless");time(2);next();ping();end();
+        start(48);
+        auto stationY=[&](int uid){
+            for(const auto& row:b->snapshot().value("devices").toList())
+                if(num(row.toMap(),"id")==uid)return row.toMap()["y"].toDouble();
+            return -1.e6;
+        };
+        shiftStudyAP({0,40});
+        expect(prop("pane")=="lab"&&stationY(3)==40&&stationY(4)==0,"single AP drag keeps live measurements");
+        click("node3");expect(prop("pane")=="device"&&prop("section")=="radio"&&prop("selected")=="3",
+                               "clicking the same AP opens radio controls");
+        const auto second=center("node4");
+        for(auto event:{QEvent::MouseButtonPress,QEvent::MouseButtonRelease}){
+            QMouseEvent press(event,second,second,QPointF(w->mapToGlobal(second.toPoint())),Qt::LeftButton,
+                              event==QEvent::MouseButtonPress?Qt::LeftButton:Qt::NoButton,Qt::ControlModifier);
+            QCoreApplication::sendEvent(w,&press);
+        }
+        settle(120);expect(prop("pane")=="many","Ctrl click adds a second AP");
+        shiftStudyAP({0,40});
+        expect(prop("pane")=="many"&&stationY(3)==80&&stationY(4)==40&&stationY(1)==160,
+               "only the two selected radios move together");
+        start(48);act();choice("apChannel",0);click("saveWireless");time(2);next();
+        expect(getText("lessonSignal0").contains("AP3")&&getText("lessonSignal1").contains("AP4"),"both halls measured");
+        act();expect(prop("selected")=="4","inspect neighbouring radio");next();ping();next();ping();end();
         start(9);for(int i=0;i<2;++i){
             act();click("fillExample");expect(getText("fieldСледующий узел")==QString("10.0.1.%1").arg(2-i),"next hop");
             click("Добавить маршрут");next();
@@ -1668,6 +1727,13 @@ int runInteractions(QQuickWindow* w,Bridge* b){
         }
         act();expect(item("routedNat")&&item("routedNat")->property("checked").toBool(),"campus has routed LAN");
         fill("fieldСеть отправителей","10.0.0.0");click("newNatRule");next();access(true);ping(false);next();ping();end();
+        start(49);act();if(!action("rfPower"))click("tuning");
+        fill("rfPower","16");click("saveWireless");time(2);next();
+        expect(b->grade().contains(false),"power limit alone is insufficient");
+        shiftStudyAP({320,100});act();expect(prop("pane")=="meter","inspect return margin");next();ping();end();
+        start(50);act();next();act();shiftStudyAP({0,-100});
+        expect(getText("lessonSignal0").contains("Эхо")&&!getText("lessonSignal0").contains("нет"),"wall path in the shadow");
+        next();ping();end();
         qInfo()<<"advanced checks"<<passed<<"failed"<<failed;
         return failed?7:0;
     }
@@ -1812,6 +1878,14 @@ int runInteractions(QQuickWindow* w,Bridge* b){
         click("laterUpdate");settle(120);
         expect(u->state()=="available"&&prop("modal").isEmpty(),"cancel restores app");
         show("settings");
+        expect(item("developerCredit")&&item("developerCredit")->property("text").toString().contains("raskek"),
+               "identify developer in settings");
+        expect(item("versionStats")&&!u->property("statistics").toBool()&&!action("retryVersionSave"),
+               "optional statistics off on first launch");
+        click("versionStats");
+        expect(u->property("statistics").toBool()&&u->automatic(),"version reporting independent of automatic updates");
+        click("versionStats");
+        expect(!u->property("statistics").toBool(),"can withdraw consent");
         click("autoUpdates");expect(!u->automatic(),"optional background check");
         click("autoUpdates");expect(u->automatic(),"enable check");
         click("checkUpdates");expect(offer(),"settings entry");

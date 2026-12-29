@@ -1,6 +1,7 @@
 #version 440
 layout(location=0) in vec3 cell;
 layout(location=1) in vec3 point;
+layout(location=2) in float onWall;
 layout(location=0) out vec4 fragColor;
 layout(std140,binding=0) uniform Frame {
     mat4 mvp;
@@ -41,6 +42,19 @@ vec3 echoesAt(vec2 point,float slice,float age,float width){
                mix(pathAt(uv+vec2(0.,delta.y),age,width),pathAt(uv+delta,age,width),mixBy.x),mixBy.y);
 }
 const float tau=6.28318530718;
+// Width of a filtered crest in cycles per pixel. Include the local change
+// of the complex phase, not just the distance from the transmitting AP.
+float footprint(vec2 v,vec2 radial){
+    vec2 axis=vec2(-v.y,v.x)/max(.0025,dot(v,v));
+    vec2 shift=vec2(dot(axis,dFdx(v)),dot(axis,dFdy(v)))/tau;
+    return length(radial+shift);
+}
+vec2 crest(float projected,float pixel,float base){
+    float width=clamp(base+pixel*.82,.013,.125);
+    float height=max(0.,1.-projected);
+    float aa=1.-smoothstep(.17,.5,pixel);
+    return vec2(exp2(-height/(14.*width*width)),exp2(-height/.18))*aa;
+}
 void main(){
     // Endpoints are texel centres, including the first and last floor slices.
     vec3 coord=clamp(cell,0.,1.)*(f.grid.xyz-1.);
@@ -62,7 +76,9 @@ void main(){
         float total=direct+mirror+edge;
         float rim=1.-smoothstep(.01,.65,abs(cell.z-f.sampleAt.x)*f.grid.w);
         vec3 ink=(f.tint.rgb*direct+vec3(1.,.57,.12)*mirror+vec3(.20,.86,.54)*edge)/max(.0001,total);
-        float alpha=(f.sampleAt.y>.5?1.:1.76/f.grid.w+.59*rim)*total*taper;
+        float alpha=(f.sampleAt.y>.5?1.:onWall>.5?.79:1.55/f.grid.w+.60*rim)*total*taper;
+        float head=exp2(-4.2*age*age/(width*width))*direct;
+        ink=mix(ink,vec3(.86,1.,1.),clamp(head*f.props.y*.76,0.,.75));
         fragColor=vec4(ink,clamp(f.tint.w*alpha,0.,.96));
         return;
     }
@@ -73,9 +89,8 @@ void main(){
     vec2 phase=vec2(cos(tau*turn),-sin(tau*turn));
     vec2 base=voltage.ba;
     vec2 echo=(voltage.rg-voltage.ba)*f.sampleAt.w;
-    float derivative=fwidth(turn);
-    float pixels=clamp(derivative*derivative*26.,.0028,.1);
-    float blur=1.-smoothstep(.19,.62,derivative);
+    vec2 radial=vec2(dFdx(turn),dFdy(turn));
+    float blur=1.-smoothstep(.16,.53,length(radial));
     // A soft surface in the full volume, with fine crests on the selected
     // horizontal section. Each path uses its own phase and signal envelope.
     float p=dot(base,phase)/max(length(base),.02);
@@ -89,25 +104,32 @@ void main(){
     float arrival=smoothstep(.04,.65,length(base));
     float reflected=smoothstep(.05,.81,length(echo))*material;
     float edge=smoothstep(-126.,-87.,data.a)*smoothstep(data.g-9.,data.g+5.,data.a);
-    float directLight=exp2((p-1.)/pixels)*arrival;
-    float bounceLight=exp2((q-1.)/(pixels*1.6))*reflected;
-    float fullLight=exp2((a-1.)/.111)*smoothstep(.06,.68,length(v));
-    float fill=exp2((p-1.)/.22)*arrival+.60*exp2((q-1.)/.21)*reflected;
-    float glow=section?.14:1.04/f.grid.w;
-    float shine=section?.91:.14+.65*focus;
-    float primary=(directLight*shine+(.36*fill+.50*fullLight)*glow)*blur;
-    float secondary=bounceLight*shine*.8*blur;
+    vec2 front=crest(p,footprint(base,radial),.018)*arrival;
+    vec2 bounce=crest(q,footprint(echo,radial),.019)*reflected;
+    float energy=exp2((a-1.)/.091)*smoothstep(.05,.66,length(v));
+    // The survey plane stays sharp. Scale the translucent shell by its
+    // thickness so changing the number of slices preserves the envelope.
+    float fog=section?.15:onWall>.5?.11:1.0/f.grid.w;
+    float shine=section?.90:onWall>.5?.69:.092+.65*focus;
+    float primary=(front.x*shine+(.48*front.y+.68*energy)*fog)*blur;
+    float secondary=(bounce.x*shine*.96+.46*bounce.y*fog)*blur;
+    // Sample the same phase on the wall as at the horizontal slice.
+    // The tracer, not material colour, decides whether the return exists.
+    float wallLight=onWall*max(front.x,bounce.x)*smoothstep(-105.,-52.,data.r);
     taper*=smoothstep(0.,min(7.,f.tx.w*.26),radius);
     vec3 surface=mix(f.tint.rgb,vec3(.40,.81,.39),edge*.86);
     vec3 amber=mix(vec3(.94,.39,.09),vec3(1.,.72,.24),f.props.y);
-    float soft=section?.13:.028/f.grid.w;
+    float soft=section?.094:.018/f.grid.w;
     vec3 color=mix(surface,amber,secondary/max(.0001,primary+secondary+soft));
-    color=mix(color,vec3(.92,1.,1.),f.props.y*max(directLight,bounceLight)*.23);
+    float spark=clamp(max(front.x,bounce.x)*.42+wallLight*.43,0.,.86);
+    color=mix(color,vec3(.91,.995,1.),f.props.y*spark);
+    color*=1.-(1.-f.props.y)*.17*max(front.x,bounce.x);
     float alpha=power*(primary+secondary+soft)*f.tint.w*taper;
+    alpha+=wallLight*.19*f.tint.w*taper;
     if(section){
         float delta=abs(fract((data.r+80.)*.1+.5)-.5);
         float line=1.-smoothstep(0.,max(.011,fwidth(data.r)*.1),delta);
-        alpha+=line*power*.11*taper;
+        alpha+=line*power*.10*f.tint.w*taper;
     }
     // Dozens of equally bright translucent layers would hide the room.
     // Favour the local, stronger signals only in the combined overview.

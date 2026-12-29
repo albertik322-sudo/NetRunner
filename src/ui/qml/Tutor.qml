@@ -23,11 +23,16 @@ QtObject {
     property int tried:-1
     property int pingId:-1
     property string conversation:""
+    property bool echoOpen:false
+    readonly property var survey:{
+        const tick=app.revision
+        return app.pane==="lab"&&sim.lesson.wavePractice===true?sim.waveSurvey(1.5,false):null
+    }
     readonly property var feedback:{
-        if(!active||!open||app.award.complete||!step.options||(!starting&&!["ping","web"].includes(step.action)&&step.options.check!=="reserve")||app.pane!=="lab"&&app.pane!=="device"&&app.pane!=="wire")return null
+        if(!active||!open||app.award.complete||!step.options||(!starting&&!["ping","web"].includes(step.action)&&!["reserve","wave"].includes(step.options.check))||app.pane!=="lab"&&app.pane!=="device"&&app.pane!=="wire")return null
         let tick=app.revision
         if(step.action==="ping"||step.options.check==="web"||step.options.check==="badDns"||step.options.check==="lease"||step.options.check==="wifi"||step.options.check==="reserve")tick+=app.heartbeat
-        return Steps.status(step,sim.practiceId,sim,tried===index,pingId)
+        return Steps.status(step,sim.practiceId,sim,tried===index,pingId,survey)
     }
     function probe(from,to){
         back()
@@ -70,7 +75,7 @@ QtObject {
                 example:route.example||"",detail:route.detail||""}})
     }
     function recovery(rule){
-        if(!starting||!rule)return null
+        if(!rule||!active||(!starting&&rule.type!=="wave"))return null
         return Steps.recovery(sim.practiceId,guide.steps,sim,rule)
     }
     function fixDhcp(){
@@ -88,6 +93,7 @@ QtObject {
         visit(plan.index)
         if(plan.action==="serverIp"){fixDhcp();return}
         if(plan.action==="letter"){app.openModal("letter");return}
+        if(plan.action==="reflections"){point({section:"radio",id:3},plan.text);return}
         if(plan.preview){reason=true;return}
         act()
     }
@@ -128,9 +134,32 @@ QtObject {
             if(sim.probe(src,Number(route.extra)))app.message("Отправлен ping. Посмотрите журнал или проверьте решение.")
             return
         }
+        if(kind==="waveMove"||kind==="waveRoom"||kind==="waveEcho"){
+            back()
+            const board=app.board
+            board.showCoverage=true
+            board.suppressCoverage=false
+            board.heatMap=false
+            if(kind==="waveMove"){
+                app.changeTool("select")
+                board.relief=false
+                board.fit()
+                app.message(sim.practiceId===45?"Перетащите AP3 к проёму. Цель в строке «Потери» — 0 дБ.":"Перемещайте AP3 вдоль экрана. Сравните показания эха.")
+                return
+            }
+            if(sim.practiceId===46&&(kind==="waveEcho"||!board.canProject)){
+                board.relief=false
+                echoOpen=true
+            }else if(!board.relief)board.demonstrateRoom(src,"")
+            return
+        }
         if(kind==="measure"){
-            let d=sim.info(src);app.board.startMeter();app.board.samplePoint=Qt.point(d.x,d.y)
-            app.board.locked=true;app.board.readSignal();return
+            const board=app.board,d=sim.info(src)
+            board.startMeter()
+            const tx=Number(route.extra)||(sim.lesson.wavePractice?(src===5?4:3):d.radio?.ap||0)
+            if(tx)board.meterId=tx
+            board.pinReceiver(src)
+            return
         }
         if((route.section==="cli"||route.section==="web")&&!sim.running)app.beginSimulation(false)
         if(route.part==="coverage")app.board.showCoverage=true
@@ -153,7 +182,7 @@ QtObject {
     function reset(){
         pointer={};tip=-1;rememberGoal=-1
         saved=false;expanded=false;reason=false;tried=-1;pingId=-1;conversation=""
-        index=0;arpManual=false;open=true;quiz=false;answer=-1;calculator=""
+        index=0;arpManual=false;open=true;quiz=false;answer=-1;calculator="";echoOpen=false
     }
     function order(id){return Academy.position(id)}
     function description(id,fallback){

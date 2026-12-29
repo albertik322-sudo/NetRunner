@@ -90,7 +90,7 @@ struct Gpu {
     int samples=0;
     Buffer scene;
     std::unique_ptr<Bindings> bindings;
-    Geometry solid,shadows,partitions,rays,planes;
+    Geometry solid,shadows,partitions,rays,planes,interfaces;
     std::unique_ptr<QRhiSampler> sampler;
     std::vector<std::unique_ptr<RadioLayer>> layers;
     std::unique_ptr<Pipeline> opaque,translucent,field;
@@ -204,7 +204,10 @@ class RoomRenderer final:public QQuickRhiItemRenderer {
             const auto meshes=buildRoom(frame);
             if(!g.solid.upload(rhi(),batch,meshes.solid)||
                !g.shadows.upload(rhi(),batch,meshes.shadows)||
-               !g.partitions.upload(rhi(),batch,meshes.partitions))return false;
+               !g.partitions.upload(rhi(),batch,meshes.partitions)||
+               !g.interfaces.upload(rhi(),batch,meshes.interfaces.data(),
+                                    quint32(meshes.interfaces.size()*sizeof(float)),
+                                    int(meshes.interfaces.size()/3)))return false;
             g.geometryVersion=frame.staticRevision;
         }
         if(changed||g.rayVersion!=frame.pathRevision){
@@ -242,7 +245,9 @@ class RoomRenderer final:public QQuickRhiItemRenderer {
             field.scene=u;
             field.tx=QVector4D(at.x,at.y,rise,step);
             field.grid=QVector4D(volume.nx,volume.ny,volume.nz,slices());
-            field.tint=QVector4D(ink.redF(),ink.greenF(),ink.blueF(),1.15/std::sqrt(visibleSources()));
+            const float focus=!frame.paths?1.f:frame.pathKey>=0||frame.fresnel?
+                (frame.path.id==ap.id?.31f:.045f):.81f;
+            field.tint=QVector4D(ink.redF(),ink.greenF(),ink.blueF(),1.15*focus/std::sqrt(visibleSources()));
             field.sampleAt=QVector4D((frame.z()+14.)/28.,frame.section,cycles,
                                      ap.reflections&&frame.echoes);
             batch->updateDynamicBuffer(handle->param.get(),0,sizeof(Field),&field);
@@ -272,6 +277,13 @@ class RoomRenderer final:public QQuickRhiItemRenderer {
             }
             use(g.translucent,g.bindings.get());
             g.partitions.draw(cb);
+            if(!frame.section&&visibleSources()<=8&&g.interfaces.count){
+                for(size_t i=0;i<g.layers.size();++i)if(show(i)){
+                    use(g.field,g.layers[i]->bindings.get());
+                    g.interfaces.draw(cb);
+                }
+                use(g.translucent,g.bindings.get());
+            }
             g.rays.draw(cb);
         }
         cb->endPass();

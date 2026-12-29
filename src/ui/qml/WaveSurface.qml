@@ -59,6 +59,43 @@ Rectangle {
         pulseStart=clock;pulseOffset=Math.max(0,Math.min(range-.000001,distance))
     }
     property bool showPaths:graph.meterTool
+    property int pathKey:-1
+    property bool fresnel:false
+    readonly property var focusedRay:showPaths&&pathKey>=0?
+        (reading.arrivals||[]).find(ray=>ray.key===pathKey):null
+    function observe(action){
+        if(!closeUp&&reading.id>0&&sim.lesson.wavePractice===true)
+            sim.observeWave(action,reading.id,place.x,place.y,heightM,floorNumber,horizontalEchoes)
+    }
+    function releaseRay(){
+        pathKey=-1
+        fresnel=false
+    }
+    function focusRay(key){
+        fresnel=false
+        if(key>0&&key<9&&!graph.showEchoes)graph.showEchoes=true
+        pathKey=key
+    }
+    function stopAt(metres){
+        if(!pulse)pulse=true
+        hold=true
+        pulseStart=clock
+        pulseOffset=Math.max(0,metres)
+        observe("pulse")
+    }
+    function response(){return room.spectrum()}
+    function retarget(){
+        // The Fresnel cross-section follows the receiver between samples.
+        // A numbered reflection, on the other hand, may no longer exist.
+        if(fresnel&&showPaths)return
+        releaseRay()
+    }
+    onSelectedChanged:retarget()
+    onShowPathsChanged:if(!showPaths){releaseRay();routes.close()}
+    onPlaceChanged:retarget()
+    onHeightMChanged:retarget()
+    onHorizontalEchoesChanged:retarget()
+    onCloseUpChanged:if(closeUp)routes.close()
     property bool horizontalEchoes:false
     property bool solid:false
     property bool pinned:false
@@ -183,7 +220,7 @@ Rectangle {
                 visible:!scope.closeUp
                 text:scope.width>=834?"Импульс":""
                 help:"Выпустить короткий импульс от каждой видимой точки. Пауза и ползунок помогут рассмотреть отскок. Время в наносекундах."
-                onClicked:scope.sendPulse()
+                onClicked:{scope.sendPulse();if(scope.pulse)scope.observe("pulse")}
             }
             Btn {
                 objectName:"surfaceSlice";compact:true;symbol:"stack";active:scope.section
@@ -196,13 +233,16 @@ Rectangle {
                 visible:scope.closeUp?!!scope.radio.reflections:scope.choices.some(e=>e.reflects)
                 active:scope.graph.showEchoes
                 help:"Янтарным показаны отражения. Скрытие отражённых волн меняет только рисунок и пути лучей."
-                onClicked:scope.graph.showEchoes=!scope.graph.showEchoes
+                onClicked:{
+                    if(scope.pathKey>0&&scope.pathKey<9)scope.releaseRay()
+                    scope.graph.showEchoes=!scope.graph.showEchoes
+                }
             }
             Btn {
                 id:settings
                 objectName:"surfaceOptions";symbol:"sliders-horizontal";compact:true
                 visible:!scope.closeUp;active:options.opened;help:"Высота, этаж, стены и отражения от пола и потолка"
-                onClicked:options.open()
+                onClicked:{routes.close();options.open()}
             }
             Btn {compact:true;objectName:"surfacePause";symbol:scope.hold?"play":"pause";help:scope.hold?"Продолжить показ":"Остановить только рельеф";onClicked:scope.pause()}
             Btn {compact:true;objectName:"surfaceReset";symbol:"arrows-clockwise";help:"Начальный ракурс";onClicked:scope.reset()}
@@ -212,6 +252,7 @@ Rectangle {
     Item {
         id:stage
         anchors.top:top.bottom;anchors.bottom:footer.top;anchors.left:parent.left;anchors.right:parent.right
+        anchors.rightMargin:routes.visible&&scope.width>=740?routes.width+14:0
         clip:true
         RoomView {
             id:room
@@ -221,13 +262,16 @@ Rectangle {
             visible:!scope.closeUp
             layout:({devices:scope.devices,walls:scope.graph.barriers,storey:scope.floorNumber,bounces:scope.horizontalEchoes})
             presentation:({selected:scope.selected,dark:Theme.dark,section:scope.section,paths:scope.showPaths,
-                            echoes:scope.graph.showEchoes,solid:scope.solid})
+                            echoes:scope.graph.showEchoes,solid:scope.solid,
+                            pathKey:scope.pathKey,fresnel:scope.fresnel})
             orbit:Qt.vector3d(scope.yaw,scope.pitch,scope.mag)
             pan:scope.pan
             probe:Qt.vector3d(scope.place.x,scope.place.y,scope.heightM)
             seconds:scope.clock*2000
             pulseMetres:scope.travel
             onLayoutChanged:{
+                // A changed wall or AP can reorder the strongest reflections.
+                scope.retarget()
                 if(scope.selected&&!radios.some(a=>a.id===scope.selected))scope.selected=0
             }
         }
@@ -325,6 +369,48 @@ Rectangle {
             visible:!scope.closeUp&&scope.showPaths&&!!scope.reading.id
             width:12;height:12;radius:6;color:Theme.paper;border.width:3;border.color:Theme.action
             x:room.pin.x-width/2;y:room.pin.y-height/2
+        }
+        Loader {
+            anchors.fill:parent
+            active:!scope.closeUp&&scope.pulse&&!!scope.focusedRay&&!scope.fresnel
+            sourceComponent:Item {
+                id:beacon
+                objectName:"travellingPulse"
+                readonly property var knots:room.track
+                readonly property real t:scope.travel
+                readonly property int leg:{
+                    for(let i=1;i<knots.length;++i)if(t<=knots[i].metres+.0001)return i
+                    return 0
+                }
+                readonly property var a:knots[leg-1]
+                readonly property var b:knots[leg]
+                readonly property real blend:leg?Math.max(0,Math.min(1,(t-a.metres)/Math.max(.000001,b.metres-a.metres))):0
+                readonly property bool stopped:leg>0&&scope.hold&&Math.abs(t-b.metres)<.0001
+                readonly property point pos:leg?Qt.point(a.at.x+(b.at.x-a.at.x)*blend,a.at.y+(b.at.y-a.at.y)*blend):Qt.point(-50,-50)
+                visible:leg>0&&pos.x>=0&&pos.x<=width&&pos.y>=0&&pos.y<=height
+                Rectangle {
+                    x:beacon.pos.x-width/2;y:beacon.pos.y-height/2
+                    width:beacon.stopped?22:14;height:width;radius:width/2
+                    color:"#4214273b";border.color:Theme.dark?"#faffcf":"#143049";border.width:1
+                    Rectangle {
+                        anchors.centerIn:parent;width:9;height:9;radius:4.5
+                        color:"#ffffff";border.width:2;border.color:routes.colorFor(scope.focusedRay)
+                    }
+                }
+                Rectangle {
+                    visible:beacon.stopped&&!interaction.pressed&&!interaction.hoverTarget.id
+                    radius:4;color:"#ed14273b"
+                    width:Math.min(beacon.width-8,arrival.implicitWidth+16);height:24
+                    x:Math.max(4,Math.min(beacon.width-width-4,beacon.pos.x-width/2))
+                    y:beacon.pos.y<height+21?beacon.pos.y+15:beacon.pos.y-height-15
+                    Txt {
+                        id:arrival
+                        anchors.centerIn:parent;small:true;strong:true;color:"white"
+                        width:parent.width-12;horizontalAlignment:Text.AlignHCenter;elide:Text.ElideRight
+                        text:beacon.stopped?beacon.b.name+"  ·  "+scope.format(beacon.t/.299792458,2)+" нс":""
+                    }
+                }
+            }
         }
         Rectangle {
             visible:!scope.closeUp&&!interaction.pressed&&!!interaction.hoverTarget.id
@@ -436,6 +522,8 @@ Rectangle {
                     Txt {
                         Layout.fillWidth:true;elide:Text.ElideRight;small:true;muted:true
                         text:scope.closeUp?"Высота показывает относительную амплитуду на частоте канала.":
+                            scope.fresnel?"Первая зона Френеля   ·   Радиус "+scope.format(scope.reading.fresnelRadius,2)+" м":
+                            scope.focusedRay?scope.focusedRay.name+"   ·   "+scope.format(scope.focusedRay.time,1)+" нс   ·   "+scope.level(scope.focusedRay.dbm):
                             scope.showPaths?(scope.probeName?scope.probeName+"   ·   ":"")+
                                 "Стен на пути "+(scope.reading.hits||0)+"   ·   Отражений "+(scope.reading.echoes||0)+
                                 (scope.width>=740?"   ·   Замер на "+scope.format(scope.heightM,1)+" м":""):
@@ -445,10 +533,19 @@ Rectangle {
                     }
                 }
                 Btn {
+                    visible:!scope.closeUp&&scope.showPaths&&scope.pathKey>=0&&!routes.visible
+                    objectName:"clearRoomPath";compact:true;symbol:"x";text:scope.narrow?"":"Все лучи"
+                    help:"Вернуться ко всем путям сигнала";onClicked:scope.releaseRay()
+                }
+                Btn {
                     objectName:"surfacePaths";visible:!scope.closeUp;symbol:"path";compact:scope.narrow
                     text:scope.narrow?"":"Пути";active:scope.showPaths
                     help:"Показать прямой луч, отражения и огибание кромки до выбранной точки. Раскрыть мощность и задержку каждого пути."
-                    onClicked:{scope.showPaths=true;routes.open()}
+                    onClicked:{
+                        scope.showPaths=true
+                        routes.open()
+                        if(scope.reading.echoes)scope.observe("paths")
+                    }
                 }
                 Btn {
                     objectName:"surfaceScale";compact:scope.narrow;symbol:scope.closeUp?"magnifying-glass-minus":"magnifying-glass-plus"
@@ -466,7 +563,10 @@ Rectangle {
         from:.1;to:2.9;stepSize:.1;snapMode:Slider.SnapAlways;value:scope.heightM
         live:true;implicitHeight:29
         Accessible.name:"Высота замера над полом, м"
-        onMoved:scope.heightM=Math.round(value*10)/10
+        onMoved:{
+            scope.heightM=Math.round(value*10)/10
+            if(scope.section&&!scope.pulse)scope.observe("slice")
+        }
         background:Rectangle {
             x:heightControl.leftPadding;y:heightControl.height*.5-2;width:heightControl.availableWidth;height:4;radius:2;color:Theme.edge
             Rectangle {width:parent.width*heightControl.visualPosition;height:4;radius:2;color:Theme.accent}
@@ -512,7 +612,7 @@ Rectangle {
                     Layout.fillWidth:true;alignLeft:true;objectName:"roomBounces"
                     text:"Отражения от пола и потолка";symbol:"stack";active:scope.horizontalEchoes
                     onClicked:scope.horizontalEchoes=!scope.horizontalEchoes
-                    help:"Добавить к расчёту два возможных пути отражения. Это сравнение внутри 3D-сцены."
+                    help:"Учесть отражения от плит, в том числе пути с двумя отскоками. Этот расчёт действует внутри 3D-сцены."
                 }
                 Txt {
                     small:true;muted:true;Layout.fillWidth:true;wrapMode:Text.WordWrap
@@ -526,85 +626,9 @@ Rectangle {
             }
         }
     }
-    Popup {
+    SignalRoutes {
         id:routes
-        objectName:"roomRoutes"
-        x:Math.max(4,parent.width-width-10);y:Math.max(4,footer.y-height-5)
-        width:Math.min(366,scope.width-8);height:Math.min(routeBody.implicitHeight+28,footer.y-10)
-        padding:13;focus:true
-        background:Rectangle {radius:7;color:Theme.paper;border.color:Theme.edge}
-        contentItem:Flickable {
-            contentHeight:routeBody.implicitHeight;clip:true;boundsBehavior:Flickable.StopAtBounds
-            ScrollBar.vertical:ScrollBar {}
-            ColumnLayout {
-                id:routeBody
-                width:parent.width;spacing:8
-                RowLayout {
-                    Txt {strong:true;Layout.fillWidth:true;text:"Пути сигнала";elide:Text.ElideRight}
-                    Btn {text:"Скрыть лучи";objectName:"hideRoomPaths";compact:true;onClicked:{scope.showPaths=false;routes.close()}}
-                    Btn {compact:true;symbol:"x";onClicked:routes.close();help:"Закрыть"}
-                }
-                Txt {
-                    Layout.fillWidth:true;strong:true;elide:Text.ElideRight
-                    text:(scope.reading.name||"")+"  ·  "+scope.level(scope.reading.level)
-                }
-                Txt {
-                    Layout.fillWidth:true;wrapMode:Text.WordWrap;small:true;muted:true
-                    text:"Суммарный сигнал у приёмника на высоте "+scope.format(scope.heightM,1)+" м"+
-                        (!scope.selected&&scope.choices.length>1?". Выбрана самая сильная точка.":".")
-                }
-                Repeater {
-                    model:routes.visible&&scope.choices.length>1?scope.choices:[]
-                    delegate:RowLayout {
-                        id:row
-                        required property var modelData
-                        Rectangle {implicitWidth:8;implicitHeight:8;radius:4;color:row.modelData.ink}
-                        Txt {Layout.fillWidth:true;small:true;elide:Text.ElideRight;text:row.modelData.name+" · "+row.modelData.frequency+" МГц"}
-                        Txt {small:true;mono:true;text:scope.level(row.modelData.level)}
-                    }
-                }
-                Rectangle {Layout.fillWidth:true;implicitHeight:1;color:Theme.edge}
-                Txt {
-                    Layout.fillWidth:true;small:true;strong:true;color:Theme.accent
-                    text:"Прямой луч  ·  "+scope.format(scope.reading.distance,1)+" м  ·  "+scope.level(scope.reading.direct)
-                }
-                Txt {
-                    Layout.fillWidth:true;small:true;muted:true;wrapMode:Text.WordWrap
-                    text:"Потери в преградах "+scope.format(scope.reading.loss,1)+" дБ"+
-                        (scope.reading.slabs?"   ·   Перекрытий "+scope.reading.slabs:"")
-                }
-                Repeater {
-                    model:scope.reading.crossings||[]
-                    delegate:Txt {
-                        required property var modelData;Layout.fillWidth:true;small:true;elide:Text.ElideRight
-                        text:modelData.name+"   ·   "+scope.format(modelData.angle,0)+"°   ·   −"+scope.format(modelData.loss,1)+" дБ"
-                    }
-                }
-                Txt {small:true;strong:true;color:Theme.amber;text:"Отражения   ·   "+(scope.reading.echoes||0)}
-                Repeater {
-                    model:scope.reading.reflected||[]
-                    delegate:Txt {
-                        required property var modelData;small:true;Layout.fillWidth:true;wrapMode:Text.WordWrap
-                        text:modelData.name+"   ·   +"+scope.format(modelData.delay,1)+"\u00a0нс   ·   "+scope.level(modelData.dbm)
-                    }
-                }
-                Txt {
-                    small:true;muted:true;Layout.fillWidth:true;wrapMode:Text.WordWrap;visible:!scope.reading.echoes
-                    text:scope.reading.reflects?"Нет подходящих отражённых путей до замера.":"Включите отражения в настройках точки доступа."
-                }
-                Txt {small:true;strong:true;text:"Огибание края";visible:!!scope.reading.edges}
-                Repeater {
-                    model:scope.reading.diffracted||[]
-                    delegate:Txt {
-                        required property var modelData;small:true;Layout.fillWidth:true;wrapMode:Text.WordWrap
-                        text:modelData.name+"   ·   +"+scope.format(modelData.delay,1)+"\u00a0нс   ·   "+scope.level(modelData.dbm)
-                    }
-                }
-                Txt {
-                    Layout.fillWidth:true;wrapMode:Text.WordWrap;small:true;muted:true
-                    text:"Задержка указана относительно прямого луча. В сцене видны до трёх сильнейших отражений и один путь вокруг края."
-                }
-            }
-        }
+        surface:scope
+        limit:footer.y
     }
 }

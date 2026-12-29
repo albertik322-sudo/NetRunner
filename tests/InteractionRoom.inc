@@ -38,6 +38,8 @@ if(QCoreApplication::arguments().contains("--room-check")){
         expect(node&&node->mapRectToScene(node->boundingRect()).width()<80,"compact equipment on plan");
     }
     const auto planZoom=graph->property("zoom");
+    const auto oldPick=w->property("selection");
+    w->setProperty("selection",QVariantList{1});
     click("fieldRelief");
     expect(waitUntil(valid),"wait for both transmitters in 3D");
     if(!valid())return 7;
@@ -73,7 +75,113 @@ if(QCoreApplication::arguments().contains("--room-check")){
     expect(read()["echoes"].toInt()>0,"the room returns actual echoes");
     click("surfacePaths");settle();
     expect(item("hideRoomPaths"),"inspect path list");
+    const auto paths=read()["arrivals"].toList();
+    const bool wasHeld=panelProp("hold").toBool();
+    if(paths.size()>1&&item("pickPath1")){
+        const auto echo=paths[1].toMap();
+        click("pickPath1");settle(110);
+        expect(panelProp("pathKey")==echo["key"],"select the first delayed copy only");
+        click("viaStop0");settle();
+        auto stop=echo["via"].toList().value(0).toMap();
+        expect(panelProp("hold").toBool()&&panelProp("pulse").toBool()&&
+               qAbs(panelProp("travel").toDouble()-stop["distance"].toDouble())<.00001,"freeze at the first contact");
+        click("rayEnd");settle();
+        expect(qAbs(panelProp("travel").toDouble()-echo["distance"].toDouble())<.00001,
+               "advance to the arrival of the chosen copy");
+        auto cursor=item("travellingPulse");
+        expect(cursor&&cursor->property("stopped").toBool()&&
+               QLineF(cursor->property("pos").toPointF(),roomProp("pin").toPointF()).length()<.01,
+               "the paused pulse reaches the actual receiver on screen");
+    }else expect(false,"a selectable delay profile");
+    click("routePage1");settle(120);
+    auto tones=item("tonePlot");
+    expect(tones&&tones->property("count").toInt()>=52&&panelProp("pathKey").toInt()==-1,
+           "occupied subcarriers for this receiver");
+    if(tones){
+        expect(!w->property("canEdit").toBool(),"2D shortcuts disabled while viewing the room");
+        click("tonePlot");settle(70);
+        const auto cursor=tones->property("cursor").toInt();
+        key(Qt::Key_Right,"");settle(50);
+        expect(tones->property("cursor").toInt()==cursor+1,"step by one occupied subcarrier across DC");
+        click("toneMin");settle(70);
+        expect(tones->property("cursor")==tones->property("weakest"),"locate the minimum");
+        click("toneMax");settle(70);
+        expect(tones->property("cursor")==tones->property("strongest"),"locate the maximum");
+        key(Qt::Key_Home,"");key(Qt::Key_Right,"");settle(55);
+        expect(tones->hasActiveFocus()&&tones->property("cursor").toInt()==1,
+               "continue with the keyboard after jumping to the peak");
+        expect(b->snapshot()==initial,"inspecting tones did not nudge the selected AP");
+    }
+    click("routePage2");settle();
+    expect(panelProp("fresnel").toBool()&&panelProp("pathKey").toInt()==0&&
+           read()["fresnelRadius"].toDouble()>0.,"overlay the first Fresnel zone");
+    if(auto clearance=item("clearancePlot")){
+        const auto radius=read()["fresnelRadius"].toDouble();
+        expect(qAbs(clearance->property("localRadius").toDouble()-radius)<.00001,
+               "section matches the three-dimensional ellipsoid at its centre");
+        const auto quarter=clearance->mapToScene({clearance->width()*.25,clearance->height()*.5});
+        clickAt(quarter);
+        expect(clearance->property("localRadius").toDouble()>0.&&
+               clearance->property("localRadius").toDouble()<radius,"read the radius away from the midpoint");
+        const auto before=clearance->property("fraction").toDouble();
+        key(Qt::Key_Right,"");settle(55);
+        expect(qAbs(clearance->property("fraction").toDouble()-before-.05)<.00001,"move the clearance cursor");
+        if(auto surface=item("waveSurface");surface&&surface->width()>=740){
+            const auto prior=roomProp("probe");
+            clickAt(center("roomOrbit")+QPointF(9,8));settle(150);
+            expect(item("clearancePlot")&&panelProp("fresnel").toBool()&&prior!=roomProp("probe"),
+                   "the docked analysis follows new positions on the floor");
+            if(auto panel=item("waveSurface"))
+                QMetaObject::invokeMethod(panel,"position",Q_ARG(QVariant,QPointF(probe.x(),probe.y())),Q_ARG(QVariant,QString()));
+        }
+    }else expect(false,"inspect the longitudinal section");
+    click("routePage0");settle();
+    expect(!panelProp("fresnel").toBool()&&panelProp("pathKey").toInt()==-1,"restore the overview");
+    if(auto panel=item("waveSurface")){
+        const auto tx=roomProp("radios").toList().value(0).toMap();
+        const auto place=[&](QPointF p){
+            QMetaObject::invokeMethod(panel,"position",Q_ARG(QVariant,p),Q_ARG(QVariant,QString()));
+            settle(85);
+        };
+        panel->setProperty("selected",tx["id"]);
+        place({tx["x"].toDouble(),tx["y"].toDouble()});
+        click("routePage2");settle(100);
+        expect(!item("clearancePlot")&&read()["distance"].toDouble()<.001,"no false volume at the antenna");
+        place({probe.x(),probe.y()});
+        expect(panelProp("fresnel").toBool()&&item("clearancePlot"),"restore the volume when leaving the antenna");
+        click("routePage0");settle();
+        panel->setProperty("selected",0);
+        panel->setProperty("horizontalEchoes",true);
+        expect(waitUntil(valid),"load the pair of horizontal reflectors");
+        const auto copies=read()["arrivals"].toList();
+        auto plot=item("arrivalPlot");
+        bool cycled=false;
+        if(plot)for(int i=1;i<copies.size();++i){
+            auto a=copies[i-1].toMap(),c=copies[i].toMap();
+            if(qAbs(a["delay"].toDouble()-c["delay"].toDouble())>.00001)continue;
+            const auto x=12+(plot->width()-24)*c["delay"].toDouble()/plot->property("range").toDouble();
+            const auto tap=plot->mapToScene({x,44});
+            clickAt(tap);settle(90);
+            const auto first=panelProp("pathKey").toInt();
+            clickAt(plot->mapToScene({x,44}));settle(90);
+            const auto second=panelProp("pathKey").toInt();
+            cycled=first>=0&&second>=0&&first!=second;
+            break;
+        }
+        expect(cycled,"select coincident arrivals one at a time");
+        panel->setProperty("horizontalEchoes",false);
+        expect(waitUntil(valid)&&panelProp("pathKey").toInt()==-1,"discard stale reflection after layout changes");
+        if(auto last=item("pickPath"+QString::number(read()["arrivals"].toList().size()-1))){
+            last->forceActiveFocus(Qt::TabFocusReason);settle(80);
+            key(Qt::Key_Space," ");settle(140);
+            expect(w->activeFocusItem()&&(w->activeFocusItem()==item("viaStop0")||w->activeFocusItem()==item("rayEnd")),
+                   "keyboard selection leads to a visible stop");
+        }else expect(false,"last ray accessible to the keyboard");
+    }
+    w->setProperty("selection",oldPick);
     click("hideRoomPaths");settle(90);
+    if(panelProp("pulse").toBool())click("surfacePulse");
+    if(wasHeld!=panelProp("hold").toBool())click("surfacePause");
     expect(!panelProp("showPaths").toBool(),"hide projected paths");
     click("surfaceSlice");settle();
     auto slider=item("surfaceHeight");
@@ -239,6 +347,7 @@ if(QCoreApplication::arguments().contains("--room-check")){
         expect(roomProp("bounds").toRectF().contains(pin.x(),pin.y())&&read()["id"]==rightRadio,
                "the unpinned meter moves inside the second storey's footprint");
     }else expect(false,"large room remains open");
+#include "InteractionWaveClass.inc"
     qInfo()<<"Room checks"<<passed<<"failed"<<failed;
     return failed?7:0;
 }

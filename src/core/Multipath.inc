@@ -12,7 +12,8 @@ struct Echo {
     int secondId=-1;
     Point second;
     double middleLeg=0,secondAngle=0;
-    bool twice()const{return secondId>=0;}
+    // Both floor and ceiling can now be the second reflector.
+    bool twice()const{return secondId!=-1;}
     Point last()const{return twice()?second:point;}
 };
 struct EdgeRay {
@@ -32,7 +33,30 @@ struct Path {
     double directLevel=-120,pointLevel=-120,spread=0;
     std::vector<Echo> echoes;
     std::vector<EdgeRay> edges;
+    Point receiver; // Recompute arrival directions for a different negotiated PHY mode.
 };
+// Active OFDM data and pilot tones. The two symmetric ranges in an
+// 80 MHz segment are duplicated about ±40 MHz for a contiguous 160 MHz PPDU.
+enum class OfdmMode { Flat, Legacy, HT, VHT, HE };
+struct TonePlan {
+    OfdmMode mode=OfdmMode::Flat;
+    double stepMHz=0.;
+    int first=0,last=-1,shift=0;
+    int count()const{return (last-first+1)*(shift?4:2);}
+    double offsetMHz(int i)const{
+        if(i<0||i>=count())return 0.;
+        const int n=last-first+1;
+        const int k=i%(2*n);
+        const int local=k<n?k-last:first+(k-n);
+        return (local+(i<2*n?-shift:shift))*stepMHz;
+    }
+};
+TonePlan tonePlan(const Site& ap);
+// Equivalent point level in dBm referenced to the full EIRP. Mean linear
+// power over occupied tones equals Path::pointLevel after conversion to dBm.
+double subcarrierLevel(const Path& path,double offsetMHz);
+// Same units as subcarrierLevel, in ascending TonePlan::offsetMHz order.
+std::vector<double> subcarrierLevels(const Path& path,const TonePlan& tones);
 inline double dot(const Point& a,const Point& b){return a.x*b.x+a.y*b.y+a.z*b.z;}
 inline Point scaled(const Point& a,double k){return {a.x*k,a.y*k,a.z*k};}
 inline Point unit(const Point& p){return scaled(p,1/std::max(p.length(),1e-10));}
@@ -71,23 +95,30 @@ inline double crosses(const Point& from,const Point& to,const Band& band,const s
                       double budget=1.e10,AngularGrid* grid=nullptr,bool* blockedMetal=nullptr,
                       const Echo* horizontal=nullptr){
     hits.clear();
-    auto direction=unit(to-from);
+    Point direction;
     double minT=2.,maxT=-1.,bound=0.;
     for(const auto& w:walls){
         if(w.id==ignore)continue;
         double t=horizontal?w.planCrossing(from,to):w.crossing(from,to);
         if(t<=0)continue;
-        if(horizontal){
+        if(horizontal&&horizontal->twice()&&horizontal->id<0&&horizontal->secondId<0){
+            // Both horizontal reflections stay within a single storey.
+            if(w.storey!=storeyAt((horizontal->point.z+horizontal->second.z)*.5))continue;
+        }else if(horizontal){
             // Fold the virtual source ray back into the building. At the
             // reflection seam only the wall facing the terminals counts.
-            const double plane=horizontal->point.z;
-            const double sign=horizontal->id==floorEchoId?1.:-1.;
+            const bool first=horizontal->id<0;
+            const double plane=first?horizontal->point.z:horizontal->second.z;
+            const auto id=first?horizontal->id:horizontal->secondId;
+            const double sign=id==floorEchoId?1.:-1.;
             const double height=std::abs(from.z+(to.z-from.z)*t-plane);
             if(height<=1.e-8){
                 if(w.storey!=storeyAt(plane+sign*.5*storeyPitch))continue;
             }else if(!w.covers(plane+sign*height))continue;
         }
         if(blockedMetal&&w.specimen&&w.material==Material::Metal)*blockedMetal=true;
+        // Most candidate legs encounter no partition. Normalize lazily.
+        if(hits.empty())direction=unit(to-from);
         double cosine=std::min(1.,std::abs(cross(unit(w.end-w.start),direction)));
         auto layer=w.specimen?(grid?grid->lookup(w,band,cosine):surface(w,band,cosine))
                              :Surface{double(w.loss(band.ghz)),0,{}};
@@ -164,40 +195,7 @@ inline double firstFresnelRadius(const Band& band,double metres){
     // ITU-R P.526-16 (2), paraxial F1 radius at the midpoint.
     return std::sqrt(std::max(0.,c0/(band.frequency()*1.e6)*metres*.25));
 }
-inline void combine(Path& path,const Point& tx,const Point& rx,const Band& band){
-    // Integrate pairs over the occupied rectangular band. An RSSI reading
-    // averages nearby positions (Gaussian sigma 3 cm); pointLevel also
-    // exposes small-scale fading at the exact probe location.
-    struct Tap {double power,delay,phase;Point arrival;};
-    std::array<Tap,11> taps;
-    size_t n=0;
-    taps[n++]={mw(path.directLevel),0,0,unit(rx-tx)};
-    for(const auto& echo:path.echoes){
-        if(n==taps.size())break;
-        taps[n++]={mw(echo.dbm),echo.delay,echo.phase,unit(rx-echo.last())};
-    }
-    for(const auto& edge:path.edges){
-        if(n==taps.size())break;
-        taps[n++]={mw(edge.dbm),edge.delay,edge.phase,unit(rx-edge.point)};
-    }
-    double weight=0,first=0,second=0,spot=0,mean=0;
-    double k=2*pi*band.frequency()*1e6*.03/c0;
-    for(size_t i=0;i<n;++i){
-        auto& a=taps[i];
-        weight+=a.power;first+=a.power*a.delay;second+=a.power*a.delay*a.delay;
-        for(size_t j=0;j<i;++j){
-            auto& b=taps[j];
-            double interference=2*std::sqrt(a.power*b.power)*std::cos(a.phase-b.phase)
-                *sinc(pi*band.width*.001*(a.delay-b.delay));
-            Point diff=a.arrival-b.arrival;
-            spot+=interference;
-            mean+=interference*std::exp(-.5*k*k*dot(diff,diff));
-        }
-    }
-    path.pointLevel=dbm(weight+spot);
-    path.signal=dbm(weight+mean);
-    if(weight>0)path.spread=std::sqrt(std::max(0.,second/weight-(first/weight)*(first/weight)));
-}
-
+void combine(Path& path,const Site& ap);
+double clientLevel(const Path& path,const Site& ap,ClientMode client);
 Path receive(const Site& ap, const Point& p, const std::vector<Wall>& walls, double floor=-1e9,
              size_t rays=8, AngularGrid* grid=nullptr, bool roomBounces=false);

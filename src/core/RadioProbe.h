@@ -16,19 +16,25 @@ class RadioProbe {
     std::vector<Path> paths;
     std::vector<uint8_t> known;
     int selected;
+    bool includeSlabs;
 public:
     RadioProbe(Point receiver,const std::vector<Site>& sources,
-               const std::vector<Wall>& partitions,Coordination& plan,int only=0)
+               const std::vector<Wall>& partitions,Coordination& plan,int only=0,
+               bool roomBounces=false)
         :position(receiver),sites(sources),walls(partitions),survey(plan),
-         paths(sites.size()),known(sites.size()),selected(only){}
+         paths(sites.size()),known(sites.size()),selected(only),includeSlabs(roomBounces){}
 
     const Path& path(size_t i){
         if(!known[i]){
             const auto& ap=sites[i];
-            paths[i]=receive(ap,position,walls,ap.id==selected?-1e9:ap.measured?-130:-100);
+            const double floor=ap.id==selected?-1e9:ap.measured?-130:-100;
+            paths[i]=receive(ap,position,walls,floor,8,nullptr,includeSlabs);
             known[i]=1;
         }
         return paths[i];
+    }
+    double level(size_t i,ClientMode client){
+        return clientLevel(path(i),sites[i],client);
     }
     Sample read(size_t i,double power,ClientMode client={},bool details=true){
         path(i);

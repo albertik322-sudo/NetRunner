@@ -269,7 +269,25 @@ static void offices(){
     std::cout<<n<<" AP, "<<n*batch<<" frames, "<<sent<<" DATA, "<<deferred<<" deferred, "
              <<retries<<" retries, "<<lost<<" lost, "<<r.clock.steps()<<" events\n";
 }
+static void basicSpectrum(){
+    const std::vector<rf::Wall> walls={{2,{-500,0},{500,0},80,80,80,rf::Material::Metal,0.,1}};
+    Room r(walls);
+    r.ap(1,{0,20},15,{50,36,80});
+    r.ap(2,{80,20},15,{50,36,20});
+    auto tx=r.sites[1];tx.reflections=true;
+    r.floor->attach(r.cells[1],tx);
+    r.floor->connect();
+    const auto broad=r.floor->path(2,0,1,0,false).received;
+    const auto basic=r.floor->path(2,0,1,0,true).received;
+    const auto rx=r.sites[2].at;
+    EXPECT(std::abs(broad-rf::receive(tx,rx,walls).signal)<1.e-9);
+    tx.band.width=20;tx.legacyControl=true;
+    EXPECT(std::abs(basic-rf::receive(tx,rx,walls).signal)<1.e-9);
+    tx.legacyControl=false;
+    EXPECT(std::abs(basic-rf::receive(tx,rx,walls).signal)>1.e-5);
+}
 int main(){
+    basicSpectrum();
     chunks();paths();ack();group();concurrent();lastBit();controlErrors();offices();
     std::cout<<checks<<" shared Wi-Fi checks, "<<failures<<" failures\n";
     return failures?1:0;

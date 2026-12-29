@@ -12,9 +12,13 @@ RowLayout {
         Layout.fillHeight:true;Layout.preferredWidth:312
         color:Theme.navy;radius:6
         Row{
-            x:21;y:20;spacing:9
+            x:21;y:14;spacing:10
             Image {source:"qrc:/art/runner.svg";width:37;height:37;sourceSize:Qt.size(96,96);anchors.verticalCenter:parent.verticalCenter}
-            Txt {text:"NetRunner";font.pixelSize:24;font.weight:Font.Bold;color:"white"}
+            Column {
+                spacing:1
+                Txt {text:"NetRunner";font.pixelSize:23;font.weight:Font.Bold;color:"white"}
+                Txt {objectName:"welcomeAuthor";text:"Разработчик  ·  raskek";color:Theme.trace;small:true}
+            }
         }
         Item {
             id:map

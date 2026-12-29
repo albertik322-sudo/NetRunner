@@ -46,23 +46,28 @@ float rise(float energy){
 // the phase acquired in a slab. Only the animation clock is slowed.
 float front(float cycles,float pixel){
     float d=fract(cycles+.5)-.5;
-    float width=clamp(pixel,.009,.14);
-    // Rounded crest with a low shoulder. Keep the centre at the original phase.
+    float width=clamp(.011+.86*pixel,.013,.14);
+    // Keep the core centred on the computed phase. The shoulder widens
+    // with the pixel footprint so the same front stays legible at plan scale.
     float x=d/width;
     float line=exp(-.54*x*x);
-    float shoulder=exp(-.095*x*x);
-    float tail=exp(-abs(d)*14.)*(1.-smoothstep(-.02,.06,d));
-    return (.53*line+.13*shoulder+.24*tail)*(1.-smoothstep(.10,.24,pixel));
+    float shoulder=exp(-.082*x*x);
+    float tail=exp(-abs(d)*12.)*(1.-smoothstep(-.02,.06,d));
+    return (.52*line+.19*shoulder+.27*tail)*(1.-smoothstep(.11,.24,pixel));
 }
 // Signed field and soft crest of the same delayed path. The unit
 // vector encodes phase, its length encodes gain in dB.
 vec2 waveSample(vec2 encoded,vec2 phase,float time,float px){
     vec2 ray=decode(encoded);
     float len=length(ray);
+    // Phase derivative without taking a finite difference across atan's
+    // branch cut. A discontinuous ray mask cannot create a bright streak.
+    vec2 tangent=vec2(-ray.y,ray.x)/max(.0025,dot(ray,ray));
+    float footprint=length(vec2(dot(tangent,dFdx(ray)),dot(tangent,dFdy(ray))))*invTau;
     if(len<.01)return vec2(0.);
     float level=smoothstep(-106.,-37.,len*120.-155.+u.dbm);
     float height=dot(ray/len,phase)*(1.-smoothstep(.10,.24,px));
-    return level*vec2(height,front(argument(ray)-time,px*1.14));
+    return level*vec2(height,front(argument(ray)-time,max(px*1.06,footprint)));
 }
 // A single impulse, in geometric time. Its visible trail is widened in
 // screen pixels. The leading edge follows the travelled distance.
@@ -104,7 +109,7 @@ void main() {
         float a=gates.r*smoothstep(-106.,-37.,freeDb-sheet.r*127.5)*impulse(lag,pixel);
         float b=u.reflections*(gates.g*arrival(echoes,lag,pixel)+gates.b*arrival(airData,lag,pixel));
         float c=back.r*arrival(edgeA,lag,pixel)+back.g*arrival(edgeB,lag,pixel);
-        vec3 edgeInk=mix(vec3(.0,.38,.54),vec3(.43,.85,1.),u.dark);
+        vec3 edgeInk=mix(vec3(.025,.43,.27),vec3(.43,1.,.67),u.dark);
         float sum=a+b+c;
         vec3 rgb=(tint*a+echoInk*b+edgeInk*c)/max(sum,.001);
         float alpha=min(.88,sum)*u.qt_Opacity;
@@ -139,7 +144,7 @@ void main() {
     float px=1./max(1.,u.zoom*u.spacing);
     float time=u.clockPhase*u.mhz;
     float primary=range/u.spacing-time-shift;
-    float ring=front(primary,px)*u.waves*(.76+.24*cos((range/u.spacing-time)*tau/3.));
+    float ring=front(primary,px)*u.waves;
     // Along a shadow boundary the optical thickness can change by several
     // carrier periods inside a single pixel. Suppress that undefined phase.
     float falloff=1.-.91*smoothstep(2.,11.,spread);
@@ -169,12 +174,12 @@ void main() {
     // Amber is a delayed copy of our own transmission. Crimson is from a
     // different network. Their power is never summed as coherent amplitude.
     vec3 otherInk=mix(vec3(.77,.038,.227),vec3(1.,.34,.425),u.dark);
-    float paint=(.026+.13*strength)*useful+ring*(.09+.54*travel)*travel;
+    float paint=(.017+.102*strength)*useful+ring*(.22+.58*travel)*travel;
     paint*=mix(1.,.8,u.air);
-    float echoAlpha=min(.56,bounce*.46)*(1.-.38*u.air);
+    float echoAlpha=min(.54,bounce*.43)*(1.-.38*u.air);
     vec3 color=mix(tint,echoInk,clamp(echoAlpha/max(.001,paint+echoAlpha)*1.23,0.,1.));
     float alpha=paint+echoAlpha;
-    vec3 edgeInk=mix(vec3(.015,.38,.56),vec3(.30,.81,1.),u.dark);
+    vec3 edgeInk=mix(vec3(.022,.42,.25),vec3(.32,.98,.59),u.dark);
     float edgeAlpha=min(.53,bend*.77);
     color=mix(color,edgeInk,edgeAlpha/max(.001,alpha+edgeAlpha));
     alpha+=edgeAlpha;
@@ -205,16 +210,16 @@ void main() {
         mesh.y-=height*.64;
         vec2 dist=(fract(mesh+.5)-.5)*5.5;
         float grain=exp(-dot(dist,dist)*1.00);
-        float samples=grain*(.08*abs(height)+.34*peaks+.48*contact);
-        float crest=.36*peaks+.095*troughs+.082*slope+.22*max(0.,key);
+        float samples=grain*(.04*abs(height)+.18*peaks+.32*contact);
+        float crest=.31*peaks+.072*troughs+.066*slope+.23*max(0.,key);
         float ink=(crest+samples+.29*spec)*mix(.53,1.12,u.dark)*mix(1.,.79,u.air);
         float reflected=clamp(.65*bounce+.73*bend,0.,1.);
         relief=mix(relief,echoInk,clamp(.6*bounce,0.,1.));
         relief=mix(relief,edgeInk,clamp(bend,0.,1.));
         color=mix(color,relief,ink/max(.001,ink+alpha));
-        color=mix(color,glint,clamp(.77*line+.78*samples+.58*spec,0.,.9));
+        color=mix(color,glint,clamp(.61*line+.76*samples+.47*spec,0.,.88));
         color=mix(color,echoInk,clamp(.87*bounce,0.,1.));
-        alpha=alpha*.94+ink+.23*reflected;
+        alpha=alpha*.96+ink+.19*reflected;
     }
     if(u.heat>.5){
         vec3 amber=vec3(.89,.44,.037);

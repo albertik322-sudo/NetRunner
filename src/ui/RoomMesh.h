@@ -12,6 +12,9 @@ struct Vertex {
 using Mesh=std::vector<Vertex>;
 struct Architecture {
     Mesh solid,shadows,partitions;
+    // Positions for sampling the field on the visible faces of partitions.
+    // Same three-float vertex layout as the horizontal compositing planes.
+    std::vector<float> interfaces;
 };
 Architecture buildRoom(const Frame& f);
 Mesh buildRays(const Frame& f);

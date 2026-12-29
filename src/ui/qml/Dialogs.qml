@@ -136,8 +136,14 @@ Popup {
     }
     Component {
         id:preferences
-        Column {
-            spacing:7
+        Flickable {
+            implicitHeight:Math.min(preferencesBody.implicitHeight,Math.max(1,app.viewHeight-146))
+            contentHeight:preferencesBody.implicitHeight;contentWidth:width
+            clip:true;boundsBehavior:Flickable.StopAtBounds
+            ScrollBar.vertical:ScrollBar {}
+            Column {
+            id:preferencesBody
+            width:parent.width-6;spacing:4
             RowLayout {
                 width:parent.width
                 Txt {text:"Масштаб интерфейса";strong:true;Layout.fillWidth:true}
@@ -180,11 +186,19 @@ Popup {
                 Txt {text:app.sounds?app.volume+" %":"Выкл.";Layout.preferredWidth:47;horizontalAlignment:Text.AlignRight;muted:true;small:true}
                 Btn {objectName:"soundPreview";sound:"";compact:true;enabled:app.sounds&&app.volume>0;symbol:enabled?"speaker-high":"speaker-slash";help:"Прослушать по очереди компьютер, маршрутизатор, кабель, установку и завершение задания";onClicked:uiAudio.play("preview")}
             }
-            Check {objectName:"startFullscreen";text:"Запускать на весь экран";checked:app.startFullscreen;onClicked:app.preferFullscreen(checked);help:"При следующем открытии скрыть рамку окна и панель задач. F11 вернёт их на место."}
-            Check {text:"Полная панель инструментов";checked:app.fullPanel;onClicked:{app.fullPanel=checked;app.remember()}}
-            Check {text:"Стартовое окно при запуске";checked:app.showWelcome;onClicked:app.allowWelcome(checked)}
+            RowLayout {
+                width:parent.width;spacing:10
+                Check {objectName:"startFullscreen";text:"Запускать на весь экран";checked:app.startFullscreen;onClicked:app.preferFullscreen(checked);help:"При следующем открытии скрыть рамку окна и панель задач. F11 вернёт их на место."}
+                Item {Layout.fillWidth:true}
+                Check {text:"Стартовое окно";checked:app.showWelcome;onClicked:app.allowWelcome(checked);help:"Показывать знакомство с NetRunner при запуске"}
+            }
+            RowLayout {
+                width:parent.width;spacing:10
+                Check {text:"Полная панель инструментов";checked:app.fullPanel;onClicked:{app.fullPanel=checked;app.remember()}}
+                Item {Layout.fillWidth:true}
+                Check {objectName:"darkToggle";text:"Тёмная тема";checked:Theme.dark;onClicked:app.toggleTheme()}
+            }
             Check {text:"Пояснять термины при наведении";checked:Theme.definitions;onClicked:{Theme.definitions=checked;app.remember()}}
-            Check {objectName:"darkToggle";text:"Тёмная тема";checked:Theme.dark;onClicked:app.toggleTheme()}
             RowLayout {
                 width:parent.width;spacing:28
                 Check {text:"Показывать сетку";checked:app.board.grid;onClicked:{app.board.grid=checked;app.remember()}}
@@ -212,11 +226,37 @@ Popup {
                     onClicked:app.showUpdates()
                 }
             }
+            Check {
+                objectName:"versionStats";visible:updater.enabled
+                width:parent.width
+                text:"Делиться версией при проверке и загрузке обновлений"
+                checked:updater.statistics;onClicked:updater.statistics=checked
+                enabled:!updater.statisticsSaveFailed
+                help:"Помогает оценить, какими версиями пользуются. Сервер видит адрес подключения, как при обычной проверке. Схемы и личные файлы не отправляются."
+            }
+            RowLayout {
+                width:parent.width;visible:updater.enabled
+                Txt {
+                    small:true;Layout.fillWidth:true;wrapMode:Text.WordWrap
+                    color:updater.statisticsSaveFailed?Theme.amber:Theme.sub
+                    text:updater.statisticsSaveFailed?
+                        "Выбор не сохранился. Сейчас передача отключена. При следующем запуске может вернуться прежняя настройка.":
+                        "Если включить, после встроенного обновления один раз сообщим и прежнюю версию. Без дополнительных запросов и идентификатора устройства."
+                }
+                Btn {
+                    objectName:"retryVersionSave";visible:updater.statisticsSaveFailed
+                    text:"Повторить";compact:true;outline:true
+                    help:"Ещё раз сохранить выбор на этом устройстве"
+                    onClicked:updater.saveStatistics()
+                }
+            }
+            Rule {}
             RowLayout {
                 width:parent.width;spacing:4
                 Txt {
-                    small:true;muted:true;Layout.fillWidth:true;elide:Text.ElideRight
-                    text:"NetRunner "+Qt.application.version+(incident.deferred||updater.failureStage?"":" · Автосохранение каждые 15 секунд при наличии изменений.")
+                    objectName:"developerCredit";small:true;muted:true;Layout.fillWidth:true;elide:Text.ElideRight
+                    text:"NetRunner "+Qt.application.version+"   ·   "+(incident.deferred||updater.failureStage?"":"Разработчик  ")+"raskek"+
+                         (incident.deferred||updater.failureStage?"":"   ·   Автосохранение каждые 15 с")
                 }
                 Btn {
                     objectName:"lastUpdateIssue";visible:!!updater.failureStage;symbol:"bug";compact:true;fg:Theme.accent
@@ -228,6 +268,7 @@ Popup {
                     text:"Отложенный отчёт";help:"Просмотреть, отправить или удалить отложенный отчёт об обновлении"
                     onClicked:app.reportUpdate(true)
                 }
+            }
             }
         }
     }

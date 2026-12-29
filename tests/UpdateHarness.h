@@ -117,7 +117,13 @@ public:
     void ready(int ms=1){net.responses.append(UpdateResponse(updateFixture::binary(),200,false,false,false,ms));}
     void expire(){view->reviewTime=epoch+ntupdate::validity;}
     void resetClock(){view->reviewTime=epoch;}
+    void clockOffset(qint64 seconds){view->reviewTime=epoch+seconds;}
     void installed(QString version){view->installed=version;}
+    void restarted(const QStringList& args){
+        view->previousVersion=UpdateService::updatedFrom(args,view->installed);
+        view->restartedAt=view->now();
+    }
+    QByteArray versionHeader(bool file=false){return view->takeUserAgent(file);}
     QString file() const {return view->staging?view->staging->filePath("update.exe"):QString();}
     void timeout(){view->timeout.start(1);}
     void idleTimeout(){view->inactivity.start(5);}

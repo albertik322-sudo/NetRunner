@@ -141,10 +141,23 @@ function links(rule, code, info, items) {
         else add("Открыть браузер","web")
         add("IPv4 и DNS","config")
         break
+    case "wave":
+        if(["pulse","paths","low","high"].includes(value)){
+            add("Открыть рельеф","meter",id,{action:"waveRoom"})
+            add("Разбор эха","meter",id,{action:"waveEcho"})
+            break
+        }
+        if(["passage","shadow","bounce"].includes(value))add("Показать "+node.name,"lab",id,{action:"waveMove"})
+        if(["budget","sinr","fast","short"].includes(value))add("Wi-Fi · "+node.name,"radio",id,{part:"coverage"})
+        add("Замер у ноутбука","meter",id===4?5:1,{action:"measure",extra:id})
+        if(value==="budget"||value==="reply")add("Мощность ноутбука","radio",1)
+        if(value==="bounce")add("Пути в рельефе","meter",id,{action:"waveRoom"})
+        break
     case "signal":case "fixed":case "wifi":case "secureWifi":case "clear":case "band":
         add("Wi-Fi · "+node.name,"radio",id,{part:"coverage"})
         if(node.type==="laptop"&&get("ap"))add("К точке доступа","radio",get("ap"),{part:"coverage"})
-        if(kind==="signal"||kind==="clear")add("Измерить сигнал","meter",id,{action:"measure"})
+        if(kind==="signal")add("Измерить сигнал","meter",id,{action:"measure"})
+        if(kind==="clear")add("Измерить сигнал","meter",code===15?1:id,{action:"measure",extra:id})
         break
     case "obstacle":
         add("К преграде","wall",id,{action:"wall",extra:value})

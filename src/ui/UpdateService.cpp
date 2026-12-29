@@ -18,6 +18,17 @@
 #endif
 
 using namespace ntupdate;
+
+#ifndef NETTRACER_QA
+static bool consentToShareVersions() {
+    QSettings pref;
+    pref.setFallbacksEnabled(false);
+    pref.sync();
+    const auto value=pref.value("Updates/statistics");
+    return pref.status()==QSettings::NoError && value.toString()=="true" && pref.isWritable();
+}
+#endif
+
 qint64 UpdateService::now() const {
 #ifdef NETTRACER_QA
     if(reviewMode && reviewTime>0)return reviewTime;
@@ -36,6 +47,11 @@ UpdateService::UpdateService(QObject* parent)
         QSettings pref;
         pref.beginGroup("Updates");
         autoCheck = pref.value("automatic",true).toBool();
+#ifndef NETTRACER_QA
+        shareVersions=consentToShareVersions();
+        previousVersion=updatedFrom(QCoreApplication::arguments(),installed);
+        restartedAt=now();
+#endif
         highest = pref.value("version").toString();
         highestHash = QByteArray::fromHex(pref.value("sha256").toByteArray());
         newest = pref.value("issued").toLongLong();
@@ -87,6 +103,38 @@ void UpdateService::setAutomatic(bool on) {
     }
     emit changed();
 }
+void UpdateService::setStatistics(bool on) {
+    if (shareVersions==on && !pendingStatistics.has_value()) return;
+    pendingStatistics=on;
+    saveStatistics();
+}
+bool UpdateService::saveStatistics() {
+    if (!pendingStatistics.has_value()) return true;
+    // A failed opt-in and a failed withdrawal both disable transmission now.
+    // Keep only the requested value in memory so Retry cannot reverse it.
+    const bool requested=*pendingStatistics;
+    shareVersions=false;
+    bool saved=true;
+#ifndef NETTRACER_QA
+    QSettings pref;
+    pref.setFallbacksEnabled(false);
+    saved=pref.isWritable();
+    if (saved) {
+        pref.setValue("Updates/statistics",requested);
+        pref.sync();
+        const auto stored=pref.value("Updates/statistics");
+        saved=pref.status()==QSettings::NoError &&
+              stored.toString()==(requested?QStringLiteral("true"):QStringLiteral("false"));
+    }
+#endif
+    if (saved) {
+        pendingStatistics.reset();
+        shareVersions=requested;
+    }
+    if (!shareVersions) previousVersion.clear();
+    emit changed();
+    return saved;
+}
 void UpdateService::start() {
     if (!enabled() || reviewMode) return;
     QTimer::singleShot(3000,this,&UpdateService::cleanup);
@@ -108,6 +156,42 @@ void UpdateService::cleanup() {
     }
 }
 
+QString UpdateService::updatedFrom(const QStringList& arguments, const QString& installed) {
+    // The setup program passes just this argument on a successful in-place
+    // restart. Do not copy any other part of the command line into a request.
+    const auto flag=QStringLiteral("--updated-from=");
+    if (arguments.size()!=2 || !arguments.last().startsWith(flag)) return {};
+    const auto old=arguments.last().mid(flag.size());
+    if (!validVersion(old) || !validVersion(installed) || compare(old,installed)>=0) return {};
+    return old;
+}
+
+QByteArray UpdateService::takeUserAgent(bool file) {
+    if (!previousVersion.isEmpty()) {
+        const auto age=now()-restartedAt;
+        if (age<0 || age>=24*60*60) previousVersion.clear();
+    }
+    if (!shareVersions || !validVersion(installed)) return "NetTracer-Updater";
+#ifndef NETTRACER_QA
+    // Another running copy may have withdrawn consent since startup.
+    if (!consentToShareVersions()) {
+        shareVersions=false;
+        previousVersion.clear();
+        // Defer QML callbacks until fetch() has registered its reply.
+        QTimer::singleShot(0,this,&UpdateService::changed);
+        return "NetTracer-Updater";
+    }
+#endif
+    auto agent=QByteArrayLiteral("NetRunner-Updater/")+installed.toLatin1();
+    if (!file && !previousVersion.isEmpty()) {
+        // In memory only, and only on the first opted-in catalog GET in this
+        // process. No retries, extra requests, installation IDs or paths.
+        agent+=" (from "+previousVersion.toLatin1()+')';
+        previousVersion.clear();
+    }
+    return agent;
+}
+
 QNetworkRequest UpdateService::request(const QString& filename, bool file) {
     QNetworkRequest req(location(filename));
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute,QNetworkRequest::ManualRedirectPolicy);
@@ -118,7 +202,11 @@ QNetworkRequest UpdateService::request(const QString& filename, bool file) {
     req.setAttribute(QNetworkRequest::AuthenticationReuseAttribute,QNetworkRequest::Manual);
     if (!file) req.setRawHeader("Cache-Control","no-cache");
     req.setRawHeader("Accept-Encoding","identity");
-    req.setRawHeader("User-Agent","NetTracer-Updater");
+#ifdef NETTRACER_QA
+    req.setRawHeader("User-Agent","NetRunner-Updater-QA");
+#else
+    req.setRawHeader("User-Agent",takeUserAgent(file));
+#endif
     req.setRawHeader("Accept",file?"application/octet-stream":"application/json");
     return req;
 }
@@ -158,7 +246,7 @@ void UpdateService::fetch(const QString& file) {
 void UpdateService::inspectHeaders() {
     if (!active) return;
     const auto code=active->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-    const auto expected=request(gettingFile?release.filename():"stable.json",gettingFile).url();
+    const auto expected=location(gettingFile?release.filename():"stable.json");
     const auto encoding=active->rawHeader("Content-Encoding").trimmed().toLower();
     if (active->url()!=expected || (code>=300&&code<400) ||
         active->attribute(QNetworkRequest::RedirectionTargetAttribute).isValid()) {

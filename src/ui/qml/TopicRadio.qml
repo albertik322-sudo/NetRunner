@@ -1,16 +1,19 @@
+pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Layouts
-import QtQuick.Controls
 
 Column {
     id:lab
     objectName:"radioDemo"
     required property string entry
+    property bool spectrum:false
+    property int chosenWidth:20
+    readonly property int channelWidth:band===24?Math.min(chosenWidth,40):chosenWidth
     property int band:24
     property int offset:0
     property bool metal:true
     property real fraction:0.6
-    readonly property var path:topics.reflection(band,offset,metal)
+    readonly property var path:spectrum&&visible?topics.channelExample(band,offset,metal,channelWidth):topics.reflection(band,offset,metal)
     readonly property real travelled:fraction*path.echo
     function fmt(value,digits=1){return Number(value).toFixed(digits).replace(".",",")}
     onVisibleChanged:if(!visible)pulse.stop()
@@ -84,5 +87,24 @@ Column {
             text:lab.entry==="normal"||lab.entry==="reflection"?"Угол отсчитан от пунктира. Янтарная линия показывает путь после отражения.":"Сдвигайте ноутбук и следите, как прямой луч и эхо складываются в точке приёма."
             font.pixelSize:13;wrapMode:Text.Wrap;Layout.fillWidth:true;Layout.leftMargin:5
         }
+    }
+    RowLayout {
+        visible:lab.spectrum;width:parent.width
+        Txt {strong:true;small:true;text:"Ширина канала";Layout.fillWidth:true}
+        TabStrip {
+            Repeater {
+                model:lab.spectrum?(lab.band===24?[20,40]:[20,40,80,160]):[]
+                Btn {
+                    required property int modelData
+                    objectName:"spectrumWidth"+modelData
+                    compact:true;text:modelData+" МГц";active:lab.channelWidth===modelData
+                    onClicked:lab.chosenWidth=modelData
+                }
+            }
+        }
+    }
+    Loader {
+        width:parent.width;active:lab.visible&&lab.spectrum;visible:active
+        sourceComponent:ChannelPlot {dataSet:lab.path.spectrum||({})}
     }
 }

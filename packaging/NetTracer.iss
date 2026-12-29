@@ -1,9 +1,10 @@
 ﻿#ifndef Version
-#define Version "1.6.0"
+#define Version "1.8.0"
 #endif
 [Setup]
 AppId={{57481443-4460-4A25-AE23-741E40889642}
 AppName=NetRunner
+AppPublisher=raskek
 AppVersion={#Version}
 AppVerName=NetRunner {#Version}
 DefaultDirName={localappdata}\Programs\NetRunner
@@ -29,6 +30,7 @@ CloseApplications=no
 RestartApplications=no
 VersionInfoVersion={#Version}.0
 VersionInfoProductName=NetRunner
+VersionInfoCompany=raskek
 VersionInfoDescription=NetRunner Network Simulator
 
 [Languages]
@@ -54,7 +56,7 @@ Root: HKCU; Subkey: "Software\Classes\NetTracer.Network.1\DefaultIcon"; ValueTyp
 Root: HKCU; Subkey: "Software\Classes\NetTracer.Network.1\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\NetRunner.exe"" ""%1"""; Tasks: openwith; Check: not IsPortableUpdate
 
 [Run]
-Filename: "{app}\NetRunner.exe"; WorkingDir: "{app}"; Flags: nowait runasoriginaluser; Check: RestartUpdatedApp
+Filename: "{app}\NetRunner.exe"; Parameters: "--updated-from={param:NTFROM|}"; WorkingDir: "{app}"; Flags: nowait runasoriginaluser; Check: RestartUpdatedApp
 
 [Code]
 function IsUpdate: Boolean;

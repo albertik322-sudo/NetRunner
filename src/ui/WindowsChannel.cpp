@@ -128,7 +128,12 @@ QJsonObject ntupdate::windowsRequest(const QByteArray& payload,const CancelFlag&
     if(sending&&(payload.size()>49152||id.size()!=32))return finish("invalid","request");
     auto stopped=[&]{return cancelled->load()||clock.elapsed()>14000;};
     if(stopped())return finish("timeout","session");
-    Internet session(WinHttpOpen(sending?L"NetTracer-Reports":L"NetTracer-Windows-Check",
+#ifdef NETTRACER_QA
+    constexpr auto checkAgent=L"NetRunner-Windows-QA";
+#else
+    constexpr auto checkAgent=L"NetTracer-Windows-Check";
+#endif
+    Internet session(WinHttpOpen(sending?L"NetTracer-Reports":checkAgent,
                                  WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,WINHTTP_NO_PROXY_NAME,WINHTTP_NO_PROXY_BYPASS,0));
     if(!session)return winFailure("session");
     if(!WinHttpSetTimeouts(session.get(),4000,5000,5000,6000)||

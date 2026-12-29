@@ -124,6 +124,8 @@ struct CourseChecks {
     }
     void bind(List& rules){
         if(!code)return;
+        const auto waveChecks=flag(net.lesson,"wavePractice")
+            ?surveyWaveLesson(net,1.5,false).value("checks").toList():List{};
         for(int i=0;i<rules.size();++i){
             auto m=rules.at(i).toMap();
             const auto k=str(m,"type"),v=str(m,"value");const int id=num(m,"id");
@@ -135,7 +137,9 @@ struct CourseChecks {
                 m["port"]=p?qs(p->name):QString{};
                 if(!p)decisions[i]=false;
             };
-            if(k=="ip"||k=="inSubnet"){
+            if(k=="wave"){
+                decisions[i]=waveChecks.value(i).toBool();
+            }else if(k=="ip"||k=="inSubnet"){
                 bool valid=ready(h);
                 switch(code){
                 case 2:case 25:{
@@ -235,6 +239,15 @@ struct CourseChecks {
                 decisions[i]=ok;
             }else if(k=="band"){
                 decisions[i]=d->type=="ap"&&d->node->powered&&d->radio.enabled&&d->radio.band==24;
+            }else if(code==15&&k=="clear"){
+                // This lesson asks for non-overlapping *configured* channels.
+                // A zero background load or a distant AP only quiets the meter.
+                const auto peer=net.get(4);
+                const auto active=[](const Device* ap){
+                    return ap&&ap->type=="ap"&&ap->node->powered&&ap->radio.enabled&&ap->radio.band==24;
+                };
+                const auto spectrum=[](const Radio& r){return rf::Band{r.band,r.channel,r.width};};
+                decisions[i]=active(d)&&active(peer)&&spectrum(d->radio).overlap(spectrum(peer->radio))==0.;
             }else if(k=="file"){
                 auto server=host(2);
                 bool match=false;

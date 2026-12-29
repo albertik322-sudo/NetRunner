@@ -1,7 +1,7 @@
 import QtQuick
 import QtQuick.Layouts
-import QtQuick.Controls
 import "Guidance.js" as Guidance
+import "StudySteps.js" as Steps
 Column {
     id:lesson
     required property var app
@@ -21,7 +21,7 @@ Column {
     readonly property int firstFailure:app.results.length===rules.length?app.results.findIndex(ok=>!ok):-1
     readonly property var repair:{
         let revision=app.revision
-        if(complete||firstFailure<0||!app.study.starting||firstFailure>=rules.length)return null
+        if(complete||firstFailure<0||firstFailure>=rules.length||(!app.study.starting&&rules[firstFailure].type!=="wave"))return null
         return app.study.recovery(rules[firstFailure])
     }
     property bool reading:false
@@ -40,6 +40,7 @@ Column {
         let n=sim.info(s.id)
         if(!n.type)return "Устройство удалено. Попробуйте отменить последнее изменение."
         if(!n.power)return "Питание выключено. Откройте корпус и включите устройство."
+        if(s.type==="wave")return s.label
         let port=(n.ports||[]).find(p=>p.name===s.port)
         if(port&&!port.up)return s.port+" выключен. Включите порт и примените настройки."
         if(port&&!port.used&&!port.sub&&!port.loopback&&!port.gre)return s.port+" свободен. Проверьте подключение кабеля."
@@ -73,6 +74,32 @@ Column {
         help:app.nextLesson?sim.library[app.nextLesson].name:"";onClicked:app.advanceLab()
     }
     Para {text:lesson.teaching&&app.study.open?app.study.guide.intro:sim.lesson.goal||"";visible:!lesson.complete&&lesson.firstFailure<0}
+    Column {
+        visible:!!app.study.survey
+        width:parent.width;spacing:4
+        Repeater {
+            model:app.study.survey?.meters?.length||0
+            delegate:Para {
+                required property int index
+                readonly property var meter:lesson.app.study.survey?.meters?.[index]
+                objectName:"lessonSignal"+index
+                width:parent.width;small:true;strong:true
+                color:meter?.intact?Theme.accent:Theme.amber
+                text:Steps.waveLine(sim.practiceId,meter)
+            }
+        }
+        Btn {
+            objectName:"lessonEcho";visible:sim.practiceId===46
+            compact:true;outline:true;symbol:"pulse";text:"Разбор эха"
+            help:"Время прихода путей и замер на разной высоте. Работает и без 3D."
+            onClicked:app.study.follow({id:3,action:"waveEcho"},{},-1,false)
+        }
+    }
+    Loader {
+        active:app.study.echoOpen&&sim.practiceId===46
+        sourceComponent:WaveEcho {network:sim;onClosed:lesson.app.study.echoOpen=false}
+        onLoaded:(item as WaveEcho).open()
+    }
     Column {
         visible:!lesson.complete&&lesson.firstFailure>=0
         width:parent.width;spacing:7

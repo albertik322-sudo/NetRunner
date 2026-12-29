@@ -1,4 +1,4 @@
-#include "RadioModel.h"
+#include "RadioProbe.h"
 #include <iostream>
 using namespace net::rf;
 static int checks=0,failures=0;
@@ -66,7 +66,140 @@ static void storeys(){
     auto ignored=receive(elevated,{100,0,elevation(2)},{a,left});
     EXPECT(ignored.hits.empty()&&ignored.echoes.empty()&&ignored.edges.empty());
 }
+static void checkSpectrum(const Site& ap,const Path& path){
+    const auto plan=tonePlan(ap);
+    const auto all=subcarrierLevels(path,plan);
+    EXPECT(int(all.size())==plan.count()&&plan.count()>0);
+    if(all.empty()||int(all.size())!=plan.count())return;
+    double sum=0.,maxError=0.;
+    bool ordered=true;
+    for(int i=0;i<plan.count();++i){
+        const auto f=plan.offsetMHz(i);
+        ordered&=std::abs(f)<ap.band.width*.5&&f!=0.&&f==-plan.offsetMHz(plan.count()-1-i);
+        if(i>0)ordered&=f>plan.offsetMHz(i-1);
+        const auto level=subcarrierLevel(path,f);
+        maxError=std::max(maxError,std::abs(all[i]-level));
+        sum+=mw(all[i]);
+    }
+    EXPECT(ordered);
+    EXPECT(maxError<1.e-7);
+    EXPECT(std::abs(dbm(sum/plan.count())-path.pointLevel)<1.e-7);
+}
+static void occupiedCarriers(){
+    // Independent Sionna RT 2.2.1 Paths.cfr over the data and pilot bins.
+    // 15 dBm, isotropic TE, 7 m link, each end 5.3 m from a metal plane.
+    // RF coefficients and delays in the reference are single precision.
+    struct Case {int ghz,channel,width;bool he;double level;};
+    constexpr Case cases[]={
+        {24,6,20,false,-39.3745786},{24,6,20,true,-39.41512229},
+        {24,6,40,false,-39.86915984},{24,6,40,true,-39.95979145},
+        {50,36,20,false,-45.24643089},{50,36,20,true,-45.30060519},
+        {50,36,40,false,-47.30892274},{50,36,40,true,-47.32634689},
+        {50,36,80,false,-46.91466781},{50,36,80,true,-46.94396438},
+        {50,36,160,false,-47.56274976},{50,36,160,true,-47.56470641},
+        {60,113,20,true,-53.54164299},{60,113,40,true,-50.45404523},
+        {60,113,80,true,-50.40983763},{60,113,160,true,-49.4668079}
+    };
+    const Wall mirror{1,{-1000,0},{1000,0},80,80,80,Material::Metal,0.,1};
+    for(const auto& row:cases){
+        const Site ap{1,{0,53},{row.ghz,row.channel,row.width},15.,0.,true,row.he,1,800,true};
+        const auto path=receive(ap,{70,53},{mirror});
+        EXPECT(path.echoes.size()==1&&path.edges.empty());
+        EXPECT(std::abs(path.pointLevel-row.level)<.001);
+        const auto plan=tonePlan(ap);
+        EXPECT(plan.stepMHz==(row.he?.078125:.3125));
+        EXPECT(plan.mode==(row.he?OfdmMode::HE:row.ghz==24?OfdmMode::HT:OfdmMode::VHT));
+        const int expected=row.width==20?(row.he?242:56):row.width==40?(row.he?484:114):
+                           row.width==80?(row.he?996:242):(row.he?1992:484);
+        EXPECT(plan.count()==expected);
+        checkSpectrum(ap,path);
+        checkSpectrum(ap,receive(ap,{70,53},{}));
+        auto legacy=ap;legacy.measured=false;
+        const auto old=receive(legacy,{70,53},{mirror});
+        EXPECT(tonePlan(legacy).mode==OfdmMode::Flat&&tonePlan(legacy).count()==0);
+        EXPECT(subcarrierLevels(old,tonePlan(legacy)).empty());
+        const auto& echo=old.echoes.front();
+        const auto a=mw(old.directLevel),b=mw(echo.dbm);
+        const auto flat=a+b+2.*std::sqrt(a*b)*std::cos(echo.phase)*sinc(pi*row.width*.001*echo.delay);
+        EXPECT(std::abs(old.pointLevel-dbm(flat))<1.e-8);
+    }
+}
+static void crowdedCarriers(){
+    // At the path limit the fast integral must match enumeration, even
+    // across the guard bands of a 160 MHz channel and at delay aliases.
+    Site ap{1,{0,20},{50,36,20},15.,0.,true,true,1,800,true};
+    for(bool he:{false,true})for(int width:{20,40,80,160}){
+        ap.wifi6=he;
+        ap.band.width=width;
+        Path p;p.directLevel=-47.;p.receiver={80,20};
+        const double symbol=he?12800.:3200.;
+        for(int i=0;i<8;++i){
+            Echo e;
+            e.dbm=-51.-i;e.phase=.76*i;e.point={30.,5.*i};
+            e.delay=i<4?i*14.37:(i-3)*.5*symbol;
+            p.echoes.push_back(e);
+        }
+        for(int i=0;i<2;++i){
+            EdgeRay e;
+            e.dbm=-57.;e.phase=1.25-i;e.point={40.,20.*i};
+            e.delay=symbol*(1+i)+.0001;
+            p.edges.push_back(e);
+        }
+        combine(p,ap);
+        checkSpectrum(ap,p);
+    }
+}
+static void negotiatedCarriers(){
+    Site ap{1,{0,20},{50,36,80},15.,0.,true,true,1,800,true};
+    Site client=ap;client.wifi6=false;
+    const std::vector<Wall> walls={{2,{-80,0},{180,0},80,80,80,Material::Metal,0.,1},
+        {4,{40,15},{40,25},80,80,80,Material::Metal,0.,1}};
+    const Point target{80,20};
+    const std::vector<Site> aps={ap};
+    Coordination survey(aps,walls);
+    RadioProbe probe(target,aps,walls,survey);
+    auto wide=probe.read(0,15.);
+    EXPECT(!wide.path.edges.empty()&&!wide.path.echoes.empty());
+    checkSpectrum(ap,wide.path);
+    const auto old=probe.read(0,15.,{false,1});
+    const auto direct=receive(client,target,walls);
+    EXPECT(std::abs(old.path.pointLevel-direct.pointLevel)<1.e-9);
+    EXPECT(std::abs(old.path.signal-direct.signal)<1.e-9);
+    EXPECT(std::abs(old.path.signal-probe.level(0,{false,1}))<1.e-9);
+    EXPECT(std::abs(wide.path.signal-probe.level(0,{}))<1.e-9);
+    checkSpectrum(client,old.path);
+    // A room lesson may opt in to slab reflections without changing the
+    // standard station survey, including when a client falls back to VHT.
+    RadioProbe room(target,aps,walls,survey,ap.id,true);
+    const auto lesson=room.read(0,15.,{false,1});
+    const auto reference=receive(client,target,walls,-1.e9,8,nullptr,true);
+    EXPECT(reference.echoes.size()>direct.echoes.size());
+    EXPECT(std::abs(lesson.path.signal-reference.signal)<1.e-9);
+    EXPECT(std::abs(lesson.path.pointLevel-reference.pointLevel)<1.e-9);
+    EXPECT(std::abs(probe.read(0,15.,{false,1}).path.signal-direct.signal)<1.e-9);
+    // At an integer multiple of the useful OFDM symbol, every bin aligns.
+    for(const bool he:{true,false}){
+        ap.wifi6=he;ap.band.width=160;
+        Path p;p.directLevel=-47.;p.receiver=target;
+        Echo e;e.dbm=-51.;e.phase=.75;e.point={30,15};
+        for(double shift:{-1.e-7,0.,1.e-7}){
+            e.delay=(he?12800.:3200.)+shift;
+            p.echoes={e};combine(p,ap);checkSpectrum(ap,p);
+            EXPECT(std::abs(p.pointLevel-subcarrierLevel(p,0.))<1.e-8);
+        }
+    }
+    ap.band.width=20;ap.legacyControl=true;
+    EXPECT(tonePlan(ap).mode==OfdmMode::Legacy&&tonePlan(ap).count()==52);
+    checkSpectrum(ap,receive(ap,target,walls));
+    ap.band={60,113,20};
+    EXPECT(tonePlan(ap).mode==OfdmMode::HE);
+    ap.band={60,230,20};
+    EXPECT(tonePlan(ap).count()==0);
+}
 int main(){
+    occupiedCarriers();
+    crowdedCarriers();
+    negotiatedCarriers();
     storeys();
     {
         Site radio{1,{0,0},{50,36,20},15,0,true,true,1,800,true};
