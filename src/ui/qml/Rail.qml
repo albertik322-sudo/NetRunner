@@ -54,6 +54,6 @@ Rectangle {
         anchors.bottom:parent.bottom;anchors.bottomMargin:8;anchors.horizontalCenter:parent.horizontalCenter;spacing:6
         Btn {helpArt:"new";symbol:"file-plus";help:"Новая схема";width:44;onClicked:app.loadExample(-1)}
         Btn {visible:app.fullPanel||!!sim.lesson.goal;symbol:"calculator";help:"Расчёт подсети";width:44;onClicked:app.openModal("calc")}
-        Btn {visible:app.fullPanel;symbol:"chalkboard-teacher";help:"Редактор заданий";width:44;onClicked:app.openModal("teacher")}
+        Btn {visible:app.fullPanel&&!app.exam;symbol:"chalkboard-teacher";help:"Редактор заданий";width:44;onClicked:app.openModal("teacher")}
     }
 }

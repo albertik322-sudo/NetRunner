@@ -4,7 +4,7 @@
 
 ## Подготовка Windows x64
 
-Для сборки версии 1.9.0 использовались PowerShell 7, Python 3.12 и следующие компоненты.
+Для сборки версии 1.9.1 использовались PowerShell 7, Python 3.12 и следующие компоненты.
 
 - Qt 6.8.3 для MinGW 64-bit с Qt Quick, Quick Controls, SVG, Network и Concurrent. Для сборки 3D-сцены нужны заголовки QRhi и цель `Qt6::GuiPrivate` той же версии. Они не требуются при сборке только ядра.
 - MinGW 13.1 (64-bit), CMake 3.21 или новее и Ninja. Сценарий использует каталоги стандартной установки Qt.
@@ -80,15 +80,15 @@ $env:PATH = "$qt\6.8.3\mingw_64\bin;$qt\Tools\mingw1310_64\bin;$qt\Tools\Ninja;$
 | Результат в `dist` | Назначение |
 | --- | --- |
 | `NetRunner\NetRunner.exe` | Запуск с библиотеками из той же папки |
-| `NetRunner-1.9.0-Setup-x64.exe` | Установка для текущей учётной записи Windows |
-| `NetRunner-1.9.0-Portable-x64.zip` | Архив всей папки приложения |
+| `NetRunner-1.9.1-Setup-x64.exe` | Установка для текущей учётной записи Windows |
+| `NetRunner-1.9.1-Portable-x64.zip` | Архив всей папки приложения |
 | `SHA256SUMS.txt` | Контрольные суммы обоих файлов |
 
 Проверить содержимое ZIP и установщика по каждому файлу можно без установки. В отдельном окружении Python выполните следующие команды.
 
 ```powershell
 python -m pip install binary-refinery==0.11.3
-python -X utf8 tools\verify_distribution.py 1.9.0
+python -X utf8 tools\verify_distribution.py 1.9.1
 ```
 
 Для независимого разбора кадров см. [проверку протоколов](VALIDATION.md).

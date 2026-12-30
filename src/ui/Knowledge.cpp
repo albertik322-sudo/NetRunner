@@ -1,6 +1,8 @@
 #include "Knowledge.h"
 #include "ChannelResponse.h"
 #include "RadioModel.h"
+#include "Node.h"
+#include "Tunnel.h"
 #include <QCryptographicHash>
 #include <QDebug>
 #include <QFile>
@@ -141,6 +143,46 @@ QVariantMap Knowledge::channelExample(int band,int cm,bool metal,int width)const
 
 // Compare the same listener, useful signal and background against a
 // partially overlapping channel, a shared primary and a different band.
+// Use the very same serialization, propagation and transit units as Link.
+// One full-duplex direction, equal-size frames and no errors or switching.
+QVariantMap Knowledge::wireExample(int localMbps,int remoteMbps,int copperM,int fiberKm,int queued) const{
+    const auto port=[](int speed){return speed==100||speed==1000;};
+    if(!port(localMbps)||!port(remoteMbps)||copperM<0||copperM>100||fiberKm<0||fiberKm>40000||queued<0||queued>128)return {};
+    const int rate=std::min(localMbps,remoteMbps);
+    const auto bps=uint64_t(rate)*1000000;
+    constexpr int bytes=8+74+4;
+    const auto serial=net::phy::bitTime(bytes,bps);
+    const auto wait=queued*net::phy::bitTime(bytes+12,bps);
+    net::phy::Transit transit;
+    transit.fiberKm=unsigned(fiberKm);
+    const auto delay=net::Link::copperDelay(copperM)+transit.fiber();
+    return {{"rate",rate},{"serialNs",qint64(serial)},{"delayNs",qint64(delay)},
+            {"waitNs",qint64(wait)},{"totalNs",qint64(wait+serial+delay)}};
+}
+
+QVariantMap Knowledge::headerExample(int lastOctet) const{
+    if(lastOctet<0||lastOctet>255)return {};
+    net::Ipv4Hdr h;
+    h.src=net::Ipv4(0xc0000201);h.dst=net::Ipv4(0xcb007108);
+    h.totalLen=60;h.proto=net::PROTO_ICMP;
+    std::array<uint8_t,net::Ipv4Hdr::LEN> bytes{};
+    h.write(bytes.data());
+    const int original=net::rd16(bytes.data()+10);
+    bytes.back()=uint8_t(lastOctet);
+    const bool accepted=net::Ipv4Hdr::parse(bytes.data(),bytes.size()).has_value();
+    h.dst=net::Ipv4(0xcb007100u+unsigned(lastOctet));
+    h.write(bytes.data());
+    return {{"original",original},{"accepted",accepted},{"checksum",int(net::rd16(bytes.data()+10))}};
+}
+
+int Knowledge::tunnelPayload(int extraBytes) const{
+    if(extraBytes<0||extraBytes>192)return 0;
+    net::vpn::Config cfg;
+    cfg.kind=net::vpn::Kind::AwgModel;
+    cfg.padding=extraBytes;
+    return 1500-cfg.overhead();
+}
+
 QVariantMap Knowledge::onAir(int power,int arrangement) const{
     using namespace net::rf;
     Site a{1,{0,0},{24,6,20},15.,.08,true,true,1,800,true};

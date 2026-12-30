@@ -76,6 +76,15 @@ static void specimens(){
         EXPECT(near(f.loss,ref.t,.02));
         EXPECT(near(-dbm(std::norm(f.reflected)),ref.r,.08));
     }
+    // Magis E10589, table 2, 12.8 mm drywall: eps'=2.19, tan(delta)=0.0111.
+    // Independent TE transfer matrix at 5250 MHz, 60 degrees from normal.
+    // Normal incidence alone cannot catch a wrong loss tangent after calibration.
+    const auto drywall=panel(Material::Drywall);
+    const auto tilted=surface(drywall,five,.5);
+    EXPECT(five.frequency()==5250);
+    EXPECT(near(tilted.loss-surface(drywall,five,1.).loss,2.43680032));
+    EXPECT(near(tilted.phase,-.94652825));
+    EXPECT(near(std::arg(tilted.reflected),3.05138231));
     auto slab=panel(Material::Concrete);
     EXPECT(near(surface(slab,{24,6,20},1).loss,18.54,.02)); // interpolated gap
     EXPECT(near(surface(slab,{60,113,20},1).loss,25.,.3)); // Durham WP2 Table 1
@@ -109,6 +118,14 @@ static void specimens(){
 static void reception(){
     EXPECT(near(sensitivity({24,6,20},0),-95.25));
     EXPECT(near(sensitivity({50,36,40},9),-68.75));
+    // IW623 rev. 4, table 37. The same 40 MHz VHT MCS 9 row for
+    // 2.4 GHz (table 36) has a different sensitivity.
+    auto vht=access({50,36,40});vht.wifi6=false;
+    EXPECT(near(sensitivity(vht.band,9,false),-69.));
+    // At 15 dBm EIRP the 5.19 GHz link crosses -69 dBm between
+    // 72 and 75 m. The client can still use MCS 8 at the latter.
+    EXPECT(measure({720,0},{vht},{},1).at(0).mcs==9);
+    EXPECT(measure({750,0},{vht},{},1).at(0).mcs==8);
     EXPECT(near(sensitivity({60,5,80},11),-59.));
     EXPECT(near(sensitivity({60,5,160},11),-55.9897));
     for(int id:{24,50,60})for(int channel=1;channel<=233;++channel)for(int width:{20,40,80,160}){

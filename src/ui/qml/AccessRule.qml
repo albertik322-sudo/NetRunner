@@ -62,7 +62,7 @@ Column {
         PortCondition {id:toPort;visible:form.transport;label:"Порт назначения"}
         Check {
             id:rest;width:parent.width
-            visible:!form.pane.setup.entries?.length&&action.currentIndex===1
+            visible:!form.pane.exam&&!form.pane.setup.entries?.length&&action.currentIndex===1
             text:"Разрешить остальные пакеты"
             help:"Следом добавится правило permit для остальных адресов. Если оставить флажок снятым, их заблокирует неявный запрет."
         }

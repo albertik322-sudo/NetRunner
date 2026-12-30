@@ -27,6 +27,9 @@ public:
     Q_INVOKABLE QVariantMap reflection(int band,int cm,bool metal) const;
     Q_INVOKABLE QVariantMap channelExample(int band,int cm,bool metal,int width) const;
     Q_INVOKABLE QVariantMap onAir(int dbm,int arrangement) const;
+    Q_INVOKABLE QVariantMap wireExample(int localMbps,int remoteMbps,int copperM,int fiberKm,int queued) const;
+    Q_INVOKABLE QVariantMap headerExample(int lastOctet) const;
+    Q_INVOKABLE int tunnelPayload(int extraBytes) const;
     Q_INVOKABLE QVariantMap screenEdge(int band,int cm) const;
     Q_INVOKABLE void refreshMarks();
     Q_INVOKABLE bool answer(const QString& key,int number,int choice);

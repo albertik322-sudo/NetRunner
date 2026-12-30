@@ -93,7 +93,21 @@ Column {
         screen.contentY=Math.max(0,Math.min(screen.contentHeight-screen.height,r.y-screen.height*.38))
         if(!wrap)screen.contentX=Math.max(0,r.x-35)
     }
+    function receiveStep(){
+        const request=app.study.pointer?.terminalStep
+        if(!request||request.id!==uid||app.pane!=="device"||app.section!=="cli")return
+        app.study.pointer={}
+        if(app.exam||Theme.examMode||sim.lesson.goal||app.study.active||app.sample?.key!==request.key)return
+        const step=app.sample.steps[request.index]
+        if(step?.[2]!=="cli"||step[3]!==uid)return
+        // The first and last lines are instructions, not commands.
+        const lines=step[1].split("\n")
+        if(lines.length<3)return
+        memo.commands=lines.slice(1,-1)
+        memo.after=lines[lines.length-1]
+    }
     Component.onCompleted:{
+        receiveStep()
         sync();last()
         let tip=app.study.pointer
         if(tip.id===uid&&tip.section==="cli"&&tip.command){input.text=tip.command;input.cursorPosition=input.text.length}
@@ -113,6 +127,7 @@ Column {
         else app.clearPick()
     }}
     RowLayout{
+        id:toolbar
         width:parent.width;spacing:1
         Txt {text:shell.activeSession?(shell.remote.secure?"SSH":"Telnet"):shell.host?(shell.compact?"Консоль":"Командная строка"):"Консоль IOS";strong:true;Layout.fillWidth:true;elide:Text.ElideRight;font.pixelSize:13}
         Btn {symbol:shell.activeSession?"x":"lock";objectName:"openRemote";visible:!shell.requesting&&(shell.host||Theme.routing(app.info.type));compact:true
@@ -156,8 +171,50 @@ Column {
         Btn {symbol:"x";compact:true;onClicked:shell.closeTools();help:"Закрыть поиск"}
     }
     Rectangle {
+        id:memo;objectName:"terminalStepMemo"
+        property var commands:[]
+        property string after:""
+        readonly property real room:shell.space-toolbar.height-promptLine.height-entryLine.height-4*shell.spacing
+                                    -(extraLine.visible?extraLine.height+shell.spacing:0)
+        visible:commands.length>0&&!Theme.examMode&&!shell.app.exam&&!sim.lesson.goal&&!shell.app.study.active
+                &&!shell.activeSession&&!shell.restricted&&!shell.floating&&!shell.finding
+        width:parent.width;height:toggle.height+(toggle.checked?notes.height+6:0)
+        color:Theme.desk;border.color:Theme.edge;radius:5
+        Btn {
+            id:toggle;objectName:"terminalStepToggle"
+            width:parent.width;compact:true;alignLeft:true;checkable:true;checked:true
+            text:"Команды по порядку  ·  "+memo.commands.length;symbol:checked?"caret-down":"caret-right"
+            Accessible.description:checked?"Свернуть памятку":"Показать команды этого шага"
+            onClicked:input.forceActiveFocus()
+        }
+        Flickable {
+            id:notes;objectName:"terminalStepScroll"
+            y:toggle.height;width:parent.width;clip:true;visible:toggle.checked
+            height:Math.min(contentHeight,158,Math.max(40,memo.room-126))
+            contentWidth:width;contentHeight:lines.height
+            boundsBehavior:Flickable.StopAtBounds
+            ScrollBar.vertical:ScrollBar {policy:notes.contentHeight>notes.height+1?ScrollBar.AlwaysOn:ScrollBar.AlwaysOff}
+            Column {
+                id:lines;x:9;width:notes.width-22;spacing:2
+                Repeater {
+                    model:memo.commands
+                    delegate:RowLayout {
+                        id:commandRow
+                        required property int index
+                        required property string modelData
+                        width:parent.width;spacing:5
+                        Txt {text:commandRow.index+1;small:true;color:Theme.accent;Layout.preferredWidth:14;Layout.alignment:Qt.AlignTop}
+                        Txt {text:commandRow.modelData;mono:true;font.pixelSize:13;wrapMode:Text.Wrap;Layout.fillWidth:true;Layout.preferredWidth:1}
+                    }
+                }
+                Txt {width:parent.width;text:memo.after;small:true;muted:true;wrapMode:Text.Wrap;topPadding:3}
+            }
+        }
+    }
+    Rectangle {
         width:parent.width;radius:5;color:"#112431"
-        height:Math.max(shell.answering?115:96,shell.space-(shell.space<358?138:212)-(shell.finding?45:0)-(shell.answering?42:0))
+        height:memo.visible?Math.max(68,memo.room-memo.height):
+            Math.max(shell.answering?115:96,shell.space-(shell.space<358?138:212)-(shell.finding?45:0)-(shell.answering?42:0))
         Flickable {
             id:screen;objectName:"terminalViewport";clip:true;anchors.fill:parent;anchors.margins:11
             contentHeight:screenText.height+6;contentWidth:screenText.width+6;boundsBehavior:Flickable.StopAtBounds
@@ -211,6 +268,7 @@ Column {
         Btn {objectName:"rejectHost";text:"Отмена";outline:true;onClicked:shell.run("no")}
     }
     RowLayout {
+        id:promptLine
         width:parent.width;spacing:3
         Txt {mono:true;Layout.fillWidth:true;elide:Text.ElideMiddle;text:shell.prompt;color:Theme.green;strong:true}
         Btn {
@@ -223,6 +281,7 @@ Column {
         Btn {visible:!shell.restricted;symbol:"clock";compact:true;help:"Искать в истории  ·  Ctrl+R";active:shell.recall;onClicked:shell.historySearch()}
     }
     RowLayout {
+        id:entryLine
         width:parent.width
         Field {
             id:input;objectName:"consoleInput";Layout.fillWidth:true;font.family:Theme.mono;font.pixelSize:shell.px
@@ -266,10 +325,11 @@ Column {
         Btn {symbol:"arrow-right";primary:true;objectName:"sendCommand";help:"Выполнить  ·  Enter";onClicked:input.accepted()}
     }
     RowLayout{
+        id:extraLine
         width:parent.width;spacing:6;visible:(shell.space>=358&&!shell.restricted)||!sim.running
         Btn {visible:!shell.restricted;compact:true;text:shell.compact?"Блок команд":"Ввести несколько команд";symbol:"file-text";outline:true;onClicked:app.openModal("batch")}
         Item {Layout.fillWidth:true}
         Btn {compact:true;visible:!sim.running;symbol:"play";text:"Пуск";help:"Запустить время для передачи пакетов";onClicked:sim.play(true,sim.speed)}
     }
-    Para {visible:shell.space>=358;text:shell.answering?"Сравните отпечаток целиком с указанным в настройках SSH сервера. Если он отличается, отмените вход.":shell.requesting?"Используйте код из настроек службы на схеме. Не вводите настоящий пароль.":shell.activeSession?"Введите help для списка команд. Команда exit вернёт вас к местной консоли.":sim.running?(shell.host?"Проверьте адрес через ipconfig. Для проверки связи введите ping и адрес узла.":shell.prompt.endsWith(">")?"Для настройки введите enable, затем configure terminal.":shell.prompt.includes("(")?"exit поднимает на один уровень. end завершает настройку.":"Введите show для просмотра или configure terminal для настройки."):"Симуляция на паузе. Нажмите «Шаг» или «Пуск», чтобы отправить пакеты.";small:true}
+    Para {visible:shell.space>=358&&!memo.visible;text:shell.answering?"Сравните отпечаток целиком с указанным в настройках SSH сервера. Если он отличается, отмените вход.":shell.requesting?"Используйте код из настроек службы на схеме. Не вводите настоящий пароль.":shell.activeSession?"Введите help для списка команд. Команда exit вернёт вас к местной консоли.":sim.running?(shell.host?"Проверьте адрес через ipconfig. Для проверки связи введите ping и адрес узла.":shell.prompt.endsWith(">")?"Для настройки введите enable, затем configure terminal.":shell.prompt.includes("(")?"exit поднимает на один уровень. end завершает настройку.":"Введите show для просмотра или configure terminal для настройки."):"Симуляция на паузе. Нажмите «Шаг» или «Пуск», чтобы отправить пакеты.";small:true}
 }

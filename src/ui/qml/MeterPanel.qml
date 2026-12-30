@@ -4,6 +4,7 @@ import QtQuick.Layouts
 Column {
     id:meter
     required property var app
+    readonly property bool exam:Theme.examMode||app.exam
     readonly property var graph:app.board
     readonly property var sample:graph.reading
     readonly property bool valid:!!sample.id
@@ -52,7 +53,7 @@ Column {
         }
         Para {
             objectName:"clientHint";small:true;visible:!!meter.sample.receiverHint;color:Theme.amber
-            text:(meter.sample.receiverHint||"")+" Измеритель показывает только радиоканал."
+            text:(meter.exam?"":(meter.sample.receiverHint||"")+" ")+"Измеритель показывает только радиоканал."
         }
         Btn {visible:!graph.airPage&&!Object.keys(graph.preview).length;width:parent.width;objectName:"compareSignal";text:"Сравнить до и после";symbol:"push-pin";compact:true;outline:true;help:"Оставить показания на схеме и посмотреть, что изменится, если передвинуть точку или стену";onClicked:graph.compareSignal()}
         Rectangle{
@@ -85,7 +86,7 @@ Column {
                  (meter.sample.slabLoss||0).toFixed(1).replace(".",",")+" дБ. В расчёте плита из бетона 203 мм, без проёмов."
         }
         Para {
-            visible:!!meter.sample.measured&&!graph.barriers.length&&!meter.sample.slabs
+            visible:!meter.exam&&!!meter.sample.measured&&!graph.barriers.length&&!meter.sample.slabs
             small:true
             text:"На пустой схеме сигнал распространяется в свободном пространстве. Добавьте стену через «Преграда» и сравните замеры."
         }
@@ -119,7 +120,7 @@ Column {
         Metric {visible:!!meter.sample.wifi6&&meter.sample.mcs>=0;label:meter.sample.band===60?"Wi-Fi 6E":"Wi-Fi 6";value:"MCS "+meter.sample.mcs+" · NSS "+meter.sample.usedStreams}
         Metric {label:"Доступное время эфира";value:(meter.sample.airtime||0)+"%"}
         Metric {label:"С учётом загрузки";value:(meter.sample.mbps||0)+" Мбит/с"}
-        Para {text:meter.sample.downMargin>=0&&meter.sample.upMargin<0?"Точка не слышит ответ. Проверьте мощность клиента, преграды и помехи рядом с точкой.":meter.sample.totalLevel<meter.sample.threshold?"Уровень ниже порога. Сократите расстояние, уменьшите ширину канала или обойдите преграду.":meter.sample.downMargin<0?"Сигнала хватает, но соседний передатчик создаёт сильные помехи. Разнесите каналы.":meter.sample.snr<20?"Малый запас по шуму. Передатчик выберет более низкую скорость.":"Сигнал уверенный. Проверьте сеть и с другой стороны преграды."}
+        Para {visible:!meter.exam;text:meter.sample.downMargin>=0&&meter.sample.upMargin<0?"Точка не слышит ответ. Проверьте мощность клиента, преграды и помехи рядом с точкой.":meter.sample.totalLevel<meter.sample.threshold?"Уровень ниже порога. Сократите расстояние, уменьшите ширину канала или обойдите преграду.":meter.sample.downMargin<0?"Сигнала хватает, но соседний передатчик создаёт сильные помехи. Разнесите каналы.":meter.sample.snr<20?"Малый запас по шуму. Передатчик выберет более низкую скорость.":"Сигнал уверенный. Проверьте сеть и с другой стороны преграды."}
         Repeater{
             model:(meter.sample.neighbors||[]).slice(0,8)
             delegate:Para{

@@ -67,9 +67,13 @@ ApplicationWindow {
     function revealGoal(item){inspector.reveal(item)}
     property string protocolPage:""
     readonly property var protocolNames:["nat","hsrp","bgp","tunnel","ospf","rip","eigrp","acl","dhcp","firewall","mpls","ospf6","acl6"]
-    function openDictionary(term=""){knowledge.present(term)}
+    readonly property bool exam:sim.lesson.exam===true
+    Binding {target:Theme;property:"examMode";value:win.exam}
+    function examNotice(){message("Экзамен проходит без подсказок. Справка и помощники вернутся после выхода.")}
+    function openDictionary(term=""){if(exam){examNotice();return}knowledge.present(term)}
     function showKnowledge(){
         if(fileSave.visible||fileOpen.visible||report.visible)return
+        if(exam){examNotice();return}
         if(contextActions.visible)contextActions.close()
         if(modal==="updates"&&["checking","downloading","installing"].includes(updater.state))return
         let key=termHelp.owner?lexicon.entries[termHelp.owner.termIndex]?.key:""
@@ -120,12 +124,14 @@ ApplicationWindow {
     property bool restrictPlan:false
     property int planIndex:0
     readonly property var plan:pane==="planner"?(sim.plans.options?.[planIndex]||({})):({})
-    readonly property bool planHint:sim.devices.length>1&&sim.devices.some(d=>d.power&&Theme.hosts.includes(d.type)&&!d.ip&&!d.dhcp)
+    readonly property bool planHint:!exam&&sim.devices.length>1&&sim.devices.some(d=>d.power&&Theme.hosts.includes(d.type)&&!d.ip&&!d.dhcp)
     function requestPlan(limited){
+        if(exam)return
         restrictPlan=limited;planIndex=0
         sim.suggest(limited?planScope:[])
     }
     function openPlanner(){
+        if(exam){examNotice();return}
         let picked=selection.filter(id=>!!stage.nodes[id])
         cancelTool();planScope=picked
         pane="planner";collapsed=false;stream=false;stage.clearPackets()
@@ -247,7 +253,10 @@ ApplicationWindow {
     readonly property var progress:sim.progress
     readonly property var award:{let task=sim.lesson;return sim.rating(results)}
     readonly property int score:award.score||0
-    readonly property var track:sim.library.map((item,i)=>({name:item.name,description:tutor.description(i,item.description),keywords:item.description,id:i,level:item.level||0})).sort((a,b)=>a.level-b.level||tutor.order(a.id)-tutor.order(b.id))
+    readonly property var track:sim.library.map((item,i)=>({
+        name:item.name,description:tutor.description(i,item.description),keywords:item.description,
+        id:i,level:item.level||0,exam:!!item.exam,minutes:item.minutes||0
+    })).sort((a,b)=>a.level-b.level||tutor.order(a.id)-tutor.order(b.id))
     readonly property int nextLesson:{
         if(!sim.practiceId)return 0
         let n=track.findIndex(v=>v.id===sim.practiceId)
@@ -400,6 +409,7 @@ ApplicationWindow {
     }
     function message(msg,error=false){toast=msg;isError=error;toastTimer.interval=error?8500:3600;toastTimer.restart()}
     function openModal(kind){
+        if(exam&&["help","teacher"].includes(kind)){examNotice();return}
         if(!isError&&toast){toastTimer.stop();toast=""}
         if(kind==="help"){knowledge.present();knowledge.manual=true;return}
         if(kind==="library"){sim.checkpointLesson();sim.readProgress()}
@@ -702,7 +712,10 @@ ApplicationWindow {
     }
     function followPacket(id,wire){timeline.follow(id,wire)}
     function switchPacket(id){if(id&&sim.hop(id).serial){focusPacket(id);sim.inspectPacket(id);packet=id}}
-    function diagnose(){incident.eventCode("diagnose","network",0);study.pointer={};problems=sim.diagnose();pane="issues";collapsed=false;cancelTool()}
+    function diagnose(){
+        if(exam){examNotice();return}
+        incident.eventCode("diagnose","network",0);study.pointer={};problems=sim.diagnose();pane="issues";collapsed=false;cancelTool()
+    }
     function advanceLab(){
         if(nextLesson){resume(nextLesson);return}
         openModal("library")

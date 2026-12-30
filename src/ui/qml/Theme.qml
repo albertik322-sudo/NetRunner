@@ -21,6 +21,7 @@ QtObject {
     }
     property bool dark: false
     property bool definitions:true
+    property bool examMode:false
     property var bubble:null
     property var tip:null
     function explainHover(source,message){

@@ -4,6 +4,7 @@ import QtQuick.Layouts
 Column {
     id:lab
     required property var graph
+    readonly property bool exam:Theme.examMode||graph.app.exam
     readonly property var sample:graph.reading
     readonly property var nodes:graph.originalRadios
     readonly property bool dirty:Object.keys(graph.preview).length>0
@@ -39,6 +40,7 @@ Column {
         update({band:b,channel:[6,36,113][n],rfWidth:20})
     }
     function collide(){
+        if(exam)return
         let b=sample.band,c=sample.channel
         if(b===24){update({band:b,channel:c<=11?c+2:c-2,rfWidth:20});return}
         let pairs=b===60?Array.from({length:58},(v,i)=>1+4*i):channels5()
@@ -48,6 +50,7 @@ Column {
     }
     function channels5(){return [36,40,44,48,52,56,60,64,100,104,108,112,116,120,124,128,132,136,140,144,149,153,157,161]}
     function separate(){
+        if(exam)return
         let sameGroup=sample.band===24
         update({band:sameGroup?50:24,channel:sameGroup?36:6,rfWidth:20})
     }
@@ -58,7 +61,7 @@ Column {
     }
     AirScope {id:scope;width:parent.width;sample:lab.sample}
     Para {
-        small:true
+        visible:!lab.exam;small:true
         text:lab.sample.upMargin<0&&lab.sample.downMargin>=0?"Сеть слышно, но точка не разбирает ответ. Проверьте мощность клиента и помехи у точки.":
             lab.prime&&lab.sample.downMargin<0?lab.prime.name+" мешает приёму. Убавьте мощность соседа или нажмите «Разнести».":
             lab.prime&&lab.sample.sinr<20?lab.prime.name+" мешает приёму. Сравните разброс точек при разной мощности соседа.":
@@ -111,7 +114,7 @@ Column {
             }
         }
         RowLayout {
-            visible:lab.peer;width:parent.width;spacing:6
+            visible:lab.peer&&!lab.exam;width:parent.width;spacing:6
             Btn {objectName:"airCollide";text:"Перекрыть";compact:true;outline:true;Layout.fillWidth:true;onClicked:lab.collide();help:"Поставить соседа на частоту, часть которой уже заняла выбранная точка"}
             Btn {objectName:"airSeparate";text:"Разнести";compact:true;outline:true;Layout.fillWidth:true;onClicked:lab.separate();help:"Перевести соседнюю сеть в другой диапазон"}
         }

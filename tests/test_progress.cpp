@@ -95,15 +95,16 @@ static void partialProgress(){
     for(int id=1;id<catalogue.size();++id){
         EXPECT(b.example(id));
         int size=b.lesson()["rules"].toList().size();
+        int limit=flag(catalogue[id].toMap(),"exam")?5:3;
         maximum=std::max(size,maximum);
         List values;
         for(int i=0;i<size;++i)values<<false;
         for(int done=0;done<=size;++done){
             if(done)values[done-1]=true;
             auto badge=b.rating(values);
-            EXPECT(num(badge,"stars")==done*3/size);
+            EXPECT(num(badge,"stars")==done*limit/size&&num(badge,"limit")==limit);
             EXPECT(num(badge,"done")==done);
-            EXPECT(qAbs(badge["fill"].toDouble()-3.*done/size)<0.000001);
+            EXPECT(qAbs(badge["fill"].toDouble()-double(limit)*done/size)<0.000001);
             EXPECT(flag(badge,"complete")==bool(done==size));
         }
         EXPECT(b.bestResult().empty());

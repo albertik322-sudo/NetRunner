@@ -46,7 +46,7 @@ Item {
                 }
             }
             Btn {helpArt:"practice";symbol:"graduation-cap";text:"Практикум";inverse:true;onClicked:app.openModal("library");help:"Примеры и лабораторные работы"}
-            Btn {symbol:"book-open";text:"База знаний";objectName:"openKnowledge";inverse:true;help:"Теория, задания и руководство  ·  F1";onClicked:app.openDictionary()}
+            Btn {visible:!app.exam;symbol:"book-open";text:"База знаний";objectName:"openKnowledge";inverse:true;help:"Теория, задания и руководство  ·  F1";onClicked:app.openDictionary()}
             Btn {
                 objectName:"reportProblem";symbol:"bug";inverse:true;helpArt:"report"
                 text:app.viewWidth>=(app.fullPanel?1230:1100)?"Сообщить о проблеме":app.fullPanel?"":"Сообщить"
@@ -115,12 +115,17 @@ Item {
             Btn {helpArt:"delete";visible:app.fullPanel||app.selection.length>0;symbol:"trash";enabled:app.selection.length>0;help:"Удалить выбранное  ·  Delete";sound:"";onClicked:app.remove()}
             Item {Layout.fillWidth:true}
             Btn {
-                id:assist;objectName:"suggest";symbol:"wrench";text:app.fullPanel?app.viewWidth>=1610?"Автодонастройка":"":app.viewWidth>=1320?"Автонастройка":""
+                id:assist;visible:!app.exam;objectName:"suggest";symbol:"wrench";text:app.fullPanel?app.viewWidth>=1610?"Автодонастройка":"":app.viewWidth>=1320?"Автонастройка":""
                 active:app.pane==="planner";help:"Автодонастройка  ·  Ctrl+Shift+A\nПосмотреть варианты подключения и настройки на копии сети"
                 onClicked:active?app.clearPick():app.openPlanner()
                 Rectangle {visible:app.planHint&&!assist.active;width:8;height:8;radius:4;color:Theme.device("ap");border.color:Theme.paper;anchors.top:parent.top;anchors.topMargin:3;anchors.right:parent.right;anchors.rightMargin:1}
             }
-            Btn {symbol:"stethoscope";objectName:app.compact?"Диагностика":"Почему не работает?";text:app.viewWidth<(app.fullPanel?1240:1150)?"":app.fullPanel&&app.viewWidth>=1500?"Почему не работает?":"Диагностика";help:"Найти ошибки и перейти к настройке";onClicked:app.diagnose()}
+            Btn {
+                visible:app.exam;objectName:"examBrief";active:app.pane==="lab"&&!app.collapsed
+                text:"Экзамен";symbol:"graduation-cap";help:"Вернуться к условиям экзамена"
+                onClicked:{app.clearPick();app.collapsed=false;app.revealInspector()}
+            }
+            Btn {visible:!app.exam;symbol:"stethoscope";objectName:app.compact?"Диагностика":"Почему не работает?";text:app.viewWidth<(app.fullPanel?1240:1150)?"":app.fullPanel&&app.viewWidth>=1500?"Почему не работает?":"Диагностика";help:"Найти ошибки и перейти к настройке";onClicked:app.diagnose()}
             Divider {}
             Rectangle {
                 implicitWidth:switches.width+6;implicitHeight:38;radius:6;color:Theme.desk;border.color:Theme.edge

@@ -41,6 +41,7 @@ Map demo(){
     return n.snapshot();
 }
 #include "CourseGoals.inc"
+#include "Exams.inc"
 List builtins(){
     List list;
     list<<Map{{"name","Сеть учебного центра"},{"description","Две подсети, DNS и HTTP. Проверьте путь от ПК1 до Сервера6."},{"doc",demo()}};
@@ -151,14 +152,24 @@ List builtins(){
 #include "InteriorLessons.inc"
 #include "AddressLessons.inc"
 #include "WaveLessons.inc"
+    appendExams(list);
     return list;
 }
+const List& syllabus(){static const List items=builtins();return items;}
 }
-List Bridge::library()const{static const List items=builtins();return items;}
+List Bridge::library()const{return syllabus();}
 
 #include "WavePractice.inc"
 
 QString Network::validateLesson(const Map& lesson){
+    if(lesson.contains("exam")){
+        // A saved exam may change the topology, never its five criteria.
+        const auto item=syllabus().value(num(lesson,"code")).toMap();
+        const auto expected=item.value("doc").toMap().value("lesson");
+        if(!flag(item,"exam")||QJsonDocument::fromVariant(lesson)!=QJsonDocument::fromVariant(expected))
+            return "Условия экзамена изменены. Откройте исходную работу в практикуме.";
+        return {};
+    }
     auto rules=lesson.value("rules").toList();
     if(str(lesson,"goal").isEmpty()||str(lesson,"goal").size()>1000||str(lesson,"theory").size()>5000||rules.isEmpty()||rules.size()>32)
         return "Укажите цель и от 1 до 32 проверок.";
@@ -224,6 +235,7 @@ QString Network::validateLesson(const Map& lesson){
     return {};
 }
 bool Bridge::assign(Map task){
+    if(flag(net_->lesson,"exam")||task.contains("exam"))return fail("Условия экзамена нельзя менять.");
     if(!task.empty()){
         auto err=Network::validateLesson(task);if(!err.isEmpty())return fail(err);
         for(auto raw:task.value("rules").toList()){
@@ -249,6 +261,7 @@ bool Bridge::assign(Map task){
     net_->lesson=task;initial=snapshot();commit(before);emit progressChanged();return true;
 }
 #include "CourseChecks.inc"
+#include "ExamChecks.inc"
 // The grader only touches an isolated snapshot. Previews never mutate the
 // live simulation, log attempts, or commit a grade in the background.
 static List checkSnapshot(const Map& doc,int code,QString& error){
@@ -285,7 +298,9 @@ static List checkSnapshot(const Map& doc,int code,QString& error){
             warmup=std::max(warmup,(tree?42:2)+elections);
         }
     }
+    if(flag(task,"exam")&&code==53)warmup=std::max(warmup,100);
     if(!trial.engine.runUntil(warmup*SEC,300000)){error="Проверка превысила лимит событий. Проверьте петли и настройки.";return {};}
+    if(flag(task,"exam"))return ExamChecks(trial,code,error).evaluate(doc,warmup);
     std::set<std::tuple<uint32_t,uint32_t,int>> blocked;
     for(auto& [_,device]:trial.devices)if(auto r=device.router()){
         r->deniedEcho=[&blocked](Ipv4 from,Ipv4 to,uint16_t id){blocked.emplace(from.v,to.v,id);};
@@ -511,7 +526,8 @@ static List checkSnapshot(const Map& doc,int code,QString& error){
             if(k=="poolSafe"&&r&&r->powered){
                 auto spec=v.split(' ');
                 auto first=address(spec.value(0)),last=address(spec.value(1));
-                for(auto& [key,pool]:r->pools){
+                for(auto& entry:r->pools){
+                    auto& pool=entry.second;
                     r->refreshPool(pool);
                     auto protectedAddress=[&](Ipv4 addr){
                         if(addr<pool.poolStart||pool.poolEnd<addr||addr==pool.gateway)return false;
@@ -631,7 +647,7 @@ List Bridge::grade(){
 }
 
 void Bridge::previewGrade(){
-    if(lesson().isEmpty())return;
+    if(lesson().isEmpty()||flag(net_->lesson,"exam"))return;
     // At most one running job and one request for the most recent revision.
     // Large, custom files remain available for explicit grading on demand.
     if(net_->devices.size()>96||net_->cables.size()>192)return;

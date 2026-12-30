@@ -16,12 +16,13 @@ Column {
         Stars {
             id:stars;objectName:"successStars"
             anchors.horizontalCenter:parent.horizontalCenter
-            y:12;size:52;value:finish.points
+            y:12;size:app.exam?46:52;value:finish.points;maximum:app.exam?5:3
+            description:app.exam?"Все пять условий экзамена выполнены.":"Работа выполнена."
             animate:true;celebrate:true
         }
         NetCatAward {
             anchors.horizontalCenter:parent.horizontalCenter;anchors.bottom:parent.bottom
-            trophy:finish.courseEnd
+            trophy:finish.courseEnd||app.exam
             lively:finish.app.showCat
             sweep:finish.points>0?stars.drawn/finish.points:1
         }
@@ -31,7 +32,7 @@ Column {
         Txt {
             width:parent.width;horizontalAlignment:Text.AlignHCenter
             font.pixelSize:25;font.weight:Font.Bold
-            text:finish.courseEnd?"Курс пройден!":finish.points===3?"Отличная работа!":"Работа выполнена"
+            text:finish.courseEnd?"Курс пройден!":app.exam?"Экзамен сдан!":finish.points===3?"Отличная работа!":"Работа выполнена"
         }
         Txt {
             width:parent.width;horizontalAlignment:Text.AlignHCenter
@@ -46,7 +47,7 @@ Column {
                 "Выполнено "+finish.finished+" из "+finish.total+". Решение сохранено."
         }
         Txt {
-            visible:finish.points<3
+            visible:!app.exam&&finish.points<3
             width:parent.width;horizontalAlignment:Text.AlignHCenter;wrapMode:Text.Wrap;muted:true
             text:"В этой попытке вы использовали платные подсказки."
         }
@@ -64,7 +65,7 @@ Column {
         Btn {
             id:forward
             objectName:"successNext"
-            text:app.nextLesson?"Следующая работа":finish.courseEnd?"Итоги курса":"Открыть практикум"
+            text:app.nextLesson?(sim.library[app.nextLesson].exam?"Перейти к экзамену":"Следующая работа"):finish.courseEnd?"Итоги курса":"Открыть практикум"
             symbol:app.nextLesson?"arrow-right":"graduation-cap"
             sound:"page";primary:true
             width:Math.max(203,implicitWidth+20);height:46

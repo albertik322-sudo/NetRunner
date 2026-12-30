@@ -17,7 +17,7 @@ TextEdit {
     property real lineHeight:1.24
     property bool define:true
     property var followTerm:null
-    readonly property bool annotated:define && Theme.definitions && visible && width>0
+    readonly property bool annotated:define && Theme.definitions && !Theme.examMode && visible && width>0
     readonly property var ranges:annotated ? lexicon.spans(text) : []
     property var fragments:[]
     width:parent ? parent.width : 0

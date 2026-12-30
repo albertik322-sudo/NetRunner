@@ -73,6 +73,7 @@ Popup {
         let candidatesList=targetPage?candidates:actions
         let query=normalize(text).trim().split(/\s+/)
         let found=candidatesList.filter(r=>{
+            if(app.exam&&["planner","issues","dictionary","teacher","help"].includes(r[5]))return false
             if(r[5]==="updates"&&!updater.enabled)return false
             let value=normalize(r.slice(1,5).join(" "))
             return query.every(word=>value.includes(word))
@@ -165,7 +166,7 @@ Popup {
                 HoverHandler {id:hover;cursorShape:Qt.PointingHandCursor}
                 TapHandler {onTapped:finder.choose(entry.modelData)}
             }
-            Para {visible:!results.count;text:"Попробуйте другое слово. По F1 можно найти термин и задание к нему.";width:parent.width-12;anchors.verticalCenter:parent.verticalCenter}
+            Para {visible:!results.count;text:app.exam?"Попробуйте другое слово.":"Попробуйте другое слово. По F1 можно найти термин и задание к нему.";width:parent.width-12;anchors.verticalCenter:parent.verticalCenter}
         }
         Txt {text:"↑ ↓   Выбрать      Enter   Открыть      Esc   Закрыть";muted:true;small:true;leftPadding:7}
     }

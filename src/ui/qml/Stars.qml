@@ -8,12 +8,13 @@ Row {
     property bool animate:false
     property bool celebrate:false
     property string description:"Три звезды за полное решение. Бесплатные подсказки на оценку не влияют. Одна платная оставляет две звезды, несколько — одну."
-    readonly property real bounded:Math.max(0,Math.min(3,value))
+    property int maximum:3
+    readonly property real bounded:Math.max(0,Math.min(maximum,value))
     property real drawn:0
     property bool ready:false
     spacing:celebrate?9:3
     Accessible.role:Accessible.StaticText
-    Accessible.name:"Заполнение звёзд "+Math.round(bounded*100/3)+" процентов"
+    Accessible.name:maximum===5?"Звёзд за экзамен "+bounded+" из 5":"Заполнение звёзд "+Math.round(bounded*100/maximum)+" процентов"
     Accessible.description:description
 
     function update(){
@@ -29,13 +30,13 @@ Row {
     Component.onCompleted:{ready=true;update()}
     Connections {target:Theme;function onMotionChanged(){if(!Theme.motion)rating.update()}}
     Repeater {
-        model:3
+        model:rating.maximum
         delegate:AwardStar {
             id:star
             required property int index
             part:Math.max(0,Math.min(1,rating.drawn-index))
             size:rating.size
-            y:rating.celebrate&&index===1?-6:0
+            y:rating.celebrate?-6+Math.min(6,5*Math.abs(index-(rating.maximum-1)/2)):0
             onPartChanged:if(part===1&&rating.ready&&rating.animate&&Theme.motion&&sweep.running)pulse.restart()
             SequentialAnimation {
                 id:pulse

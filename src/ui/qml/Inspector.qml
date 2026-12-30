@@ -42,7 +42,7 @@ Rectangle {
     property bool flow:app.demo||app.showingFlow||app.stream
     property bool built:sim.devices.length>1&&sim.links.length>0
     readonly property bool demo:sim.presetKey==="demo"&&!sim.dirty&&!sim.path
-    property var titles:({"planner":"Автодонастройка","reserve":"Проверка резерва","wall":"Преграда","meter":"Измерение Wi-Fi","guide":flow?"Путь пакета":app.sample?app.sample.name:demo?"Знакомство со схемой":built?"Проверка сети":"Как собрать сеть","lab":"Задание","wire":selectedData.kind==="wifi"?"Канал Wi-Fi":"Кабель","many":"Выбрано: "+app.selection.length,"issues":"Диагностика","note":selectedData.w?"Область сети":"Заметка"})
+    property var titles:({"planner":"Автодонастройка","reserve":"Проверка резерва","wall":"Преграда","meter":"Измерение Wi-Fi","guide":flow?"Путь пакета":app.sample?app.sample.name:demo?"Знакомство со схемой":built?"Проверка сети":"Как собрать сеть","lab":app.exam?"Экзамен":"Задание","wire":selectedData.kind==="wifi"?"Канал Wi-Fi":"Кабель","many":"Выбрано: "+app.selection.length,"issues":"Диагностика","note":selectedData.w?"Область сети":"Заметка"})
     property bool peripheral:Theme.peripherals.includes(selectedData.type)
     property var tabs:peripheral?[["config","IPv4"],["equipment",({"printer":"Печать","phone":"Звонок","camera":"Камера","iot":"Датчик"})[selectedData.type]],["cli","Терминал"],["physical","Корпус"]]:accessPoint?[["radio","Wi-Fi"],["table","Таблицы"],["physical","Корпус"]]:host?[["config","IPv4"],["cli","Терминал"],["web","Веб"],["physical","Корпус"]]:router?[["config","Порты"],["routes","Маршруты"],["cli","CLI"],["physical","Корпус"]]:[["config","Порты"],["table","Таблицы"],["cli","CLI"],["physical","Корпус"]]
     Connections {
@@ -110,15 +110,15 @@ Rectangle {
         RowLayout{
             width:parent.width;spacing:4
             visible:side.lab&&app.pane!=="lab"
-            Btn {text:"К заданию";objectName:"backToLesson";symbol:"arrow-left";compact:true;onClicked:app.study.back()}
-            Stars {objectName:"stepStars";size:parent.width<300?16:18;visible:true;value:app.learning.reviewed?sim.bestResult.stars||0:app.learning.fill;animate:true;description:app.learning.tip}
+            Btn {text:app.exam?"К экзамену":"К заданию";objectName:"backToLesson";symbol:"arrow-left";compact:true;onClicked:app.study.back()}
+            Stars {objectName:"stepStars";maximum:app.exam?5:3;size:parent.width<300?16:18;visible:true;value:app.learning.reviewed&&!app.exam?sim.bestResult.stars||0:app.learning.fill;animate:true;description:app.learning.tip}
             Item {Layout.fillWidth:true}
             Btn {
                 objectName:"deviceNext";primary:app.study.guidedForm&&!!app.study.feedback?.ok;text:"Дальше";symbol:parent.width<300?"":"arrow-right";compact:true;help:app.study.guide?.steps[app.study.index+1]?.title||""
                 visible:!app.learning.reviewed&&app.study.active&&app.study.open&&app.study.index+1<app.study.count&&(sim.practiceId!==26||app.study.arpManual)
                 onClicked:app.study.visit(app.study.index+1)
             }
-            Btn {visible:!app.study.focusForm||app.study.index+1===app.study.count;sound:"";objectName:"deviceGrade";symbol:"check-circle";help:"Проверить решение";compact:true;onClicked:{app.study.back();app.checkLab()}}
+            Btn {visible:!app.exam&&(!app.study.focusForm||app.study.index+1===app.study.count);sound:"";objectName:"deviceGrade";symbol:"check-circle";help:"Проверить решение";compact:true;onClicked:{app.study.back();app.checkLab()}}
         }
         Rule {}
     }
@@ -134,7 +134,7 @@ Rectangle {
             Connections {target:side.app;function onResultsChanged(){if(side.app.pane==="lab"&&side.app.results.length)scroll.contentY=0}}
             property string key:app.pane+"#"+app.selected+"#"+app.section
             onKeyChanged:{scroll.contentY=0;active=false;active=true}
-            sourceComponent: app.pane==="planner"?plannerPage:app.pane==="reserve"?reservePage:app.pane==="meter"?meterPage:app.pane==="wall"?wallPage:side.dev ? devicePage : app.pane==="lab" ? taskPage : app.pane==="issues" ? issuesPage : app.pane==="guide" ? (side.flow?flowPage:app.sample?samplePage:guidePage) : objectPage
+            sourceComponent: app.pane==="planner"?plannerPage:app.pane==="reserve"?reservePage:app.pane==="meter"?meterPage:app.pane==="wall"?wallPage:side.dev ? devicePage : app.pane==="lab" ? (app.exam?examPage:taskPage) : app.pane==="issues" ? issuesPage : app.pane==="guide" ? (side.flow?flowPage:app.sample?samplePage:guidePage) : objectPage
         }
     }
     Component {id:plannerPage;PlannerPanel {app:side.app}}
@@ -187,6 +187,7 @@ Rectangle {
         }
     }
     Component {id:taskPage;Assignment {app:side.app}}
+    Component {id:examPage;ExamPanel {app:side.app}}
     Component {
         id:issuesPage
         Column {
@@ -294,7 +295,7 @@ Rectangle {
                 }
                 Rule {}
             }
-            Btn {width:parent.width;visible:app.pane==="many";symbol:"wrench";text:"Автодонастройка группы";outline:true;onClicked:app.openPlanner()}
+            Btn {width:parent.width;visible:app.pane==="many"&&!app.exam;symbol:"wrench";text:"Автодонастройка группы";outline:true;onClicked:app.openPlanner()}
             Btn {width:parent.width;visible:app.pane==="many";symbol:"copy";text:"Дублировать группу";outline:true;onClicked:app.copy()}
             Para {visible:app.pane==="many";text:"Устройства копируются со связями. Статические IP у копий ПК и серверов сбрасываются."}
             Btn {width:parent.width;symbol:"trash";danger:true;text:side.selectedData.kind==="wifi"?"Отключить Wi-Fi":"Удалить";sound:"";onClicked:app.remove()}

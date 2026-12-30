@@ -4,6 +4,7 @@ import QtQuick.Layouts
 Column {
     id:wifi
     required property var app
+    readonly property bool exam:Theme.examMode||app.exam
     readonly property var backend:sim
     property int uid:app.selected
     property var setup:app.info.radio||({})
@@ -26,7 +27,7 @@ Column {
     readonly property bool needsKey:protection==="wpa2"||protection==="wpa3"
     readonly property int bandwidth:Number(widthSelect.currentText)||20
     function fillExample(v){
-        if(ap||!v.ssid||(!v.key&&v.auth!=="owe"))return false
+        if(exam||ap||!v.ssid||(!v.key&&v.auth!=="owe"))return false
         on.checked=true;clientBand.currentIndex=0
         let hit=scan.find(t=>t.ssid===v.ssid)
         if(!hit){
@@ -68,7 +69,7 @@ Column {
                       measured:actual.checked,wifi6:six||highEfficiency.checked}
         return backend.forecastChannels(uid,chosenBand,bandwidth,change)
     }
-    readonly property var best:channelInfo.slice().sort((a,b)=>
+    readonly property var best:exam?null:channelInfo.slice().sort((a,b)=>
         (b.score-a.score)||((a.rise||0)-(b.rise||0))||(Math.abs(a.channel-Number(channel.currentText))-Math.abs(b.channel-Number(channel.currentText))))[0]
     readonly property var currentPlan:channelInfo.find(x=>x.channel===Number(channel.currentText))
     function airReport(row){
@@ -145,9 +146,12 @@ Column {
     Para {
         visible:!wifi.ap&&on.checked&&!!wifi.stationReport&&(!wifi.stationReport.available||wifi.stationReport.loss>0)
         text:!wifi.stationReport?"":(wifi.stationReport.loss?"Преграды ослабляют сигнал на "+wifi.stationReport.loss.toFixed(1)+" дБ. ":"")+
-            (!wifi.stationReport.available?(wifi.stationReport.downMargin>=0?"Точка не слышит ноутбук. Проверьте мощность его ответа.":wifi.stationReport.totalLevel<wifi.stationReport.threshold?"Поднесите ноутбук ближе к точке.":"Есть помехи на канале."):"")
+            (!wifi.stationReport.available?(wifi.stationReport.downMargin>=0?
+                (wifi.exam?"Точка не слышит ноутбук.":"Точка не слышит ноутбук. Проверьте мощность его ответа."):
+                wifi.stationReport.totalLevel<wifi.stationReport.threshold?
+                (wifi.exam?"Уровень ниже порога приёма.":"Поднесите ноутбук ближе к точке."):"Есть помехи на канале."):"")
     }
-    Para {visible:!wifi.guided&&!wifi.ap&&!on.checked;text:"Для Wi-Fi сначала отключите Ethernet-кабель и включите радиомодуль. IPv4 настраивается на соседней вкладке."}
+    Para {visible:!wifi.exam&&!wifi.guided&&!wifi.ap&&!on.checked;text:"Для Wi-Fi сначала отключите Ethernet-кабель и включите радиомодуль. IPv4 настраивается на соседней вкладке."}
     Column {
         visible:on.checked;width:parent.width;spacing:9
         Column {
@@ -155,7 +159,7 @@ Column {
             Caption {visible:!wifi.guided;text:"Диапазон приёмника"}
             Choice {id:clientBand;visible:!wifi.guided;help:"Ноутбук будет искать точки с этим именем только в выбранном диапазоне.";model:["Все диапазоны","Только 2,4 ГГц","Только 5 ГГц","Только 6 ГГц"];width:parent.width;currentIndex:Math.max(0,[0,24,50,60].indexOf(wifi.savedRadio.band));onActivated:wifi.syncSecurity()}
             Txt {visible:!wifi.guided;text:"В зоне покрытия";strong:true}
-            Para {visible:wifi.scan.length===0;text:"Нет доступных точек. Проверьте диапазон, расстояние и преграды на пути сигнала."}
+            Para {visible:wifi.scan.length===0;text:wifi.exam?"Нет доступных точек.":"Нет доступных точек. Проверьте диапазон, расстояние и преграды на пути сигнала."}
             Repeater {
                 model:wifi.scan.slice(0,12)
                 delegate:Rectangle {
@@ -245,7 +249,7 @@ Column {
             width:parent.width;text:"Расчёт по измерениям";onClicked:wifi.forecast()
             help:"Свободный путь по МСЭ, чувствительность по данным NXP. Отдельно проверяется ответ ноутбука. Снятый флажок сохраняет прежнюю калибровку упражнений."
         }
-        Para {visible:wifi.ap&&wifi.tuning;small:true;text:actual.checked?"На карте виден прогноз. Прибавка мощности помогает услышать точку, а для ответа важен передатчик клиента.":"Прежняя калибровка. Включите расчёт по измерениям, чтобы учитывать оба направления связи."}
+        Para {visible:!wifi.exam&&wifi.ap&&wifi.tuning;small:true;text:actual.checked?"На карте виден прогноз. Прибавка мощности помогает услышать точку, а для ответа важен передатчик клиента.":"Прежняя калибровка. Включите расчёт по измерениям, чтобы учитывать оба направления связи."}
         Para {visible:wifi.ap&&!!wifi.previewOwner&&!wifi.tuning;small:true;text:"Предпросмотр. Нажмите «Применить», чтобы изменить сеть.";color:Theme.amber}
         RowLayout{
             width:parent.width;visible:!wifi.guided
@@ -352,7 +356,7 @@ Column {
             }
             Para {visible:(wifi.setup.hiddenPeers?.length||0)>4;small:true;text:"Других направлений "+Math.max(0,(wifi.setup.hiddenPeers?.length||0)-4)}
             Para {
-                small:true
+                visible:!wifi.exam;small:true
                 text:"Сблизьте станции или откройте «Режим Wi-Fi и потоки» на передающем устройстве. Попробуйте RTS/CTS для кадров больше 512 Б."
             }
             Para {

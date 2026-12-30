@@ -15,11 +15,12 @@ Item {
     readonly property int count:guided?tutor.count:rules.length
     readonly property bool complete:!!app.award.complete
     readonly property int cost:sim.lesson.hintPrice||0
-    readonly property int limit:cost?Math.max(1,3-(sim.lesson.used||[]).length):3
+    readonly property int limit:app.exam?5:cost?Math.max(1,3-(sim.lesson.used||[]).length):3
     readonly property int done:complete?count:Math.min(count,checks.filter(Boolean).length)
     readonly property real fill:complete?app.award.stars:count?limit*done/count:0
     readonly property int percent:count?Math.round(done*100/count):0
-    readonly property string tip:complete?"Выполнено. Звёзд за эту попытку — "+app.award.stars+" из 3.":
+    readonly property string tip:app.exam?(app.results.length?"За эту попытку — "+done+" из 5.":"Оценка появится после сдачи экзамена."):
+        complete?"Выполнено. Звёзд за эту попытку — "+app.award.stars+" из 3.":
         (guided?"Пройдены шаги":"Выполнены условия")+" — "+done+" из "+count+". "+
         (limit<3?"После платных подсказок можно получить "+limit+" из 3 звёзд. ":"")+
         "Нажмите «Проверить решение», чтобы сохранить оценку."
@@ -38,6 +39,7 @@ Item {
     function restore(){
         if(!active)return
         reviewed=complete
+        if(app.exam){checks=app.results.slice();return}
         let draft=sim.savedSteps()
         if(draft?.checks?.length===count){
             checks=draft.checks.slice()
@@ -48,7 +50,7 @@ Item {
         if(!complete&&sim.bestResult.draft)schedule(true)
     }
     function schedule(silent=false){
-        if(!active||complete||reviewed)return
+        if(app.exam||!active||complete||reviewed)return
         quiet=silent
         checkLater.interval=guided?85:245
         checkLater.restart()
@@ -58,7 +60,7 @@ Item {
         sim.rememberSteps(checks,guided?tutor.index:0)
     }
     function accept(updated,silent=false){
-        if(reviewed||complete||!active||updated.length!==count)return
+        if(app.exam||reviewed||complete||!active||updated.length!==count)return
         let previous=done
         if(updated.every((v,i)=>!!v===!!checks[i]))return
         checks=updated
@@ -97,7 +99,7 @@ Item {
         pendingProbe=-1;pendingIndex=-1
     }
     function refresh(){
-        if(!active||complete||reviewed)return
+        if(app.exam||!active||complete||reviewed)return
         if(!guided){sim.previewGrade();return}
         let devices=sim.devices,links=sim.links,seen=sim.lesson.inspected||[]
         const survey=sim.lesson.wavePractice?tutor.survey||sim.waveSurvey(1.5,false):null
@@ -118,6 +120,7 @@ Item {
     function assessed(){
         checkLater.stop();note.stop()
         pendingProbe=-1;pendingIndex=-1
+        if(app.exam){checks=app.results.slice();reviewed=complete;return}
         if(complete){reviewed=true;return}
         if(!guided&&app.results.length)accept(app.results.slice(),true)
         else if(guided)refresh()
@@ -127,7 +130,7 @@ Item {
     Timer {id:note;interval:115;onTriggered:if(!meter.complete&&!meter.reviewed)uiAudio.play("checkpoint")}
     Connections {
         target:sim
-        function onEdited(){meter.schedule()}
+        function onEdited(){if(meter.app.exam)meter.reset();else meter.schedule()}
         // A lease or a Wi-Fi association can settle after the student has
         // opened the next step. Observe changes, never poll at frame rate.
         function onChanged(){if(meter.watchNetwork&&!checkLater.running)meter.schedule()}

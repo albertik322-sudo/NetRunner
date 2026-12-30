@@ -4,6 +4,7 @@ Column {
     id:pane
     objectName:"dhcpPane"
     required property var panel
+    readonly property bool exam:Theme.examMode||panel.app.exam
     property string selected:""
     readonly property var setup:{let rev=panel.app.revision;return sim.dhcpInfo(panel.uid,{name:selected})}
     readonly property bool empty:!setup.name
@@ -11,7 +12,7 @@ Column {
     readonly property var port:interfaces[ports.currentIndex]||({})
     readonly property var plan:{
         let rev=panel.app.revision
-        return visible&&page===3&&port.name?sim.dhcpInfo(panel.uid,{mode:"suggest",port:port.name}):({})
+        return !exam&&visible&&page===3&&port.name?sim.dhcpInfo(panel.uid,{mode:"suggest",port:port.name}):({})
     }
     property int page:0
     property bool details:false
@@ -25,6 +26,7 @@ Column {
         if(index<2)records.reset()
     }
     function create(){
+        if(exam){manual(false);return}
         let index=interfaces.findIndex(p=>p.name===panel.app.desiredPort&&p.ip&&p.up&&!p.client)
         if(index<0)index=interfaces.findIndex(p=>p.up&&p.ip&&!p.helper&&!p.client)
         if(index<0)index=interfaces.findIndex(p=>p.ip)
@@ -33,7 +35,7 @@ Column {
     }
     function manual(existing){
         edit=existing
-        let p=existing?setup:plan
+        let p=existing?setup:exam?{}:plan
         key.value=p.name||setup.nextName||""
         network.value=p.network||""
         prefix.value=String(p.prefix||24)
@@ -44,6 +46,7 @@ Column {
         open(4)
     }
     function change(v){
+        if(exam&&v.action==="auto")return false
         if(!panel.apply("dhcp",v))return false
         if(v.action==="exclude"){
             start.value="";end.value="";records.refresh()
@@ -66,7 +69,7 @@ Column {
             currentIndex:Math.max(0,model.indexOf(pane.setup.name))
             onActivated:{pane.selected=currentText;pane.open(0)}
         }
-        Btn {symbol:"plus";help:"Подобрать или создать ещё один пул DHCP";onClicked:pane.create()}
+        Btn {symbol:"plus";help:pane.exam?"Создать пул DHCP":"Подобрать или создать ещё один пул DHCP";onClicked:pane.create()}
     }
     SectionTabs {
         visible:pane.page<3&&!pane.empty;prefix:"dhcpTab"
@@ -82,7 +85,7 @@ Column {
         Txt {id:right;mono:true;Layout.fillWidth:true;horizontalAlignment:Text.AlignRight}
     }
     Column {
-        visible:pane.page===3;width:parent.width;spacing:9
+        visible:!pane.exam&&pane.page===3;width:parent.width;spacing:9
         Para {text:"DHCP выдаёт устройствам свободные IP-адреса. Выберите порт со стороны клиентов, чтобы подобрать пул для их сети."}
         Choice {
             id:ports;objectName:"dhcpPort";width:parent.width
@@ -160,9 +163,16 @@ Column {
                 objectName:"savePool";text:pane.edit?"Сохранить":"Добавить пул";primary:true;Layout.fillWidth:true
                 onClicked:pane.change({action:pane.edit?"edit":"add",name:key.value.trim(),network:network.value,prefix:prefix.value,gateway:defaultGw.value,dns:dns.value,minutes:minutes.value,dhcpRoutes:leasePaths.value})
             }
-            Btn {text:"Отмена";onClicked:pane.edit?pane.open(0):pane.create()}
+            Btn {
+                text:"Отмена"
+                onClicked:{
+                    if(pane.edit||pane.exam&&!pane.empty)pane.open(0)
+                    else if(pane.exam)pane.panel.app.section="config"
+                    else pane.create()
+                }
+            }
         }
-        Para {small:true;text:pane.edit?"Выданные адреса сохранятся. Новые параметры клиент получит при следующем запросе.":"В ручном режиме исключите адреса статических узлов самостоятельно. Для удалённой сети проверьте маршрут и ретранслятор DHCP."}
+        Para {visible:pane.edit||!pane.exam;small:true;text:pane.edit?"Выданные адреса сохранятся. Новые параметры клиент получит при следующем запросе.":"В ручном режиме исключите адреса статических узлов самостоятельно. Для удалённой сети проверьте маршрут и ретранслятор DHCP."}
     }
     Column {
         width:parent.width;spacing:7;visible:pane.page===0&&!pane.empty

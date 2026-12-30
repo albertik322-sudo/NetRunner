@@ -187,12 +187,17 @@ int main(int argc,char** argv){
         EXPECT(check.open(network)&&check.snapshot()==peer.snapshot());
         peer.discardRecovery();local.discardRecovery();
     }
-    EXPECT(b.library().size()==51);
+    EXPECT(b.library().size()==54);
     for(int i=0;i<b.library().size();++i){
         EXPECT(b.example(i));auto doc=b.snapshot();EXPECT(b.save(url("Сеть.ntt")));
         EXPECT(b.open(url("Сеть.ntt")));EXPECT(doc==b.snapshot());EXPECT(!b.dirty());
         if(!i)continue;
         auto initial=b.grade();EXPECT(initial.contains(false));
+        if(flag(b.lesson(),"exam")){
+            EXPECT(b.practiceId()==i&&!initial.contains(true)&&initial.size()==5);
+            EXPECT(!b.revealHint(0)); // Solutions and fault injection are in test_exam.
+            continue;
+        }
         auto hint=[&](int row){auto m=b.lesson()["rules"].toList().at(row).toMap();b.execute(num(m,"id"),str(m,"hint").section('\n',1));};
         switch(i){
             case 1:b.connectPorts(1,"",2,"","auto",5);break;

@@ -81,7 +81,7 @@ Map Bridge::rating(List results)const{
     int paid=price>0?int(lesson().value("used").toList().size()):0;
     int score=std::max(0,int(std::lround(100.*done/total))-paid*price);
     // All valid solutions are equal. A free hint never affects the award.
-    int limit=std::max(1,3-paid);
+    int limit=flag(net_->lesson,"exam")?5:std::max(1,3-paid);
     double fill=double(limit)*done/total;
     int stars=limit*done/total;
     return {{"complete",done==total},{"score",score},{"stars",stars},{"fill",fill},{"limit",limit},{"done",done},{"total",total}};
@@ -121,7 +121,7 @@ void Bridge::upgradeScores(QString oldJson){
     const auto items=library();
     for(int id=1;id<items.size();++id){
         QString key=QString::number(id);auto entry=old.value(key).toMap();
-        if(!flag(entry,"complete")||data.contains(key))continue;
+        if(!flag(entry,"complete")||data.contains(key)||flag(items[id].toMap(),"exam"))continue;
         int score=qBound(0,num(entry,"score"),100);
         auto task=items[id].toMap().value("doc").toMap().value("lesson").toMap();
         int count=task.value("rules").toList().size();
@@ -174,7 +174,7 @@ bool Bridge::storeEvaluation(const List& checks,bool draftOnly){
             }
             if(!same)item.remove("checks");
             // Observations are draft metadata only, never proof of a solution.
-            if(studySteps.isEmpty())item.remove("steps");
+            if(studySteps.isEmpty()||flag(net_->lesson,"exam"))item.remove("steps");
             else{
                 auto path=studySteps;
                 auto paid=num(lesson(),"hintPrice")>0?int(lesson().value("used").toList().size()):0;
@@ -212,6 +212,7 @@ List Bridge::savedEvaluation()const{
     return item.value("checks").toList();
 }
 void Bridge::rememberSteps(List steps,int cursor){
+    if(flag(net_->lesson,"exam"))return;
     if(steps.empty()||steps.size()>128||cursor<0||cursor>=steps.size()||!file_.isEmpty()||!practiceId())return;
     List checked;
     for(const auto& step:steps)checked.append(step.toBool());

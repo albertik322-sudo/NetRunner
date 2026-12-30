@@ -1,8 +1,10 @@
+pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 import "Experiments.js" as Samples
 import "TopicVisuals.js" as Art
+import "LabIndex.js" as Mini
 
 Item {
     id:shelf
@@ -12,8 +14,11 @@ Item {
     property var history:[]
     property var words:[]
     property bool protocols:false
+    property bool onlyLessons:false
     property bool adjusting:false
     property bool practicing:false
+    property bool exploring:false
+    readonly property bool canExplore:!!Mini.labs[key]
     property int number:0
     property int picked:-1
     readonly property var article:topics.topic(key)
@@ -29,12 +34,13 @@ Item {
     readonly property bool hasLink:!!lab||!!step
     readonly property int firstPending:cases.findIndex(c=>!scores[c.token])
     function reset(){
-        adjusting=true;filter.clear();group.currentIndex=0;protocols=false;adjusting=false
-        words=[];history=[];key="";practicing=false;number=0;picked=-1
+        adjusting=true;filter.clear();group.currentIndex=0;protocols=false;onlyLessons=false;adjusting=false
+        exploring=false;words=[];history=[];key="";practicing=false;number=0;picked=-1
     }
     function focusSearch(){filter.forceActiveFocus();filter.selectAll()}
     function home(){reset();refresh()}
     function selectAt(n,record=false){
+        exploring=false
         if(!words.length){key="";return}
         let at=Math.max(0,Math.min(n,words.length-1))
         const item=words[at]
@@ -46,7 +52,8 @@ Item {
     }
     function refresh(wanted=""){
         if(adjusting)return
-        words=topics.find(filter.text,group.currentIndex,protocols)
+        const found=topics.find(filter.text,group.currentIndex,protocols)
+        words=onlyLessons?found.filter(row=>Mini.labs[row.key]):found
         const i=wanted?words.findIndex(it=>it.key===wanted):0
         selectAt(Math.max(0,i))
         Qt.callLater(alignCurrent)
@@ -60,7 +67,7 @@ Item {
         showKey(id)
     }
     function showKey(id){
-        adjusting=true;filter.clear();group.currentIndex=0;protocols=false;adjusting=false
+        adjusting=true;filter.clear();group.currentIndex=0;protocols=false;onlyLessons=false;adjusting=false
         refresh(id)
     }
     function back(){
@@ -69,10 +76,16 @@ Item {
         history=history.slice(0,-1);showKey(last)
     }
     function searchFor(text){
-        adjusting=true;group.currentIndex=0;protocols=false;filter.text=text;adjusting=false;refresh()
+        adjusting=true;group.currentIndex=0;protocols=false;onlyLessons=false;filter.text=text;adjusting=false;refresh()
+    }
+    function enterTopic(){
+        if(!key)return
+        if(onlyLessons&&canExplore)explore()
+        else startPractice()
     }
     function startPractice(i=-1){
         if(!cases.length)return
+        exploring=false
         number=i<0?Math.max(0,firstPending):i
         picked=-1;practicing=true;page.contentY=0
         if(Theme.bubble)Theme.bubble.leave(null)
@@ -82,9 +95,17 @@ Item {
         if(practicing&&shelf.visible&&answers.count)answers.itemAt(0)?.focusAnswer()
     }
     function theory(){
-        picked=-1;practicing=false;page.contentY=0
+        let fromExperiment=exploring
+        picked=-1;practicing=false;exploring=false;page.contentY=0
         if(Theme.bubble)Theme.bubble.leave(null)
-        begin.forceActiveFocus()
+        if(fromExperiment)tryIt.forceActiveFocus()
+        else begin.forceActiveFocus()
+    }
+    function explore(){
+        if(!canExplore)return
+        if(Theme.bubble)Theme.bubble.leave(null)
+        practicing=false;exploring=true;page.contentY=0
+        returnButton.forceActiveFocus()
     }
     function choose(i){
         const already=answered
@@ -125,8 +146,8 @@ Item {
                 onTextEdited:shelf.refresh()
                 Keys.onDownPressed:shelf.selectAt(list.currentIndex+1)
                 Keys.onUpPressed:shelf.selectAt(list.currentIndex-1)
-                Keys.onReturnPressed:if(shelf.key)shelf.startPractice()
-                Keys.onEnterPressed:if(shelf.key)shelf.startPractice()
+                Keys.onReturnPressed:shelf.enterTopic()
+                Keys.onEnterPressed:shelf.enterTopic()
                 Btn {
                     id:clearQuery;visible:!!filter.text;anchors.right:parent.right;anchors.rightMargin:3;anchors.verticalCenter:parent.verticalCenter
                     symbol:"x";compact:true;help:"Очистить запрос";objectName:"clearTopicSearch"
@@ -139,14 +160,19 @@ Item {
                 onActivated:shelf.refresh()
             }
             RowLayout {
-                Layout.fillWidth:true;Layout.leftMargin:15;Layout.rightMargin:15
+                Layout.fillWidth:true;Layout.leftMargin:15;Layout.rightMargin:15;spacing:5
                 Btn {
                     objectName:"onlyProtocols";text:"Протоколы";active:shelf.protocols;compact:true;outline:!active
                     symbol:active?"check":"";help:"Показать только протоколы. Нажмите ещё раз для всех терминов."
-                    onClicked:{shelf.protocols=!shelf.protocols;shelf.refresh()}
+                    onClicked:{shelf.onlyLessons=false;shelf.protocols=!shelf.protocols;shelf.refresh(shelf.key)}
+                }
+                Btn {
+                    objectName:"onlyMiniLessons";text:"Мини-уроки";active:shelf.onlyLessons;compact:true;outline:!active
+                    symbol:active?"check":"cursor-click";help:"Темы с опытом прямо в карточке. Выберите тему и нажмите Enter."
+                    onClicked:{shelf.protocols=false;shelf.onlyLessons=!shelf.onlyLessons;shelf.refresh(shelf.key)}
                 }
                 Item {Layout.fillWidth:true}
-                Txt {text:shelf.words.length+" из "+topics.count;muted:true;font.pixelSize:12}
+                Txt {text:String(shelf.words.length);muted:true;font.pixelSize:12;Accessible.name:"Тем в списке "+text}
             }
             ListView {
                 id:list;objectName:"topicResults"
@@ -156,8 +182,8 @@ Item {
                 keyNavigationEnabled:false
                 Keys.onUpPressed:shelf.selectAt(currentIndex-1)
                 Keys.onDownPressed:shelf.selectAt(currentIndex+1)
-                Keys.onReturnPressed:if(shelf.key)shelf.startPractice()
-                Keys.onEnterPressed:if(shelf.key)shelf.startPractice()
+                Keys.onReturnPressed:shelf.enterTopic()
+                Keys.onEnterPressed:shelf.enterTopic()
                 delegate:AbstractButton {
                     id:entry
                     required property var modelData
@@ -166,7 +192,7 @@ Item {
                     readonly property bool solved:shelf.scores[modelData.key]===modelData.count
                     width:list.width-11;height:Math.max(36,title.implicitHeight+12)
                     text:modelData.name;objectName:"topic-"+modelData.key
-                    Accessible.name:text+(solved?". Практика пройдена":"")
+                    Accessible.name:text+(Mini.labs[modelData.key]?". Есть мини-урок":"")+(solved?". Практика пройдена":"")
                     focusPolicy:Qt.ClickFocus;hoverEnabled:true
                     background:Rectangle {color:entry.current?Theme.tint:entry.hovered?Theme.hover:"transparent";radius:4}
                     contentItem:Item {
@@ -175,7 +201,11 @@ Item {
                             text:entry.text;color:entry.current?Theme.accent:Theme.ink;strong:entry.current
                             font.pixelSize:14;wrapMode:Text.Wrap
                         }
-                        Glyph {visible:entry.solved;symbol:"check";size:17;ink:Theme.green;anchors.right:parent.right;anchors.rightMargin:9;anchors.verticalCenter:parent.verticalCenter}
+                        Glyph {
+                            visible:entry.solved||(!shelf.onlyLessons&&!!Mini.labs[entry.modelData.key])
+                            symbol:entry.solved?"check":"cursor-click";size:16;ink:entry.solved?Theme.green:Theme.sub
+                            anchors.right:parent.right;anchors.rightMargin:9;anchors.verticalCenter:parent.verticalCenter
+                        }
                     }
                     HoverHandler {cursorShape:Qt.PointingHandCursor}
                     onClicked:{shelf.selectAt(index,true);uiAudio.play("select");list.forceActiveFocus()}
@@ -192,7 +222,7 @@ Item {
     Column {
         visible:!shelf.key;width:445;spacing:12;x:rail.width+36;y:45
         Txt {text:"Ничего не нашлось";strong:true;font.pixelSize:22}
-        Para {text:"Попробуйте часть слова, сокращение или пример из жизни. Проверьте, не ограничен ли поиск одним разделом.";font.pixelSize:15}
+        Para {text:shelf.onlyLessons?"По этому запросу нет мини-уроков. Снимите фильтр, чтобы посмотреть теорию, вопросы и готовые схемы.":"Попробуйте часть слова, сокращение или пример из жизни. Проверьте, не ограничен ли поиск одним разделом.";font.pixelSize:15}
         Btn {symbol:"arrow-counter-clockwise";text:"Сбросить фильтры";outline:true;objectName:"resetTopicSearch";onClicked:{shelf.home();shelf.focusSearch()}}
     }
     ColumnLayout {
@@ -200,26 +230,30 @@ Item {
         anchors.topMargin:15;anchors.bottomMargin:17;spacing:9;visible:!!shelf.key
         RowLayout {
             Layout.fillWidth:true;spacing:9
-            Btn {symbol:"arrow-left";compact:true;visible:shelf.practicing||!!shelf.history.length
-                text:shelf.practicing?"К теории":"";objectName:"topicBack";help:shelf.practicing?"Вернуться к объяснению":"К предыдущей теме"
-                onClicked:shelf.practicing?shelf.theory():shelf.back()}
+            Btn {id:returnButton;symbol:"arrow-left";compact:true;visible:shelf.exploring||shelf.practicing||!!shelf.history.length
+                text:shelf.practicing||shelf.exploring?"К теории":"";objectName:"topicBack";help:text?"Вернуться к объяснению":"К предыдущей теме"
+                onClicked:shelf.practicing||shelf.exploring?shelf.theory():shelf.back()}
             Txt {
                 Layout.fillWidth:true;elide:Text.ElideRight;font.pixelSize:13;muted:true
-                text:shelf.practicing?shelf.article.name||"":shelf.article.group||""
+                text:shelf.practicing||shelf.exploring?shelf.article.name||"":shelf.article.group||""
             }
-            Glyph {visible:shelf.done;symbol:"check";size:17;ink:Theme.green}
+            Glyph {visible:!shelf.exploring&&shelf.done;symbol:"check";size:17;ink:Theme.green}
             Txt {
-                text:shelf.practicing?"Задача "+(shelf.number+1)+" из "+shelf.cases.length:shelf.done?"Задачи решены":"Решено  "+(shelf.scores[shelf.key]||0)+" / "+shelf.cases.length
-                color:shelf.done?Theme.green:Theme.sub;font.pixelSize:13
+                text:shelf.exploring?"Мини-урок":shelf.practicing?"Задача "+(shelf.number+1)+" из "+shelf.cases.length:shelf.done?"Задачи решены":"Решено  "+(shelf.scores[shelf.key]||0)+" / "+shelf.cases.length
+                color:!shelf.exploring&&shelf.done?Theme.green:Theme.sub;font.pixelSize:13
             }
         }
         Flickable {
             id:page;objectName:"topicPage"
             Layout.fillWidth:true;Layout.fillHeight:true;contentWidth:width
-            contentHeight:(shelf.practicing?test.height:theoryBody.height)+8
+            contentHeight:(shelf.exploring?demo.height:shelf.practicing?test.height:theoryBody.height)+8
             boundsBehavior:Flickable.StopAtBounds;clip:true;ScrollBar.vertical:ScrollBar {policy:page.contentHeight>page.height+1?ScrollBar.AlwaysOn:ScrollBar.AlwaysOff}
+            Loader {
+                id:demo;active:shelf.exploring;width:page.width-18
+                sourceComponent:Component {LabStudy {entry:shelf.key;life:shelf.article.life||""}}
+            }
             Column {
-                id:theoryBody;visible:!shelf.practicing;width:page.width-18;spacing:13
+                id:theoryBody;visible:!shelf.practicing&&!shelf.exploring;width:page.width-18;spacing:13
                 Column {
                     width:parent.width;spacing:3
                     Txt {objectName:"topicName";width:parent.width;text:shelf.article.name||"";font.pixelSize:28;font.weight:Font.Bold;wrapMode:Text.Wrap}
@@ -283,9 +317,15 @@ Item {
         RowLayout {
             Layout.fillWidth:true;Layout.topMargin:4;spacing:9
             Btn {
+                id:tryIt;objectName:"topicTry";visible:shelf.canExplore&&!shelf.exploring&&!shelf.practicing
+                text:"Мини-урок";symbol:"cursor-click";primary:true
+                help:"Попробовать прямо здесь. Схема под окном останется прежней."
+                onClicked:shelf.explore()
+            }
+            Btn {
                 id:begin;objectName:"topicPractice";visible:!shelf.practicing
-                text:shelf.done?"Повторить":shelf.firstPending>0?"Продолжить":"Потренироваться"
-                primary:!shelf.done;outline:shelf.done;symbol:"graduation-cap";enabled:!!shelf.cases.length
+                text:shelf.canExplore?(shelf.done?"Повторить":"К вопросам"):shelf.done?"Повторить":shelf.firstPending>0?"Продолжить":"Потренироваться"
+                primary:!shelf.done&&!tryIt.visible;outline:!primary;symbol:"graduation-cap";enabled:!!shelf.cases.length
                 onClicked:shelf.startPractice()
             }
             Btn {
@@ -301,7 +341,7 @@ Item {
                 objectName:"topicLink";visible:shelf.hasLink;enabled:shelf.book.canLeave
                 text:shelf.lab?(shelf.app.progress[shelf.article.lesson]?.complete?"К решению":"Открыть работу"):"Опыт на схеме"
                 symbol:shelf.lab?"graduation-cap":"graph";outline:!primary
-                primary:shelf.done&&(!shelf.practicing||shelf.correct&&shelf.number+1===shelf.cases.length)
+                primary:!tryIt.visible&&shelf.done&&(!shelf.practicing||shelf.correct&&shelf.number+1===shelf.cases.length)
                 help:!enabled?"Сначала завершите действие в предыдущем окне":shelf.lab?shelf.lab.name:shelf.step?shelf.sample.name+"  ·  "+shelf.step[0]:""
                 onClicked:shelf.useLink()
             }
@@ -311,7 +351,7 @@ Item {
                 text:"Другая тема";symbol:"arrow-right";onClicked:shelf.nextTerm()
             }
             Txt {
-                visible:!shelf.practicing&&!shelf.done;muted:true;font.pixelSize:12
+                visible:!shelf.practicing&&!shelf.done&&!shelf.canExplore;muted:true;font.pixelSize:12
                 text:"F1 на термине откроет его тему"
             }
         }

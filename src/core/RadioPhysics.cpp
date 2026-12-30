@@ -48,7 +48,7 @@ struct Layer {
         // constants / loss tangents. For concrete use P.2040 Table 3.
         static constexpr double mm[]={12.8,2.5,37.7,102.,102.,203.};
         static constexpr double real[]={2.19,6.38,2.58,5.86};
-        static constexpr double lossTangent[]={.0425,.026,.20,.116};
+        static constexpr double lossTangent[]={.0111,.026,.20,.116};
         kd=2.*pi*mhz*1.e3*mm[index]/c0;
         eps=index<4?Complex(real[index],-real[index]*lossTangent[index])
                    :permittivity(Material::Concrete,mhz*.001);
@@ -148,7 +148,7 @@ double sensitivity(const Band& b,int mcs,bool he){
         if(b.width==20)return mcs>=8?-73.25:interpolate(-94.75,-77.50,0,7,mcs);
         double low=b.width==40?-91.50:-87.75;
         double middle=b.width==40?-74.75:-71.75;
-        double high=b.width==40?-69.50:-66.;
+        double high=b.width==40?-69.00:-66.;
         return extra+(mcs<7?interpolate(low,middle,0,7,mcs):interpolate(middle,high,7,9,mcs));
     }
     const auto& r=receiver(b);

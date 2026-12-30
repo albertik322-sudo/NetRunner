@@ -4,9 +4,10 @@ Column {
     id:pane
     objectName:"accessPane"
     required property var panel
+    readonly property bool exam:Theme.examMode||panel.app.exam
     property string selected:""
     readonly property var setup:{let rev=panel.app.revision;return sim.accessInfo(panel.uid,selected,{})}
-    readonly property var hosts:sim.devices.filter(d=>d.ip&&d.power)
+    readonly property var hosts:exam?[]:sim.devices.filter(d=>d.ip&&d.power)
     readonly property bool empty:!setup.name
     readonly property var lines:setup.entries||[]
     property int page:0
@@ -86,10 +87,10 @@ Column {
     Column {
         visible:pane.page===3||pane.empty
         width:parent.width;spacing:9
-        Para {text:"ACL решает, какие пакеты пройдут через маршрутизатор. Сначала составьте правила, затем проверьте их и примените к порту."}
+        Para {visible:!pane.exam;text:"ACL решает, какие пакеты пройдут через маршрутизатор. Сначала составьте правила, затем проверьте их и примените к порту."}
         ConfigField {id:name;label:"Имя или номер ACL";hint:"Для начала укажите короткое имя без пробелов. Расширенным спискам подходят номера 100–199 и 2000–2699."}
         Choice {id:kind;width:parent.width;model:["Расширенный  ·  адреса и протокол","Стандартный  ·  отправитель"]}
-        Check {id:example;visible:kind.currentIndex===0;objectName:"exampleAcl";width:parent.width;text:"Пример с запретом ping";help:"Создать две строки. Первая блокирует эхо-запрос в одном направлении, вторая разрешает остальной IPv4-трафик."}
+        Check {id:example;visible:!pane.exam&&kind.currentIndex===0;objectName:"exampleAcl";width:parent.width;text:"Пример с запретом ping";help:"Создать две строки. Первая блокирует эхо-запрос в одном направлении, вторая разрешает остальной IPv4-трафик."}
         Column {
             width:parent.width;visible:example.visible&&example.checked;spacing:7
             EndpointField {id:source;label:"Отправитель"}
@@ -107,12 +108,12 @@ Column {
                 }}
             Btn {text:"Отмена";visible:!pane.empty;onClicked:pane.open(0)}
         }
-        Para {small:true;text:"Пока список не назначен порту, правила не будут влиять на передачу пакетов."}
+        Para {visible:!pane.exam;small:true;text:"Пока список не назначен порту, правила не будут влиять на передачу пакетов."}
     }
     Column {
         visible:pane.page===0&&!pane.empty
         width:parent.width;spacing:9
-        Para {small:true;text:pane.setup.bound?.length?pane.setup.bound.join("    "):"Список не применяется к портам."+(!pane.setup.nat?" Привяжите его во вкладке «Порты».":" Он выбирает адреса для NAT.")}
+        Para {small:true;text:pane.setup.bound?.length?pane.setup.bound.join("    "):"Список не применяется к портам."+(pane.setup.nat?" Он выбирает адреса для NAT.":pane.exam?"":" Привяжите его во вкладке «Порты».")}
         RowLayout {
             width:parent.width
             Btn {text:"Добавить правило";objectName:"newAclRule";symbol:"plus";compact:true;outline:true;enabled:!pane.setup.nat||pane.aware;onClicked:pane.edit(null)}
@@ -171,7 +172,7 @@ Column {
                 property bool applied:current===pane.setup.name
                 property bool confirm:false
                 spacing:9
-                property string suggested:pane.setup.suggested||""
+                readonly property string suggested:pane.exam?"":pane.setup.suggested||""
                 function select(n){pick.currentIndex=Math.max(0,ports.findIndex(p=>p.name===n));confirm=false}
                 Component.onCompleted:{
                     let selected=ports.find(p=>p.name===panel.app.desiredPort)

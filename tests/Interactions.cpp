@@ -163,6 +163,8 @@ int runInteractions(QQuickWindow* w,Bridge* b){
     #include "InteractionHover.inc"
     #include "InteractionCanvas.inc"
     #include "InteractionChoices.inc"
+    #include "InteractionExams.inc"
+    #include "InteractionLabs.inc"
     #include "InteractionPet.inc"
     #include "InteractionCable.inc"
     #include "InteractionDns.inc"
@@ -596,11 +598,13 @@ int runInteractions(QQuickWindow* w,Bridge* b){
         expect(summary&&artReady("successCat"),"course result view");
         if(summary){
             const auto original=summary->property("app");
+            const auto exam=w->property("exam");
+            expect(exam.metaType().id()==QMetaType::Bool&&!exam.toBool(),"ordinary lesson uses the course award rules");
             QVariantMap history;
             for(int id=1;id<b->library().size();++id)history[QString::number(id)]=QVariantMap{{"complete",true}};
             auto icon=[&](bool showCat=true){
                 summary->setProperty("app",QVariantMap{{"track",w->property("track")},{"progress",history},
-                    {"nextLesson",0},{"award",w->property("award")},{"score",100},{"showCat",showCat}});
+                    {"nextLesson",0},{"award",w->property("award")},{"score",100},{"showCat",showCat},{"exam",exam}});
                 return artReady("successCat")?item("successCat")->property("source").toString():QString();
             };
             expect(icon()=="qrc:/art/netcat/actions/trophy.png","trophy for an entirely completed course");
@@ -2310,11 +2314,15 @@ int runInteractions(QQuickWindow* w,Bridge* b){
         return failed?7:0;
     }
     if(QCoreApplication::arguments().contains("--quiz-check")){
-        int lessons=0;
+        int lessons=0,exams=0;
         for(int id=1;id<b->library().size();++id){
             if(!b->example(id)){expect(false,"open lesson "+QString::number(id));continue;}
             settle(45);
             auto toggle=findItem(w->contentItem(),"Вопрос для себя");
+            if(flag(b->lesson(),"exam")){
+                ++exams;expect(!toggle&&findItem(w->contentItem(),"examPanel"),"exam has no guided quiz");
+                continue;
+            }
             if(!toggle)continue;
             ++lessons;
             click("Вопрос для себя");
@@ -2374,7 +2382,7 @@ int runInteractions(QQuickWindow* w,Bridge* b){
                 }
             }
         }
-        expect(lessons==b->library().size()-1,"all guided lessons available");
+        expect(lessons==50&&exams==3&&lessons+exams==b->library().size()-1,"all lessons and finals available");
         qInfo()<<"Quiz lessons"<<lessons<<"checks"<<passed<<"failed"<<failed;
         return failed?7:0;
     }

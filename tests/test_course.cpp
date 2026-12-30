@@ -28,7 +28,7 @@ int main(int argc,char** argv){
     const QRegularExpression draft(R"(^(?:ping [0-9.]+|tracert [0-9.]+|ipconfig|nslookup [a-z.]+|show [a-z ]+|type [a-z.]+)$)");
     auto resolve=js.evaluate("(function(r,id,n){return links(r,id,function(i){return n[i]||{}},Object.keys(n).map(function(k){return n[k]}))})");
     Bridge b(nullptr,true);
-    expect(b.library().size()==51,"44 existing lessons plus six radio investigations");
+    expect(b.library().size()==54,"demo, 50 lessons and three final exams");
     auto guide=js.globalObject().property("guide");
     // Run the same JavaScript as the inspector, not just its static template.
     // These calls also catch missing bindings before a button is clicked.
@@ -54,6 +54,17 @@ int main(int argc,char** argv){
         order.insert(place);
         auto rules=lesson["rules"].toList();
         expect(!rules.empty(),prefix+"rules");
+        if(flag(lesson,"exam")){
+            expect(id>=51&&id<=53&&num(lesson,"level")==id-50,prefix+"final per course");
+            expect(place==position.call({id==51?46:id==52?44:50}).toInt()+1,prefix+"after last lesson");
+            expect(guide.call({id}).isNull()&&rules.size()==5,prefix+"no tutorial");
+            for(const auto& entry:rules){
+                auto row=entry.toMap();
+                expect(!row.contains("hint")&&!row.contains("value")&&!str(row,"title").isEmpty(),prefix+"no answer");
+                expect(!ipv4.match(str(row,"label")).hasMatch(),prefix+"no fixed IP");
+            }
+            continue;
+        }
         if(id>=45&&id<=50){
             expect(flag(lesson,"wavePractice"),prefix+"open coverage on entry");
             expect(num(lesson,"level")==1+(id-45)/2,prefix+"wave difficulty");

@@ -154,6 +154,6 @@ Rectangle {
         Rule {}
         Btn {helpArt:"new";width:parent.width;alignLeft:true;symbol:"file-plus";text:"Новая схема";help:"Начать с пустого холста  ·  Ctrl+N";onClicked:app.loadExample(-1)}
         Btn {visible:app.fullPanel||!!sim.lesson.goal;width:parent.width;alignLeft:true;symbol:"calculator";text:"Расчёт подсети";help:"Получить маску, диапазон адресов и размер подсети";onClicked:app.openModal("calc")}
-        Btn {visible:app.fullPanel;width:parent.width;alignLeft:true;symbol:"chalkboard-teacher";text:"Редактор заданий";help:"Создать свою лабораторную с проверкой";onClicked:app.openModal("teacher")}
+        Btn {visible:app.fullPanel&&!app.exam;width:parent.width;alignLeft:true;symbol:"chalkboard-teacher";text:"Редактор заданий";help:"Создать свою лабораторную с проверкой";onClicked:app.openModal("teacher")}
     }
 }

@@ -251,7 +251,9 @@ int main(int argc,char** argv){
     cli(5,"ip dhcp excluded-address 10.44.0.2 10.44.0.10\nip dhcp pool LAB\nnetwork 10.44.0.0 255.255.255.0\ndefault-router 10.44.0.1\ndns-server 10.44.0.65");
     fail(0);cli(5,"ip dhcp excluded-address 10.44.0.64 10.44.0.65");pass();
 #include "ChoiceWaves.inc"
-    EXPECT(covered.size()==b.library().size()-1);
+    EXPECT(covered.size()==50);
+    for(int n=1;n<b.library().size();++n)
+        EXPECT(covered.contains(n)!=flag(b.library()[n].toMap(),"exam")); // test_exam covers the other three.
 
     // Reusing a lesson code must not loosen a teacher's literal criteria.
     start(2);pair();auto doc=b.snapshot();auto custom=doc["lesson"].toMap();

@@ -3,8 +3,10 @@ import QtQuick.Layouts
 Column {
     id:pane
     required property var panel
+    readonly property bool exam:Theme.examMode||panel.app.exam
+    readonly property int portOffset:exam?1:0
     property var ports:(panel.dataMap.ports||[]).filter(p=>!p.loopback)
-    property var labels:ports.map(p=>p.name+"    "+(p.ip||(p.dhcp?"DHCP":"без адреса")))
+    property var labels:(exam?["Выберите порт"]:[]).concat(ports.map(p=>p.name+"    "+(p.ip||(p.dhcp?"DHCP":"без адреса"))))
     property var state:panel.dataMap.nat||({})
     property var live:panel.live.nat||({})
     property var modes:["pat","tcp","udp","static","pool"]
@@ -13,8 +15,8 @@ Column {
     property bool timing:false
     property string expanded:""
     property bool publication:mode==="tcp"||mode==="udp"
-    property var internal:ports[lan.currentIndex]||({})
-    property var external:ports[wan.currentIndex]||({})
+    property var internal:ports[lan.currentIndex-portOffset]||({})
+    property var external:ports[wan.currentIndex-portOffset]||({})
     property bool adding:!state.dynamic&&!state.rules?.length
     property bool table:panel.app.sample?.key==="12-home"||panel.app.study.part==="table"
     spacing:10
@@ -32,7 +34,7 @@ Column {
     }
     Column {
         width:parent.width;spacing:5
-        readonly property var advice:pane.live.advice||({})
+        readonly property var advice:pane.exam?({}):pane.live.advice||({})
         readonly property var tip:pane.panel.app.study.pointer
         readonly property bool explained:!!tip.diagnosis&&tip.id===pane.panel.uid&&tip.section==="protocols"&&
             !!advice.message&&(tip.text||"").startsWith(advice.message)
@@ -43,6 +45,7 @@ Column {
             text:"Использовать "+(parent.advice.network||"")
             help:"PAT будет выбирать отправителей из внутренней сети. Прежний список останется без изменений. Отмена через Ctrl+Z."
             onClicked:{
+                if(pane.exam)return
                 const pinned=parent.explained
                 const rule=parent.advice
                 if(pane.panel.apply("nat",{mode:"reassign",inside:rule.inside,outside:rule.outside,guard:rule.guard})&&pinned)
@@ -80,10 +83,10 @@ Column {
             pane.mode==="pool"?"Укажите диапазон внешних адресов. У каждого узла будет свой адрес до истечения записи.":
             "Внешний и внутренний адреса будут заменять друг друга в обоих направлениях для всех служб."}
         Para {text:"Внутренняя сеть";strong:true;small:true}
-        Choice {id:lan;objectName:"natInside";width:parent.width;model:pane.labels;currentIndex:Math.max(0,pane.ports.findIndex(p=>p.nat===1))}
+        Choice {id:lan;objectName:"natInside";width:parent.width;model:pane.labels;currentIndex:Math.max(0,pane.ports.findIndex(p=>p.nat===1)+pane.portOffset)}
         Para {text:"Внешняя сеть";strong:true;small:true}
         Choice {id:wan;objectName:"natOutside";width:parent.width;model:pane.labels
-            currentIndex:{let i=pane.ports.findIndex(p=>p.nat===2);return i>=0?i:lan.currentIndex===0?1:0}
+            currentIndex:{let i=pane.ports.findIndex(p=>p.nat===2);return i>=0?i+pane.portOffset:pane.exam?0:lan.currentIndex===0?1:0}
             onActivated:if(pane.publication)advertised.value=pane.external.ip||""
         }
         Para {
@@ -118,9 +121,10 @@ Column {
             ConfigField {id:source;label:"Сеть отправителей";placeholder:"10.0.0.0";Layout.fillWidth:true}
             ConfigField {id:sourcePrefix;label:"Префикс";value:"24";Layout.preferredWidth:76}
         }
-        Para {visible:routed.visible;text:"Программа создаст или подберёт ACL для "+(routed.checked?(sim.calculate(source.value,sourcePrefix.value).network||"указанной сети"):(sim.calculate(pane.internal.ip||"",pane.internal.prefix||24).network||"внутренней подсети"))+". Обе роли NAT назначатся сразу."}
+        Para {visible:routed.visible&&!pane.exam;text:"Программа создаст или подберёт ACL для "+(routed.checked?(sim.calculate(source.value,sourcePrefix.value).network||"указанной сети"):(sim.calculate(pane.internal.ip||"",pane.internal.prefix||24).network||"внутренней подсети"))+". Обе роли NAT назначатся сразу."}
         Para {visible:pane.publication&&local.value.length>0&&advertised.value.length>0;text:advertised.value+":"+exposed.value+" → "+local.value+":"+service.value;mono:true;muted:false}
         Btn {width:parent.width;text:"Добавить правило";symbol:"check";primary:true;objectName:"newNatRule"
+            enabled:!pane.exam||!!pane.internal.name&&!!pane.external.name
             onClicked:{
                 if(panel.apply("nat",{mode:pane.mode,inside:pane.internal.name,outside:pane.external.name,first:first.value,last:last.value,
                                       routed:routed.visible&&routed.checked,sourceNetwork:source.value,sourcePrefix:sourcePrefix.value,

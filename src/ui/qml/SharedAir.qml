@@ -18,6 +18,11 @@ Column {
     function clear(){result=null}
     function init(){
         const list=panel.rfChannels
+        if(panel.exam){
+            next.currentIndex=list.indexOf(panel.setup.channel)
+            clear()
+            return
+        }
         const their=neighbor.channel||panel.setup.channel
         const lower=panel.chosenBand===24?1:panel.chosenBand===50?36:5
         const upper=panel.chosenBand===24?11:panel.chosenBand===50?149:225

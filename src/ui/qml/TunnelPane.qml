@@ -3,10 +3,11 @@ import QtQuick.Layouts
 Column {
     id:pane
     required property var panel
+    readonly property bool exam:Theme.examMode||panel.app.exam
     property var setup:panel.dataMap.tunnels||({})
     property var status:panel.live.tunnels||setup
     property var saved:setup.profiles||[]
-    property var routers:sim.devices.filter(d=>Theme.routing(d.type)&&d.id!==panel.uid)
+    property var routers:exam?[]:sim.devices.filter(d=>Theme.routing(d.type)&&d.id!==panel.uid)
     property var peer:routers[remoteChoice.currentIndex-1]||({})
     property int chosen:0
     property var entry:(status.profiles||[]).find(p=>p.id===chosen)||({})
@@ -39,6 +40,7 @@ Column {
         remoteChoice.currentIndex=0;mirror.checked=false;editing=true;advanced=false;advice=""
     }
     function suggest(){
+        if(exam)return
         let m=sim.tunnelSuggestion(panel.uid,peer.id,numbered)
         if(m.reason){advice=m.reason;return}
         if(m.publicIp&&format===0){advice="У провайдера есть NAT. Для этой линии выберите IPsec или WireGuard.";return}
@@ -56,7 +58,7 @@ Column {
         let config={id:id,protocol:protocol,publicIp:format===0?"":mapped.value,source:src.value,endpoint:dst.value,local:lan.value,remote:remote.value,
             pair:pair.value,listen:listen.value,port:port.value,padding:pad.value,mtu:limit.value,
             routed:numbered,checks:miss.value,outerDscp:format===0||format===3?ds.value:"",
-            keepalive:format===0&&!numbered?0:keep.value,enabled:enable.checked,clamp:clamp.checked,mirror:mirror.checked&&creating&&!!peer.id,peerId:peer.id||0}
+            keepalive:format===0&&!numbered?0:keep.value,enabled:enable.checked,clamp:clamp.checked,mirror:!exam&&mirror.checked&&creating&&!!peer.id,peerId:peer.id||0}
         if(panel.apply("tunnel",config))open(id)
     }
     function inspect(proto,part=""){
@@ -320,7 +322,7 @@ Column {
         Para {visible:pane.numbered;small:true
             text:"Укажите два адреса одной свободной сети. После создания выберите Tunnel"+(pane.chosen||pane.setup.free)+" в настройках маршрутизации."}
         Choice {
-            id:remoteChoice;width:parent.width;visible:pane.creating
+            id:remoteChoice;width:parent.width;visible:!pane.exam&&pane.creating
             objectName:"tunnelDestination"
             model:["Ввести адреса вручную"].concat(pane.routers.map(d=>"Второй конец   ·   "+d.name))
             help:"Выберите маршрутизатор удалённого офиса. У него должна быть собственная локальная сеть."
@@ -332,7 +334,7 @@ Column {
             help:pane.numbered?"Найти пару внешних адресов и свободную сеть /30 для интерфейсов. Маршруты к офисам настраиваются отдельно.":"Найти внешние порты и по одной внутренней сети с рабочим шлюзом для каждой площадки. Перед сохранением проверьте результат."
             onClicked:pane.suggest()
         }
-        Para {visible:!!pane.advice;small:true;text:pane.advice}
+        Para {visible:!pane.exam&&!!pane.advice;small:true;text:pane.advice}
         RowLayout {
             width:parent.width
             ConfigField {id:src;Layout.fillWidth:true;Layout.preferredWidth:140;label:"Свой внешний IP";placeholder:"192.0.2.11";hint:"Свой порт со стороны провайдера."}

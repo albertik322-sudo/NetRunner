@@ -4,6 +4,7 @@ Column {
     id:svc
     required property var panel
     readonly property var app:panel.app
+    readonly property bool exam:Theme.examMode||app.exam
     readonly property var params:panel.dataMap.services||({})
     readonly property var kinds:["dhcp","dns","http","ntp","syslog","tftp","https","access","ftp"]
     readonly property var titles:["DHCP  ·  выдача адресов","DNS  ·  имена узлов","HTTP  ·  сайт","NTP  ·  точное время","Syslog  ·  журнал","TFTP  ·  файлы","HTTPS  ·  сертификат и сайт","SSH и Telnet  ·  вход","FTP  ·  файлы с кодом"]
@@ -29,7 +30,7 @@ Column {
         choice=preferred>=0?preferred:Math.max(0,first)
     }
     function fillExample(v){
-        if(kind!==focusPart)return false
+        if(exam||kind!==focusPart)return false
         if(kind==="dhcp"&&v.dhcp){
             dhcp.checked=true;fromIp.value=v.from;toIp.value=v.to;subnet.value=String(v.prefix)
             return true
@@ -78,7 +79,7 @@ Column {
     }
     Rule {visible:!svc.guided}
     Loader {active:svc.choice>=6;width:parent.width;sourceComponent:Component {ServiceAccess {panel:svc.panel;kind:svc.kind}}}
-    Para {visible:!svc.guided&&svc.choice<6;text:svc.descriptions[svc.choice]||"";muted:false}
+    Para {visible:!svc.exam&&!svc.guided&&svc.choice<6;text:svc.descriptions[svc.choice]||"";muted:false}
     Column {
         visible:svc.kind==="dhcp";spacing:8;width:parent.width
         Check {id:dhcp;objectName:"dhcpService";text:"Выдавать адреса по DHCP";checked:!!svc.params.dhcp}
@@ -89,7 +90,7 @@ Column {
                 Para {
                     visible:!svc.guided&&!(panel.dataMap.ports||[])[dhcpPort.currentIndex]?.ip
                     small:true;color:Theme.amber
-                    text:"Без собственного IPv4 сервер не ответит. На вкладке IPv4 задайте этой карте постоянный адрес вне диапазона выдачи."
+                    text:svc.exam?"На этой сетевой карте нет IPv4.":"Без собственного IPv4 сервер не ответит. На вкладке IPv4 задайте этой карте постоянный адрес вне диапазона выдачи."
                 }
                 ConfigField {id:fromIp;label:"Начало пула";value:svc.params.from||"";placeholder:"192.168.10.100"}
                 ConfigField {id:toIp;label:"Конец пула";value:svc.params.to||"";placeholder:"192.168.10.200"}
@@ -123,7 +124,7 @@ Column {
                 width:parent.width;spacing:6;visible:role.currentIndex===1
                 ConfigField {id:origin;label:"Домен зоны";placeholder:"office.test";value:svc.params.dnsOrigin||"";hint:"В корневой зоне укажите одну точку. Используйте полные имена записей."}
                 Para {
-                    small:true
+                    visible:!svc.exam;small:true
                     text:origin.value.trim()==="."?"Для передачи зоны test другому серверу укажите NS test ns.test и в следующей строке A ns.test с его адресом.":
                         "Сервер отвечает за этот домен. Чтобы передать часть имён другому серверу, добавьте NS и адрес этого сервера."
                 }
@@ -140,12 +141,12 @@ Column {
                     text:"Сокращать имя в запросах";checked:svc.params.dnsMinimise!==false
                     help:"Для поиска www.office.test корневой сервер увидит только test. Полное имя понадобится серверу зоны office.test."
                 }
-                Para {small:true;text:"Сервер начнёт с корня, затем спросит следующую зону. Укажите на ПК адрес этого сервера и выполните nslookup."}
+                Para {visible:!svc.exam;small:true;text:"Сервер начнёт с корня, затем спросит следующую зону. Укажите на ПК адрес этого сервера и выполните nslookup."}
             }
             Para {visible:role.currentIndex!==2;text:svc.guided?"Имя сайта и его адрес":"Записи DNS";small:true;strong:true}
-            Memo {visible:role.currentIndex!==2;id:zone;objectName:"dnsZone";width:parent.width;height:svc.guided?80:108;mono:true;placeholderText:svc.guided?"Добавьте запись":"A lab.local 192.168.20.10";text:svc.params.zone||""}
+            Memo {visible:role.currentIndex!==2;id:zone;objectName:"dnsZone";width:parent.width;height:svc.guided?80:108;mono:true;placeholderText:svc.guided||svc.exam?"Добавьте запись":"A lab.local 192.168.20.10";text:svc.params.zone||""}
             Btn {
-                id:dnsHelp;visible:role.currentIndex!==2&&!svc.guided;compact:true;checkable:true;outline:true
+                id:dnsHelp;visible:!svc.exam&&role.currentIndex!==2&&!svc.guided;compact:true;checkable:true;outline:true
                 symbol:checked?"caret-down":"caret-right";text:"Примеры записей и TTL"
             }
             Para {
@@ -160,7 +161,7 @@ Column {
             Column {
                 visible:insert.visible&&insert.checked;spacing:7;width:parent.width
                 ConfigField {id:nameInput;label:"Имя сайта";placeholder:"lab.local";hint:"Укажите только доменное имя без адреса страницы."}
-                EndpointField {id:record;label:"Адрес сайта";value:svc.ip}
+                EndpointField {id:record;label:"Адрес сайта";value:svc.exam?"":svc.ip}
                 Para {visible:!!nameInput.value&&!!record.value;mono:true;small:true;text:"A "+nameInput.value+" "+record.value}
                 Btn {
                     outline:true;width:parent.width;compact:true;text:"Добавить в список";enabled:!!nameInput.value.trim()&&!!record.value.trim()
@@ -234,7 +235,7 @@ Column {
         }
     }
     Para {
-        visible:!svc.guided&&!!svc.enabledFlags[svc.choice]&&!(svc.kind==="dns"&&role.currentIndex===2);small:true
+        visible:!svc.exam&&!svc.guided&&!!svc.enabledFlags[svc.choice]&&!(svc.kind==="dns"&&role.currentIndex===2);small:true
         text:!svc.ip?"Назначьте серверу постоянный IPv4.":({
             dhcp:"На клиенте выберите «Автоматически (DHCP)» и запросите адрес.",
             dns:"Укажите на ПК адрес DNS "+svc.ip+". Проверьте имя через nslookup.",

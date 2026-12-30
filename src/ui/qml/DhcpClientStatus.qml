@@ -3,6 +3,7 @@ import QtQuick.Layouts
 Column {
     id:status
     required property var app
+    readonly property bool exam:Theme.examMode||app.exam
     required property int uid
     required property string port
     property bool router:false
@@ -34,13 +35,13 @@ Column {
     Para {
         visible:!status.valid
         small:true
-        text:status.lease.leaseIssue||(!status.lease.used?"Проверьте подключение к сети.":status.router&&status.lease.state==="down"?
-             "Включите порты на обоих концах кабеля.":status.stage===0?"Чтобы снова подключиться, запросите адрес.":status.stage===7?
+        text:status.lease.leaseIssue||(!status.lease.used?(status.exam?"Нет соединения.":"Проверьте подключение к сети."):status.router&&status.lease.state==="down"?
+             (status.exam?"Порт неактивен.":"Включите порты на обоих концах кабеля."):status.stage===0?(status.exam?"Нет действующей аренды.":"Чтобы снова подключиться, запросите адрес."):status.stage===7?
              "Адрес "+status.lease.offered+" занят. Новый запрос через "+status.remainingText(status.lease.retryAt)+".":
              status.stage===3?"Свободен ли "+status.lease.offered+"? Отправлено проб ARP "+(status.lease.probes||0)+" из 3. "+
                  (status.lease.probes===3?"Ждём ответ перед настройкой.":"Проверка обычно занимает от 4 до 7 с."):
              status.stage===8?"После подключения клиент просит вернуть "+status.lease.offered+".":
-             "Повтор через "+status.remainingText(status.lease.retryAt)+". Если ответа нет, проверьте пул DHCP и VLAN.")
+             "Повтор через "+status.remainingText(status.lease.retryAt)+"."+(status.exam?"":" Если ответа нет, проверьте пул DHCP и VLAN."))
     }
     Btn {
         visible:status.router&&status.stage!==3&&status.stage!==7&&status.lease.state==="forwarding"
