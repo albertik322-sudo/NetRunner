@@ -21,6 +21,24 @@ int main(int argc,char** argv){
     auto port=[&](int id,QString name,QString ip){
         return b.configure(id,{{"op","port"},{"port",name},{"ip",ip},{"prefix",24},{"up",true}});
     };
+    EXPECT(b.example(-1));
+    auto authority=b.add("server",80,120);
+    auto zone=[&](QString records){
+        return b.configure(authority,{{"op","services"},{"dnsOn",true},{"dnsMode","zone"},
+                                      {"dnsOrigin","office.test"},{"zone",records}});
+    };
+    EXPECT(zone("MX office.test 10 mail.office.test\nCNAME mail.office.test node.office.test"));
+    EXPECT(str(find("dns","MX"),"section")=="services"&&str(find("dns","MX"),"fix").contains("CNAME"));
+    EXPECT(zone("CNAME node.office.test real.office.test\nNS office.test node.office.test"));
+    EXPECT(str(find("dns","NS"),"fix").contains("CNAME"));
+    EXPECT(zone("SRV _sip._tcp.office.test 0 5 5060 phone.office.test 300"));
+    EXPECT(str(find("dns","SRV"),"fix").contains("phone.office.test"));
+    EXPECT(zone("SRV _sip._tcp.office.test 0 5 5060 phone.office.test 300\nAAAA phone.office.test 2001:db8::1"));
+    EXPECT(find("dns").isEmpty());
+    EXPECT(zone("SRV _sip._tcp.office.test 0 0 0 .\nMX office.test 10 smtp.example.test"));
+    EXPECT(find("dns").isEmpty());
+    EXPECT(zone("NS dept.office.test ns.example.test\nSRV _sip._tcp.office.test 0 0 5060 sip.dept.office.test"));
+    EXPECT(find("dns").isEmpty());
     EXPECT(b.example(0));b.advance(40*SEC);EXPECT(b.diagnose().isEmpty());
     EXPECT(host(1,"192.168.10.11","192.168.10.222","192.168.20.10"));
     auto issue=find("gateway");

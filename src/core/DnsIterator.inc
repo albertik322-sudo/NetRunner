@@ -255,6 +255,13 @@ struct DnsIterator : std::enable_shared_from_this<DnsIterator> {
             if(domainOf(current,route.cut))for(auto& rr:msg.authorities){
                 auto origin=dnsCanonical(rr.name);
                 if(!rr.negativeTtl()||!domainOf(current,origin)||!domainOf(origin,route.cut))continue;
+                // In-zone CNAME chains may resolve and end negatively in
+                // one reply. A separate walk already saves cross-zone targets.
+                if(current!=name&&cacheableAliases(output.answers)){
+                    DnsMsg negative;negative.rcode=msg.rcode;
+                    negative.authorities.push_back(rr);
+                    server->save(current,type,std::move(negative));
+                }
                 output.rcode=msg.rcode;output.authorities.push_back(rr);end(std::move(output));return;
             }
             if(!output.answers.empty()){

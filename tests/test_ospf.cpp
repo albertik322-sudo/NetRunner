@@ -139,9 +139,9 @@ static void direct(){
     Route rt;EXPECT(first.lookup(b.ip,rt)&&rt.origin=='O'&&rt.metric==2&&rt.distance==110&&rt.nextHop==ip("10.1.0.2"));
     EXPECT(l.reaches(a,b.ip)&&l.reaches(b,a.ip));
     for(auto& wire:l.cables)wire->observe={};
-    auto seq=first.lsaSequence;auto spf=first.ospfStats.spf;
-    l.run(60*SEC);EXPECT(seq==first.lsaSequence&&spf==first.ospfStats.spf);
-    l.run(1760*SEC);EXPECT(seq!=first.lsaSequence&&full(first,last));
+    auto seq=first.ospfStats.originated;auto spf=first.ospfStats.spf;
+    l.run(60*SEC);EXPECT(seq==first.ospfStats.originated&&spf==first.ospfStats.spf);
+    l.run(1760*SEC);EXPECT(seq!=first.ospfStats.originated&&full(first,last));
     for(auto& [key,v]:last.database)EXPECT(last.ospfAge(v)<100);
     l.cut(2,true);l.run(400*MS);
     EXPECT(!first.lookup(b.ip,rt)&&full(first,last));
@@ -174,6 +174,97 @@ static void minArrival(){
     current.seen=l.e.now()-SEC;
     a.ospfReceiveUpdate(peer,body.data(),body.size());
     EXPECT(current.raw==next&&neighbor.requests.empty());
+}
+static uint32_t sequence(const Router& r,const Key& k){
+    auto it=r.database.find(k);
+    EXPECT(it!=r.database.end());
+    if(it==r.database.end())return 0x80000000u;
+    const auto& raw=it->second.raw;
+    EXPECT(ospf_wire::validChecksum(raw.data(),raw.size()));
+    return rd32(raw.data()+12);
+}
+static void advertisementSequences(){
+    // Same broadcast link and silent interval as the FRR two-router fixture.
+    Lab l;Router a,b;
+    l.router(a,{"10.17.0.1"});l.router(b,{"10.17.0.2"});
+    a.ifaces[0].ospfMode=b.ifaces[0].ospfMode=1;
+    l.wire(a,0,b,0);l.start({&a,&b});l.run(11*SEC);
+    Key network{0,2,b.rid(),b.ifaces[0].ip.v},router{0,1,b.rid(),b.rid()};
+    EXPECT(full(a,b)&&full(b,a));
+    EXPECT(sequence(a,network)==0x80000001u);
+    EXPECT(sequence(a,router)==0x80000002u);
+    l.cables[0]->profile.berExponent=1;l.run(7*SEC);
+    EXPECT(!full(a,b)&&!full(b,a)&&!b.database.count(network));
+    l.cables[0]->profile.berExponent=0;l.run(13*SEC);
+    EXPECT(full(a,b)&&full(b,a));
+    EXPECT(sequence(a,network)==0x80000002u);
+    EXPECT(sequence(a,network)==sequence(b,network));
+    // A copy from before a router-ID change is still ours by interface IP.
+    auto old=b.database.at(network).raw;
+    auto former=ip("10.255.0.2").v;
+    wr32(old.data()+8,former);wr32(old.data()+24,former);ospf_wire::checksum(old);
+    std::vector<uint8_t> update{0,0,0,1};update.insert(update.end(),old.begin(),old.end());
+    Pair neighbor{0,a.rid()};Key prior{0,2,former,b.ifaces[0].ip.v};
+    b.ospfReceiveUpdate(neighbor,update.data(),update.size());
+    EXPECT(!b.database.count(prior)&&b.neighbors.at(neighbor).pending.count(prior));
+    l.run(2*SEC);
+    l.quiet(a);l.quiet(b);
+}
+static void sequenceScope(){
+    Lab l;Router abr;Host a,b;
+    l.router(abr,{"10.1.0.1","10.2.0.1"});
+    abr.ospfNetworks.push_back({ip("10.2.0.0"),ip("0.0.0.255"),1});
+    abr.passiveOspf={0,1};abr.ospfDefault=2;
+    l.pc(a,"10.1.0.2","10.1.0.1");l.pc(b,"10.2.0.2","10.2.0.1");
+    l.wire(abr,0,a,0);l.wire(abr,1,b,0);l.start({&abr});l.run(6*SEC);
+    Key left{0,1,abr.rid(),abr.rid()},right{1,1,abr.rid(),abr.rid()};
+    Key ext0{0,5,abr.rid(),0},ext1{1,5,abr.rid(),0};
+    EXPECT(sequence(abr,left)==0x80000001u&&sequence(abr,right)==0x80000001u);
+    EXPECT(sequence(abr,ext0)==0x80000001u&&sequence(abr,ext1)==0x80000001u);
+    abr.ifaces[0].cost=7;abr.ospfMetric=22;abr.refreshRoutingLinks();l.run(6*SEC);
+    EXPECT(sequence(abr,left)==0x80000002u&&sequence(abr,right)==0x80000001u);
+    EXPECT(sequence(abr,ext0)==0x80000002u&&sequence(abr,ext1)==0x80000002u);
+    // The external LSA remains AS-wide if the first area disappears.
+    abr.ospfMetric=23;l.cut(0,true);l.run(6*SEC);
+    EXPECT(!abr.database.count(ext0)&&sequence(abr,ext1)==0x80000003u);
+}
+static void sequenceRollover(){
+    Lab l;Unreliable a;Router b;
+    l.router(a,{"10.1.0.1"});l.router(b,{"10.1.0.2"});
+    l.wire(a,0,b,0);l.start({&a,&b});l.run(11*SEC);
+    Pair peer{0,b.rid()};Key own{0,1,a.rid(),a.rid()};
+    // A neighbor can still have a newer copy after a restart. Its old
+    // metric must never replace our configuration, even during rollover.
+    auto body=a.database.at(own).raw;
+    auto retained=[&](uint32_t seq){
+        auto copy=body;copy.back()^=1;
+        wr32(copy.data()+12,seq);ospf_wire::checksum(copy);
+        std::vector<uint8_t> update{0,0,0,1};
+        update.insert(update.end(),copy.begin(),copy.end());
+        a.ospfReceiveUpdate(peer,update.data(),update.size());
+        return copy;
+    };
+    retained(0xfffffffeu);l.run(2*SEC);
+    EXPECT(sequence(a,own)==0xffffffffu);
+    a.ospfOriginate(0,1,a.rid(),body,true);
+    EXPECT(sequence(a,own)==0u); // zero is valid in the signed interval
+    l.run(2*SEC);a.ospfOriginate(0,1,a.rid(),body,true);l.run(2*SEC);
+    EXPECT(sequence(b,own)==1u);
+    a.drop[5]=1;
+    auto flushed=retained(0x7fffffffu);
+    wr16(flushed.data(),ospf_wire::maxAge);
+    EXPECT(a.neighbors.at(peer).pending.at(own).raw==flushed);
+    l.run(300*MS);
+    EXPECT(a.lost[5]==1&&!a.database.count(own)&&!b.database.count(own));
+    // An older copy arriving during retransmission must not replace the
+    // unacknowledged MaxSequenceNumber flush in the neighbor's queue.
+    retained(0x7ffffffeu);
+    EXPECT(a.neighbors.at(peer).pending.at(own).raw==flushed);
+    l.run(3*SEC);
+    EXPECT(sequence(a,own)==0x80000001u&&sequence(b,own)==0x80000001u);
+    EXPECT(a.database.count(own)&&a.database.at(own).raw.back()==body.back());
+    EXPECT(full(a,b)&&full(b,a));
+    l.quiet(a);l.quiet(b);
 }
 static void lost(){
     for(int kind:{2,3,4,5}){
@@ -353,7 +444,7 @@ static void changingConfig(){
     EXPECT(b.lookup(ip("172.22.0.1"),out)&&out.prefixLen()==24);
     EXPECT(b.lookup(ip("172.22.5.1"),out)&&out.prefixLen()==20);
     EXPECT(b.lookup(ip("172.22.20.1"),out)&&out.prefixLen()==16);
-    auto seq=a.lsaSequence;l.run(10*SEC);EXPECT(a.lsaSequence==seq);
+    auto seq=a.ospfStats.originated;l.run(10*SEC);EXPECT(a.ospfStats.originated==seq);
     a.staticRoutes.clear();l.run();EXPECT(!b.lookup(ip("8.8.8.8"),out)&&countType(b,5)==0);
     a.ospfDefault=2;a.updateIgp('O');l.run(6*SEC);
     EXPECT(b.lookup(ip("8.8.8.8"),out)&&out.prefixLen()==0&&countType(b,5)==1);
@@ -379,7 +470,7 @@ static void largeDatabase(){
         if(!area&&type==5)EXPECT(a.database.at({20,5,adv,id}).raw==lsa.raw);
     }
     for(auto r:{&a,&b,&c})l.quiet(*r);
-    auto seq=a.lsaSequence;l.run(15*SEC);EXPECT(a.lsaSequence==seq);
+    auto seq=a.ospfStats.originated;l.run(15*SEC);EXPECT(a.ospfStats.originated==seq);
     Route rt;EXPECT(b.lookup(ip("198.18.163.6"),rt)&&rt.prefixLen()==24);
     a.staticRoutes.clear();l.run(5*SEC);
     EXPECT(!b.lookup(ip("198.18.163.6"),rt)&&countType(b,5)==0&&countType(c,5,20)==0);
@@ -539,6 +630,7 @@ static void loopbackFailover(){
 }
 #include "NssaChecks.inc"
 int main(){
+    advertisementSequences();sequenceScope();sequenceRollover();
     nssa();loopbackFailover();minArrival();helloDeadlines();
     direct();lost();shared();areas();equalCost();changingConfig();largeDatabase();aggregate();mtuAndBandwidth();largeRouterLsa();commands();
     std::cout<<checks<<" OSPF checks, "<<failures<<" failures\n";return failures?1:0;

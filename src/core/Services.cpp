@@ -16,21 +16,21 @@ void NetworkClock::changeDrift(Ns at,int ppm){
 }
 void NetworkClock::clearSamples(){
     samples.clear();transmit=sample=selected=reach=0;stratum=16;
-    offset=delay=0;jitter=uncertainty=0;
+    offset=delay=rootDelay=0;jitter=uncertainty=0;
 }
 void NetworkClock::miss(){
     ++missed;
     if(samples.size()>=8)samples.pop_front();
     samples.push_back({0,0,0,16,0});
-    if(!reach){stratum=16;selected=0;samples.clear();}
+    if(!reach){stratum=16;selected=0;rootDelay=0;samples.clear();}
 }
-void NetworkClock::observe(Ns at,int64_t deviation,int64_t roundTrip,uint8_t level,int64_t dispersion){
+void NetworkClock::observe(Ns at,int64_t deviation,int64_t roundTrip,uint8_t level,int64_t dispersion,int64_t upstreamDelay){
     ++accepted;reach|=1;sample=at;
     if(samples.size()>=8)samples.pop_front();
     // Store absolute estimates relative to the engine, NOT offsets relative
     // to an already adjusted local clock. An older sample must not step twice.
     auto applied=now(at)-int64_t(at);
-    samples.push_back({at,deviation+applied,roundTrip,level,dispersion});
+    samples.push_back({at,deviation+applied,roundTrip,level,dispersion,upstreamDelay});
     const Sample* best=nullptr;
     unsigned count=0;
     for(auto& row:samples)if(row.stratum<16){
@@ -47,6 +47,8 @@ void NetworkClock::observe(Ns at,int64_t deviation,int64_t roundTrip,uint8_t lev
     uncertainty=best->dispersion+double(at-best->time)*0.000015;
     if(selected&&best->time<=selected)return;
     selected=best->time;delay=best->delay;offset=best->estimate-applied;
+    // RFC 5905 §11.2. Keep the peer RTT separate for filtering and display.
+    rootDelay=best->upstreamDelay+delay;
     bool first=stratum==16;
     stratum=uint8_t(best->stratum+1);
     correction=applied;anchor=at;targetSlew=0;
@@ -60,6 +62,7 @@ std::string NetworkClock::status(Ns simulation)const{
     if(master)s<<"\nИсточник NTP, stratum "<<int(master);
     else if(stratum<16)s<<"\nСинхронизация с "<<peer.str()<<", stratum "<<int(stratum)
         <<"\nСмещение "<<offset/1000.0<<" мкс, задержка "<<delay/1000.0<<" мкс"
+        <<"\nДо источника и обратно (Root Delay) "<<rootDelay/1e6<<" мс"
         <<"\nДжиттер "<<jitter/1000.0<<" мкс";
     else s<<"\nНет синхронизации";
     if(peer.v)s<<"\nReach "<<std::oct<<int(reach)<<std::dec<<"   Ответов "<<accepted<<"   Пропусков "<<missed;
@@ -91,17 +94,17 @@ std::string NetworkClock::timestamp(Ns simulation)const{
     s<<std::put_time(&utc,"%Y-%m-%dT%H:%M:%S")<<'.'<<std::setfill('0')<<std::setw(6)<<fraction/1000<<"Z";
     return s.str();
 }
-void NetworkServices::ntpSocket(){
-    listen(123,[this](const Datagram& d){
+void NetworkServices::ntpSocket(uint16_t port){
+    listen(port,[this,port](const Datagram& d){
         auto& m=d.data;if(m.size()<48||!d.srcIp.v||!d.srcPort||d.dstIp.isLimitedBroadcast())return;
         int mode=m[0]&7,version=(m[0]>>3)&7;
         if(version<3||version>4)return;
         auto at=eng->now();auto time=clock.now(at);
-        if(mode==3&&(clock.master||clock.stratum<16)){
+        if(mode==3&&port==123&&(clock.master||clock.stratum<16)){
             Bytes reply(48);reply[0]=uint8_t((version<<3)|4);reply[1]=clock.master?clock.master:clock.stratum;
             reply[2]=m[2];reply[3]=uint8_t(-20);
             if(!clock.master){
-                wr32(reply.data()+4,uint32_t(std::clamp(clock.delay*(65536.0/SEC),0.0,2147483647.0)));
+                wr32(reply.data()+4,uint32_t(std::clamp(std::round(clock.rootDelay*(65536.0/SEC)),0.0,4294967295.0)));
                 auto uncertainty=clock.uncertainty+double(at-clock.sample)*0.000015;
                 wr32(reply.data()+8,uint32_t(std::clamp(std::ceil(uncertainty*(65536.0/SEC)),1.0,4294967295.0)));
             }
@@ -115,35 +118,50 @@ void NetworkServices::ntpSocket(){
         }
         if(mode!=4)return;
         auto t2bits=NetworkClock::get(m.data()+32),t3bits=NetworkClock::get(m.data()+40);
-        if(d.srcPort!=123||d.srcIp!=clock.peer||!clock.transmit||m[0]>>6==3||!m[1]||m[1]>=16||
+        if(port!=ntpClientPort||d.srcPort!=123||d.srcIp!=clock.peer||!clock.transmit||
+           m[0]>>6==3||!m[1]||m[1]>=16||
            !t2bits||!t3bits||NetworkClock::get(m.data()+24)!=clock.transmit||
            (m[1]>1&&rd32(m.data()+12)==d.dstIp.v)){
             ++clock.rejected;return;
         }
         auto t1=NetworkClock::read(clock.transmit);
         auto t2=NetworkClock::read(t2bits),t3=NetworkClock::read(t3bits);
-        if(t3<t2||time<t1||time-t1>int64_t(4*SEC)||t3-t2>time-t1){
+        const uint64_t root=rd32(m.data()+4),spread=rd32(m.data()+8);
+        // RFC 5905 packet test. Reject root delay/2 + dispersion >= MAXDISP
+        // (16 seconds). Compare in doubled 16.16 units without rounding.
+        if(root+2*spread>=32*65536||t3<t2||time<t1||time-t1>int64_t(4*SEC)||t3-t2>time-t1){
             ++clock.rejected;return;
         }
         clock.transmit=0;
         auto delta=time-t1-(t3-t2);
-        int64_t dispersion=int64_t(uint64_t(rd32(m.data()+8))*SEC/65536)+2000;
-        clock.observe(at,((t2-t1)+(t3-time))/2,delta,m[1],dispersion);
+        int64_t dispersion=int64_t(spread*SEC/65536)+2000;
+        clock.observe(at,((t2-t1)+(t3-time))/2,delta,m[1],dispersion,int64_t(root*SEC/65536));
         print(clock.status(at));
     });
 }
 void NetworkServices::poll(uint64_t revision){
     if(revision!=polling||clock.peer.isZero())return;
     clock.reach=uint8_t(clock.reach<<1);
-    Bytes request(48);request[0]=0x23;request[2]=6;request[3]=uint8_t(-20);
-    clock.transmit=NetworkClock::stamp(clock.now(eng->now()));
-    NetworkClock::put(request.data()+40,clock.transmit);
-    send(123,clock.peer,123,request);
-    eng->scheduleFor(owner,4*SEC,[this,revision](){
-        if(revision==polling&&clock.transmit){
-            clock.transmit=0;clock.miss();print("NTP: нет ответа от "+clock.peer.str());
-        }
-    });
+    // RFC 9109. Each mode-3 request uses a dedicated simulated client port.
+    // Leave it open until the response deadline to absorb late duplicates.
+    ntpClientPort=udp->ephemeralPort();
+    if(ntpClientPort){
+        auto local=source(clock.peer);
+        ntpSocket(ntpClientPort);
+        udp->socks.at(ntpClientPort).bindIp=local;
+        Bytes request(48);request[0]=0x23;request[2]=6;request[3]=uint8_t(-20);
+        clock.transmit=NetworkClock::stamp(clock.now(eng->now()));
+        NetworkClock::put(request.data()+40,clock.transmit);
+        send(ntpClientPort,clock.peer,123,request,local);
+        eng->scheduleFor(owner,4*SEC,[this,revision](){
+            if(revision!=polling)return;
+            bool missed=clock.transmit!=0;
+            closeNtpClient();
+            if(missed){clock.miss();print("NTP: нет ответа от "+clock.peer.str());}
+        });
+    }else{
+        clock.miss();print("NTP: нет свободного порта клиента.");
+    }
     eng->scheduleFor(owner,64*SEC,[this,revision](){poll(revision);});
 }
 const char* LogEntry::level(int severity){

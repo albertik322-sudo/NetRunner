@@ -104,19 +104,27 @@ void linksChanged(){
         }
     }
 }
+// A DHCP client can send from 0.0.0.0. Its server can answer using the
+// client's known MAC before the client owns the offered IP. Neither case
+// should install an ARP entry for an address still awaiting verification.
+void sendLocalDhcp(int i,const DhcpPkt& pkt,Ipv4 src,Ipv4 dst,Mac direct={}){
+    std::vector<uint8_t> bytes;pkt.write(bytes);
+    std::vector<uint8_t> payload(UdpHdr::LEN+bytes.size());
+    wr16(payload.data(),pkt.op==1?68:67);wr16(payload.data()+2,pkt.op==1?67:68);
+    wr16(payload.data()+4,uint16_t(payload.size()));
+    std::copy(bytes.begin(),bytes.end(),payload.begin()+UdpHdr::LEN);
+    wr16(payload.data()+6,udpChecksumTx(src,dst,payload.data(),payload.size()));
+    ++udp.out; // Same accounting as UdpStack::sendTo, including direct replies.
+    ipSendFrom(src,dst,PROTO_UDP,payload,defaultTtl(),i,false,0,ecn::NotEct,direct);
+}
 void wireDhcp(int i){
     auto& a=adapter(i);
+    a.dhcpClient.unicastBeforeBind=true;
     a.dhcpClient.now=[this](){return eng?eng->now():0;};
     a.dhcpClient.send=[this,i](const DhcpPkt& pkt){
         auto& local=adapter(i);
-        std::vector<uint8_t> bytes;pkt.write(bytes);
         auto src=pkt.ciaddr.v&&local.ip.v?local.ip:Ipv4();
-        auto dst=src.v&&!(pkt.flags&0x8000)?local.dhcpClient.serverId:Ipv4(0xffffffffu);
-        std::vector<uint8_t> payload(UdpHdr::LEN+bytes.size());
-        wr16(payload.data(),68);wr16(payload.data()+2,67);wr16(payload.data()+4,uint16_t(payload.size()));
-        std::copy(bytes.begin(),bytes.end(),payload.begin()+UdpHdr::LEN);
-        wr16(payload.data()+6,udpChecksumTx(src,dst,payload.data(),payload.size()));
-        ipSendFrom(src,dst,PROTO_UDP,payload,128,i);
+        sendLocalDhcp(i,pkt,src,local.dhcpClient.serverDestination(pkt));
     };
     a.dhcpClient.probe=[this,i](Ipv4 candidate){
         arpSendRequest(candidate,i,true);
@@ -190,7 +198,10 @@ bool dhcpRelease(int i=0){
     if(i==dhcpPort)dhcpServer.serverIp=Ipv4();
     return true;
 }
-void ipSend(Ipv4 dst,uint8_t proto,const std::vector<uint8_t>& payload,uint8_t ttl=128,Ipv4 bind={},bool df=false,uint8_t dscp=0,ecn::Code code=ecn::NotEct){
+void ipSend(Ipv4 dst,uint8_t proto,const std::vector<uint8_t>& payload){
+    ipSend(dst,proto,payload,defaultTtl());
+}
+void ipSend(Ipv4 dst,uint8_t proto,const std::vector<uint8_t>& payload,uint8_t ttl,Ipv4 bind={},bool df=false,uint8_t dscp=0,ecn::Code code=ecn::NotEct){
     if(!powered||!eng)return;
     auto i=egress(dst,bind);
     if(i<0){
@@ -199,10 +210,10 @@ void ipSend(Ipv4 dst,uint8_t proto,const std::vector<uint8_t>& payload,uint8_t t
     }
     ipSendFrom(adapter(i).ip,dst,proto,payload,ttl,i,df,dscp,code);
 }
-void ipSendFrom(Ipv4 src,Ipv4 dst,uint8_t proto,const std::vector<uint8_t>& payload,uint8_t ttl=128,int i=0,bool df=false,uint8_t dscp=0,ecn::Code code=ecn::NotEct){
+void ipSendFrom(Ipv4 src,Ipv4 dst,uint8_t proto,const std::vector<uint8_t>& payload,uint8_t ttl,int i=0,bool df=false,uint8_t dscp=0,ecn::Code code=ecn::NotEct,Mac direct={}){
     if(!eng||!powered||payload.size()>65515)return;
     auto& port=adapter(i);
-    Ipv4 hop=port.route(dst).second;
+    Ipv4 hop=direct.isZero()?port.route(dst).second:dst;
     if(!hop.v)return;
     std::vector<uint8_t> pkt(Ipv4Hdr::LEN+payload.size());
     Ipv4Hdr h;h.totalLen=uint16_t(pkt.size());h.id=ipIdCounter++;
@@ -213,6 +224,10 @@ void ipSendFrom(Ipv4 src,Ipv4 dst,uint8_t proto,const std::vector<uint8_t>& payl
         eng->scheduleFor(this,US,[this,pkt,i](){if(powered)onIpv4(pkt.data(),pkt.size(),i);});
         return;
     }
+    auto forward=[&](const auto& frame){
+        if(direct.isZero())ipForward(frame.data(),frame.size(),hop,i);
+        else ethSend(direct,ETH_IPV4,frame.data(),frame.size(),i);
+    };
     if(pkt.size()>port.ipMtu){
         if(h.flagsFrag&ip4::df){
             ++mtuErrors;
@@ -228,14 +243,57 @@ void ipSendFrom(Ipv4 src,Ipv4 dst,uint8_t proto,const std::vector<uint8_t>& payl
             return;
         }
         auto parts=ip4::split(pkt,port.ipMtu);fragmentsSent+=parts.size();
-        for(auto& part:parts)ipForward(part.data(),part.size(),hop,i);
-    }else ipForward(pkt.data(),pkt.size(),hop,i);
+        for(const auto& part:parts)forward(part);
+    }else forward(pkt);
+}
+ArpEntry* outgoingNeighbor(Ipv4 local,Ipv4 remote){
+    const int i=egress(remote,local);
+    if(!eng||i<0)return nullptr;
+    auto& port=adapter(i);
+    auto it=currentNeighbor(port.arpCache,port.route(remote).second,eng->now());
+    return it==port.arpCache.end()?nullptr:&it->second;
+}
+ArpEntry::State neighborState(int i,const ArpEntry& row)const{
+    if(kind!=Kind::Server||row.state!=ArpEntry::Reachable||!eng)return row.state;
+    // Linux varies BaseReachableTime by a factor in [0.5, 1.5).
+    // Stable per-interface jitter makes a saved topology reproducible.
+    uint32_t mix=2166136261u;
+    for(auto byte:nic(i).mac.b)mix=(mix^byte)*16777619u;
+    Ns window=(15000+mix%30000)*MS;
+    const Ns now=eng->now();
+    return now>=row.learnedAt&&now-row.learnedAt>=window?ArpEntry::Stale:ArpEntry::Reachable;
+}
+void checkNeighbor(int i,Ipv4 target,uint32_t ticket,unsigned sent){
+    auto& port=adapter(i);
+    auto it=currentNeighbor(port.arpCache,target,eng->now());
+    if(it==port.arpCache.end()||it->second.validation!=ticket)return;
+    auto& row=it->second;
+    if(row.state!=ArpEntry::Delay&&row.state!=ArpEntry::Probe)return;
+    if(sent==3||!powered||!port.ip.v||!carrier(nic(i))){
+        port.arpCache.erase(it);
+        return;
+    }
+    row.state=ArpEntry::Probe;
+    arpSendRequest(target,i,false,row.mac);
+    eng->scheduleEpochFor(this,SEC,&port.epochArp,port.epochArp,[this,i,target,ticket,sent](){
+        checkNeighbor(i,target,ticket,sent+1);
+    });
+}
+void useNeighbor(int i,Ipv4 target,ArpEntry& row){
+    if(!eng||neighborState(i,row)!=ArpEntry::Stale)return;
+    auto& port=adapter(i);
+    row.state=ArpEntry::Delay;
+    row.validation=++port.arpSerial;
+    eng->scheduleEpochFor(this,5*SEC,&port.epochArp,port.epochArp,[this,i,target,ticket=row.validation](){
+        checkNeighbor(i,target,ticket,0);
+    });
 }
 void ipForward(const uint8_t* pkt,size_t len,Ipv4 hop,int i=0){
     auto& a=adapter(i);
     if(isLocalBroadcast(hop,i)){ethSend(Mac::broadcast(),ETH_IPV4,pkt,len,i);return;}
     auto neighbor=currentNeighbor(a.arpCache,hop,eng?eng->now():0);
     if(neighbor!=a.arpCache.end()&&neighbor->second.complete){
+        if(kind==Kind::Server)useNeighbor(i,hop,neighbor->second);
         ethSend(neighbor->second.mac,ETH_IPV4,pkt,len,i);
         return;
     }
@@ -246,29 +304,33 @@ void ipForward(const uint8_t* pkt,size_t len,Ipv4 hop,int i=0){
 void arpResolve(Ipv4 target,int attempt=1,int i=0){
     auto& a=adapter(i);
     if(!eng||a.arpPending.count(target))return;
-    a.arpPending[target]=true;
+    const uint32_t ticket=++a.arpSerial;
+    a.arpPending[target]=ticket;
     arpSendRequest(target,i);
-    eng->scheduleEpochFor(this,SEC,&a.epochArp,a.epochArp,[this,target,attempt,i](){
+    eng->scheduleEpochFor(this,SEC,&a.epochArp,a.epochArp,[this,target,attempt,i,ticket](){
         auto& port=adapter(i);
-        if(!port.arpPending.erase(target)||port.arpCache.count(target))return;
+        auto it=port.arpPending.find(target);
+        if(it==port.arpPending.end()||it->second!=ticket)return;
+        port.arpPending.erase(it);
+        if(port.arpCache.count(target))return;
         if(attempt<3)return arpResolve(target,attempt+1,i);
         port.arpWaiters.erase(std::remove_if(port.arpWaiters.begin(),port.arpWaiters.end(),
             [target](const auto& w){return w.nextHop==target;}),port.arpWaiters.end());
         if(log)log(nic(i).name+" / ARP. Нет ответа от "+target.str()+". Проверьте адрес, кабель и VLAN.");
     });
 }
-void arpSendRequest(Ipv4 target,int i=0,bool probe=false){
+void arpSendRequest(Ipv4 target,int i=0,bool probe=false,Mac destination=Mac::broadcast()){
     ArpPkt a;a.op=ArpPkt::REQUEST;a.sha=nic(i).mac;a.spa=probe?Ipv4():adapter(i).ip;
     a.tha=Mac::zero();a.tpa=target;
     std::vector<uint8_t> pl(ArpPkt::LEN);a.write(pl.data());
-    ethSend(Mac::broadcast(),ETH_ARP,pl.data(),pl.size(),i);
+    ethSend(destination,ETH_ARP,pl.data(),pl.size(),i);
 }
 void ethSend(Mac dst,uint16_t type,const uint8_t* pl,size_t len,int i=0){
     if(!eng)return;
     Frame f=makeFrame(dst,nic(i).mac,type,{pl,pl+len});
     sendFrame(*eng,nic(i),std::move(f));
 }
-void onArp(const uint8_t* p,size_t len,int i=0){
+void onArp(const uint8_t* p,size_t len,int i=0,bool unicast=true){
     auto a=ArpPkt::parse(p,len);
     if(!a||(a->op!=ArpPkt::REQUEST&&a->op!=ArpPkt::REPLY)||a->sha.isMulticast()||a->sha.isZero())return;
     auto& port=adapter(i);
@@ -285,8 +347,21 @@ void onArp(const uint8_t* p,size_t len,int i=0){
         return;
     }
     bool ours=port.ip.v&&a->tpa==port.ip;
-    bool learned=mergeNeighbor(port.arpCache,*a,ours||port.arpPending.count(a->spa),eng?eng->now():0,ArpEntry::hostLifetime);
-    if(learned)port.arpPending.erase(a->spa);
+    const Ns now=eng?eng->now():0;
+    const bool weak=kind==Kind::Server&&(!unicast||a->op==ArpPkt::REQUEST||!ours||a->tha!=nic(i).mac);
+    auto prior=currentNeighbor(port.arpCache,a->spa,now);
+    // Repeated advertisements of the same MAC do not prove reachability
+    // and must not postpone or restart a pending unicast validation.
+    bool keep=weak&&prior!=port.arpCache.end()&&prior->second.mac==a->sha;
+    bool learned=keep||mergeNeighbor(port.arpCache,*a,ours||port.arpPending.count(a->spa),now,ArpEntry::hostLifetime);
+    if(learned){
+        port.arpPending.erase(a->spa);
+        if(kind==Kind::Server&&!keep){
+            auto& row=port.arpCache.at(a->spa);
+            row.binding=++nextBinding;
+            if(weak)row.state=ArpEntry::Stale;
+        }
+    }
     decision=nic(i).name+(a->op==ArpPkt::REPLY?(learned?" · Получен ответ ARP. Обновлена таблица соседей.":" · Этот ответ ARP нам не нужен."):
         (ours?" · Запрошен наш IP. Отправляем свой MAC.":" · Запрошен другой IP. Ответ не нужен."));
     if(port.ip.v&&a->op==ArpPkt::REQUEST&&a->tpa==port.ip){
@@ -301,6 +376,7 @@ void flushArpWaiters(int i=0){
     for(auto it=a.arpWaiters.begin();it!=a.arpWaiters.end();){
         auto e=currentNeighbor(a.arpCache,it->nextHop,eng?eng->now():0);
         if(e!=a.arpCache.end()&&e->second.complete){
+            if(kind==Kind::Server)useNeighbor(i,it->nextHop,e->second);
             // Account for initial neighbour resolution only for our own
             // pending Echo Request. Do not infer this interval from unrelated
             // ARP traffic, and never subtract it from the real ping RTT.

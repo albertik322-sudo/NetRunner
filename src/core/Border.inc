@@ -12,7 +12,9 @@ Ipv4 bgpRouterId,bgpClusterId;
 bgp::PrefixLists bgpFilters;
 Ipv4 bgpCluster()const{return bgpClusterId.v?bgpClusterId:bgpRid();}
 uint16_t bgpKeep=30,bgpHold=90;
-bool bgpRequirePolicy=false;
+bool bgpRequirePolicy=false,bgpCompareRouterId=false;
+uint8_t bgpIbgpPaths=1,bgpEbgpPaths=1;
+unsigned bgpPathLimit(bool internal)const{return internal?bgpIbgpPaths:bgpEbgpPaths;}
 std::map<bgp::Endpoint,bgp::Peer> bgpPeers;
 std::set<Prefix> bgpNetworks;
 std::map<Prefix,BgpBest> bgpTable;
@@ -69,7 +71,7 @@ bool bgpOwn(const bgp::Endpoint& endpoint)const{
     return endpoint.ip.v&&std::any_of(ifaces.begin(),ifaces.end(),[&](const auto& nic){return nic.ip==endpoint.ip;});
 }
 
-Ns bgpDue=0;
+Ns bgpDue=0,bgpAdvertiseAt=0;
 uint32_t bgpEpoch=0;
 bool bgpPending=false;
 uint32_t bgpRibEpoch=0;
@@ -146,7 +148,7 @@ void bgpStop(bool notify=false){
     if(nativeBgp){nativeBgp->unlisten(bgp::port);nativeBgp=nullptr;}
     auto previousPorts=bgpTcp.clientPorts;
     ++bgpEpoch;bgpDue=0;bgpTcp=TcpStack{};bgpTcp.clientPorts=previousPorts;
-    ++bgpRibEpoch;bgpPending=false;
+    ++bgpRibEpoch;bgpPending=false;bgpAdvertiseAt=0;
     bgpTable.clear();vpnTable.clear();bgp6Table.clear();bgp6Installed.clear();
     if(changedRib6)changedRib6();
     labels.vpnRoutes.clear();labels.vpnBindings.clear();
@@ -155,13 +157,26 @@ void bgpStop(bool notify=false){
 void bgpRemove(){
     bgpStop(true);
     bgpAs=0;bgpPeers.clear();bgpNetworks.clear();bgp6Networks.clear();bgpRouterId={};bgpClusterId={};
-    bgpKeep=30;bgpHold=90;bgpRequirePolicy=false;refreshRoutingLinks();
+    bgpKeep=30;bgpHold=90;bgpRequirePolicy=false;bgpCompareRouterId=false;
+    bgpIbgpPaths=bgpEbgpPaths=1;refreshRoutingLinks();
 }
 void bgpChanged(){
     if(!eng||!powered||!bgpAs||bgpPending)return;
     bgpPending=true;
     eng->scheduleEpochFor(this,MS,&bgpRibEpoch,bgpRibEpoch,[this](){
         bgpPending=false;if(powered&&bgpAs)bgpChoose();
+    });
+}
+// RFC 4271 section 9.2.1.1. Recompute the latest paths at the first
+// pending deadline. One wakeup serves all families and all tied prefixes.
+void bgpDefer(bgp::Session& s,Ns due){
+    ++s.deferred;
+    if(bgpAdvertiseAt&&bgpAdvertiseAt<=due)return;
+    bgpAdvertiseAt=due;
+    eng->scheduleEpochFor(this,due-eng->now(),&bgpRibEpoch,bgpRibEpoch,[this,due](){
+        if(bgpAdvertiseAt!=due)return;
+        bgpAdvertiseAt=0;
+        if(powered&&bgpAs)bgpChoose();
     });
 }
 bool bgpSend(bgp::Session& s,const Bytes& msg){
@@ -385,6 +400,11 @@ void bgpBegin(bgp::Session& s,const bgp::Peer& peer){
     s.state=bgp::OpenSent;s.lastRead=eng->now();
     bgpSend(s,bgp::open(bgpAs,bgpRid(),bgpHold,true,!s.local.native()&&peer.vpnv4&&peer.asn==bgpAs,peer.ipv6,!s.local.native()));
 }
+void bgpPromote(bgp::Peer& peer){
+    if(peer.session.connection)bgpClose(peer.session,"Получено входящее соединение");
+    peer.session=std::move(peer.alternate);
+    peer.alternate={};
+}
 void bgpDrain(bgp::Endpoint addr,bgp::Peer& peer,bgp::Session& s){
     if(!s.connection)return;
     auto socket=bgpSocket(s);
@@ -400,26 +420,64 @@ void bgpDrain(bgp::Endpoint addr,bgp::Peer& peer,bgp::Session& s){
     }
     auto data=socket->recv(s.connection,65536);
     s.buffer.insert(s.buffer.end(),data.begin(),data.end());
+    auto active=&s;
     size_t off=0;
-    while(s.buffer.size()-off>=19){
-        auto p=s.buffer.data()+off;
-        int n=bgp::frameSize(p,s.buffer.size()-off);
-        if(n<0){bgpClose(s,"Ошибочный заголовок BGP",1,-n);return;}
+    while(active->buffer.size()-off>=19){
+        auto p=active->buffer.data()+off;
+        int n=bgp::frameSize(p,active->buffer.size()-off);
+        if(n<0){bgpClose(*active,"Ошибочный заголовок BGP",1,-n);return;}
         if(!n)break;
-        bgpMessage(addr,peer,p[18],p+19,n-19,&s);
-        if(!s.connection)return;
+        bgpMessage(addr,peer,p[18],p+19,n-19,active);
+        if(!active->connection)return;
         off+=n;
+        // A KEEPALIVE and the first UPDATE may share a TCP read, even
+        // while our outbound connection is still waiting for its SYN-ACK.
+        // All families and limits must see the negotiated session first.
+        if(active==&peer.alternate&&active->state==bgp::Established){
+            bgpPromote(peer);
+            active=&peer.session;
+        }
     }
-    if(off)s.buffer.erase(s.buffer.begin(),s.buffer.begin()+off);
-    if(closed)bgpClose(s,"Сосед закрыл соединение TCP");
+    if(off)active->buffer.erase(active->buffer.begin(),active->buffer.begin()+off);
+    if(closed)bgpClose(*active,"Сосед закрыл соединение TCP");
+}
+// RFC 4271 sections 4.4 and 8.2.2. The negotiated timers start at OPEN,
+// independently of the router's periodic maintenance. Reads and writes can
+// only postpone a deadline, so keep just one outstanding event per session.
+void bgpTimers(bgp::Endpoint addr,bgp::Session& s){
+    if(!s.connection||s.timerAt||!s.hold||
+       (s.state!=bgp::OpenConfirm&&s.state!=bgp::Established))return;
+    const Ns now=eng->now(),expires=s.lastRead+s.hold*SEC;
+    if(now>=expires){
+        bgpClose(s,"Сосед перестал отвечать. Истёк Hold Time.",4);
+        return;
+    }
+    const Ns period=std::max(1,std::min<int>(bgpKeep,s.hold/3))*SEC;
+    Ns next=s.lastSent+period;
+    if(now>=next){
+        bgpSend(s,bgp::record(bgp::Keepalive));
+        next=now+period; // Backpressure must not cause a zero-delay retry.
+    }
+    const auto id=s.connection;
+    const Ns due=s.timerAt=std::min(next,expires);
+    eng->scheduleEpochFor(this,due-now,&bgpRibEpoch,bgpRibEpoch,[this,addr,id,due](){
+        // A collision can promote the alternate socket. A removed neighbor
+        // may even have been recreated at the same address.
+        auto it=bgpPeers.find(addr);
+        if(!powered||!bgpAs||it==bgpPeers.end()||it->second.stopped())return;
+        auto& p=it->second;
+        auto& live=p.session.connection==id?p.session:p.alternate;
+        if(live.connection!=id||live.timerAt!=due)return;
+        live.timerAt=0;
+        bgpTimers(addr,live);
+    });
 }
 void bgpPump(bgp::Endpoint addr,bgp::Peer& p){
     bgpDrain(addr,p,p.session);
     bgpDrain(addr,p,p.alternate);
-    if(p.alternate.connection&&(!p.session.connection||p.alternate.state==bgp::Established)){
-        if(p.session.connection)bgpClose(p.session,"Получено входящее соединение");
-        p.session=std::move(p.alternate);p.alternate={};
-    }
+    if(p.alternate.connection&&!p.session.connection)bgpPromote(p);
+    bgpTimers(addr,p.session);
+    bgpTimers(addr,p.alternate);
 }
 void bgpSegment(bgp::Endpoint src,bgp::Endpoint dst,uint8_t hops,ecn::Code code,TcpStack& socket,
                 Ipv4 remote,Ipv4 local,const uint8_t* data,size_t n){
@@ -482,7 +540,7 @@ void bgpTick(){
         }
         bgpPump(addr,p);
         if(p.stopped())continue;
-        if(p.alternate.connection&&now-p.alternate.lastRead>=15*SEC)
+        if(p.alternate.connection&&p.alternate.state==bgp::OpenSent&&now-p.alternate.lastRead>=15*SEC)
             bgpClose(p.alternate,"Не получен второй OPEN",4);
         if(!s.connection){
             if(now<s.retry)continue;
@@ -499,9 +557,6 @@ void bgpTick(){
             if(now-s.lastRead>=15*SEC)bgpClose(s,"Нет ответа TCP или OPEN. Проверьте адрес соседа, кабель и ACL.");
             continue;
         }
-        if(s.hold&&now-s.lastRead>=s.hold*SEC){bgpClose(s,"Сосед перестал отвечать. Истёк Hold Time.",4);continue;}
-        if(s.hold&&now-s.lastSent>=std::min<int>(bgpKeep,s.hold/3)*SEC)
-            bgpSend(s,bgp::record(bgp::Keepalive));
     }
     bgpChoose();
 }

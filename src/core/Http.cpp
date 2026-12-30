@@ -62,17 +62,28 @@ Text date(Ns time){
     std::ostringstream s;s.imbue(std::locale::classic());
     s<<std::put_time(&utc,"%a, %d %b %Y %H:%M:%S GMT");return s.str();
 }
-bool tagMatch(const Text& raw,const Text& tag){
+enum class Match {Strong,Weak};
+bool tagMatch(const Text& raw,const Text& tag,Match mode){
     if(raw=="*")return true;
-    std::istringstream input(raw);Text value;
-    while(std::getline(input,value,',')){
-        value=trim(value);if(value.rfind("W/",0)==0)value.erase(0,2);
-        if(value==tag)return true;
+    // RFC 9110 §8.8.3. Commas inside the quoted opaque tag are data.
+    // This server generates strong tags. Only If-None-Match accepts W/ equivalents.
+    size_t pos=0;
+    while((pos=raw.find_first_not_of(" \t,",pos))!=Text::npos){
+        const bool weak=raw.compare(pos,2,"W/")==0;
+        if(weak)pos+=2;
+        if(pos==raw.size()||raw[pos]!='"')return false;
+        auto end=raw.find('"',pos+1);
+        if(end==Text::npos)return false;
+        auto next=raw.find_first_not_of(" \t",end+1);
+        if(next!=Text::npos&&raw[next]!=',')return false;
+        if((!weak||mode==Match::Weak)&&raw.compare(pos,end+1-pos,tag)==0)return true;
+        if(next==Text::npos)break;
+        pos=next+1;
     }
     return false;
 }
 int selectRange(const Text& field,size_t size,size_t& begin,size_t& end){
-    if(field.rfind("bytes=",0)!=0||field.find(',')!=Text::npos)return 200;
+    if(lower(field.substr(0,6))!="bytes="||field.find(',')!=Text::npos)return 200;
     auto dash=field.find('-',6);if(dash==Text::npos)return 200;
     auto a=field.substr(6,dash-6),b=field.substr(dash+1);
     if(a.empty()){
@@ -97,7 +108,7 @@ Text request(const Text& host,const Text& path,const Options& opts,bool keep){
     if(host.find(' ')!=Text::npos||path.find(' ')!=Text::npos)return {};
     auto line=Text(opts.head?"HEAD ":"GET ")+path+" HTTP/1.1\r\nHost: "+host+"\r\n";
     if(!opts.validator.empty())line+="If-None-Match: "+opts.validator+"\r\n";
-    if(!opts.head&&!opts.range.empty())line+="Range: bytes="+opts.range+"\r\n";
+    if(!opts.range.empty())line+="Range: bytes="+opts.range+"\r\n";
     line+="Connection: ";line+=keep?"keep-alive":"close";line+="\r\n\r\n";
     return line;
 }
@@ -131,7 +142,11 @@ Text reply(const Text& header,const std::map<Text,Text>& pages,Ns time,bool& kee
             auto& data=it->second;
             auto tag=tagFor(data);
             more="ETag: "+tag+"\r\nCache-Control: no-cache\r\nAccept-Ranges: bytes\r\n";
-            if(tagMatch(fields["if-none-match"],tag)){
+            // RFC 9110 §13.2.2. A stale If-Match prevents a partial reply
+            // from a different revision, even if another condition would yield 304.
+            if(fields.count("if-match")&&!tagMatch(fields["if-match"],tag,Match::Strong)){
+                status="412 Precondition Failed";
+            }else if(tagMatch(fields["if-none-match"],tag,Match::Weak)){
                 status="304 Not Modified";
             }else{
                 size_t start=0,last=0;

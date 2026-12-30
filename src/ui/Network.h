@@ -42,7 +42,7 @@ QString dhcpRouteText(const DhcpRoute::List& routes);
 QString readDhcpRoutes(const QString& text,DhcpServer& pool);
 struct Radio {
     int storey=1;
-    bool unsolicited=true;
+    bool unsolicited=true,mixed24=false;
     bool enabled=false,secure=false,wifi6=true,reflections=true,measured=false,trustDscp=true;
     int streams=1,guardNs=800,mcs=-1,rtsThreshold=2347;
     List hiddenPeers;
@@ -140,6 +140,7 @@ struct Device {
     QString protect(const Map& v);
     QString layerSettings(const Map& v);
     QString configureHost(const Map& values,bool start=true);
+    bool restoreHostOptions(const Map& values);
     QString services(const Map& values);
     QString utility(const Map& values);
     void addModule();

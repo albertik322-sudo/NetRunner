@@ -1,4 +1,7 @@
 // LS Update, explicit and implicit ACKs, scoped flooding and LS age.
+namespace {
+constexpr uint32_t firstSequence=0x80000001u,maxSequence=0x7fffffffu;
+}
 int Ospf6::age(const Advertisement& item)const{
     return int(std::min<Ns>(maxAge,rd16(item.wire.data())+(ip.now()-item.install)/SEC));
 }
@@ -13,7 +16,10 @@ void Ospf6::ack(Peer key,const uint8_t* p,size_t n){
         auto h=p+off;
         auto k=o6::key(lines.at(key.first).cfg.area,key.first,h);
         auto it=peer.pending.find(k);
-        if(it!=peer.pending.end()&&!compare(h,it->second.wire.data()))peer.pending.erase(it);
+        if(it!=peer.pending.end()&&!compare(h,it->second.wire.data())){
+            peer.pending.erase(it);
+            if(k.adv==rid&&rd16(h)==maxAge&&rd32(h+12)==maxSequence)schedule();
+        }
     }
 }
 void Ospf6::flood(Key k,const Bytes& b,Peer from){
@@ -24,7 +30,10 @@ void Ospf6::flood(Key k,const Bytes& b,Peer from){
         bool needed=false;
         for(auto& [key,neighbor]:neighbors){
             if(key.first!=i||from==key||neighbor.state<Exchange)continue;
-            if(neighbor.pending.size()>=limit&&!neighbor.pending.count(k))continue;
+            auto prior=neighbor.pending.find(k);
+            if(prior==neighbor.pending.end()){
+                if(neighbor.pending.size()>=limit)continue;
+            }else if(compare(b.data(),prior->second.wire.data())<0)continue;
             auto dueAt=ip.now()+l.cfg.retry*SEC;
             neighbor.pending[k]={b,dueAt};wake(dueAt);needed=true;
         }
@@ -50,9 +59,22 @@ void Ospf6::originate(Key k,const Bytes& body){
             return;
         }
     }
-    auto& seq=sequences[k];
-    if(seq==0x7fffffffu){flush(k);seq=0;schedule();return;}
-    seq=seq?seq+1:0x80000001u;
+    // RFC 5340 §4.4 retains the signed sequence space of RFC 2328 §12.1.6.
+    // Zero is a valid instance. At the positive limit, flush the last
+    // instance and await every acknowledgment before issuing a new one.
+    auto seq=firstSequence;
+    auto previous=sequences.find(k);
+    if(previous!=sequences.end()){
+        if(previous->second==maxSequence){
+            if(it!=database.end()){flush(k);schedule();return;}
+            for(const auto& [id,peer]:neighbors){
+                if(peer.state==Exchange||peer.state==Loading)return;
+                auto pending=peer.pending.find(k);
+                if(pending!=peer.pending.end()&&rd32(pending->second.wire.data()+12)==maxSequence)return;
+            }
+        }else seq=previous->second+1;
+    }
+    sequences[k]=seq;
     auto wire=lsa(k,seq,body);
     database[k]={wire,ip.now()};wr16(wire.data(),1);flood(k,wire);
     wake(ip.now()+refreshAt*SEC);
@@ -91,8 +113,10 @@ void Ospf6::update(Peer source,const uint8_t* p,size_t n){
             peer.outstanding.erase(k);peer.wanted.erase(wanted);
         }
         auto pending=peer.pending.find(k);
-        if(pending!=peer.pending.end()&&compare(h,pending->second.wire.data())>=0)
+        if(pending!=peer.pending.end()&&compare(h,pending->second.wire.data())>=0){
             peer.pending.erase(pending);
+            if(k.adv==rid&&rd16(h)==maxAge&&rd32(h+12)==maxSequence)schedule();
+        }
         if(newer<0){send(i,4,oneUpdate(instance(current->second)),peer.source);continue;}
         if(reply.size()+20+56>lines.at(i).mtu){
             send(i,5,reply,peer.source);reply.clear();
@@ -106,7 +130,14 @@ void Ospf6::update(Peer source,const uint8_t* p,size_t n){
             auto last=sequences.find(k);
             if(last!=sequences.end()&&int32_t(last->second)>int32_t(rd32(h+12)))continue;
             sequences[k]=rd32(h+12);
-            if(owned.count(k)){database.erase(k);schedule();}
+            if(owned.count(k)){
+                // Preserve the exact retained instance, including its body and
+                // checksum. Rebuild the replacement from local configuration.
+                if(!withdraw&&rd32(h+12)==maxSequence){
+                    Bytes last(h,h+len);wr16(last.data(),maxAge);flood(k,last);
+                }
+                database.erase(k);schedule();
+            }
             else if(!withdraw){Bytes b(h,h+len);wr16(b.data(),maxAge);flood(k,b);}
             continue;
         }

@@ -74,7 +74,7 @@ struct Path {
     std::vector<std::unique_ptr<Link>> cables;
     std::vector<Ipv4Hdr> transit,finalHop;
     std::string log;
-    Path(){
+    explicit Path(Node::Kind target=Node::Kind::Pc):b(target){
         a.eng=b.eng=l.eng=r.eng=&e;
         a.ip=ip("10.0.0.2");a.gateway=ip("10.0.0.1");b.ip=ip("10.0.2.2");b.gateway=ip("10.0.2.1");
         unsigned n=0;
@@ -108,6 +108,105 @@ struct Path {
         auto id=a.nextIdent;EXPECT(hostCommand(a,"ping -n 1 "+args).empty());advance(4*SEC);return a.pings.at(id);
     }
 };
+static void serverOptions(){
+    Path p(Node::Kind::Server);
+    p.a.wireStacks();p.b.wireStacks();
+    auto key=std::string("net.ipv4.tcp_ecn");
+    auto get=[&](){return hostCommand(p.b,"sysctl "+key);};
+    EXPECT(get()==key+" = 2\n");
+    EXPECT(hostCommand(p.a,"sysctl "+key)!=get());
+    EXPECT(hostCommand(p.b,"sysctl -w net.ipv4.ip_default_ttl=36")=="net.ipv4.ip_default_ttl = 36\n");
+    EXPECT(p.b.defaultTtl()==36);
+    for(auto invalid:{"-1","3","2x","","1 1","1;2","1.5"}){
+        hostCommand(p.b,"sysctl -w "+key+"="+invalid);
+        EXPECT(get()==key+" = 2\n");
+    }
+    EXPECT(p.a.tcp.listen(4455));
+    auto first=p.b.tcp.connect(p.b.ip,p.a.ip,4455);p.advance(200*MS);
+    auto peer=p.a.tcp.accept(4455);EXPECT(peer);
+    EXPECT(!p.b.tcp.conns.at(first).ecnOk&&p.b.tcp.conns.at(first).timestamps);
+    EXPECT(hostCommand(p.b,"sysctl -w "+key+"=1")==key+" = 1\n");
+    for(auto knob:{"sack","timestamps","window_scaling"}){
+        auto opt=std::string("net.ipv4.tcp_")+knob;
+        EXPECT(hostCommand(p.b,"sysctl -w "+opt+"=0")==opt+" = 0\n");
+        EXPECT(hostCommand(p.b,"sysctl "+opt)==opt+" = 0\n");
+    }
+    auto second=p.b.tcp.connect(p.b.ip,p.a.ip,4455);
+    // Changing namespace defaults after SYN cannot rewrite negotiated options.
+    hostCommand(p.b,"sysctl -w net.ipv4.tcp_ecn=0");
+    hostCommand(p.b,"sysctl -w net.ipv4.tcp_sack=1");
+    p.advance(200*MS);peer=p.a.tcp.accept(4455);EXPECT(peer);
+    const auto& stream=p.b.tcp.conns.at(second);
+    EXPECT(stream.ecnOk&&!stream.sack&&!stream.timestamps&&!stream.scaled);
+    EXPECT(!p.b.tcp.conns.at(first).ecnOk&&p.b.tcp.conns.at(first).timestamps);
+    EXPECT(p.b.tcp.listen(4480));
+    auto third=p.a.tcp.connect(p.a.ip,p.b.ip,4480);p.advance(200*MS);
+    EXPECT(!p.a.tcp.conns.at(third).ecnOk&&p.a.tcp.conns.at(third).sack);
+    hostCommand(p.b,"sysctl -w net.ipv4.tcp_ecn=2");
+    auto fourth=p.a.tcp.connect(p.a.ip,p.b.ip,4480);p.advance(200*MS);
+    EXPECT(p.a.tcp.conns.at(fourth).ecnOk&&p.a.tcp.conns.at(fourth).sack);
+}
+static void initialTtl(){
+    Path p(Node::Kind::Server);
+    auto serverReply=p.probe("10.0.2.2 -i 3");
+    EXPECT(serverReply.received==1&&p.finalHop.size()==1&&p.finalHop[0].ttl==1);
+    EXPECT(p.log.find("TTL=62")!=std::string::npos); // Fresh 64, two routers in reverse.
+    auto clientDefault=p.probe("10.0.2.2");
+    EXPECT(clientDefault.received==1&&p.finalHop.size()==1&&p.finalHop[0].ttl==126);
+    std::vector<std::pair<int,int>> wire;
+    p.cables.back()->observe=[&](const FrameSight& s){
+        if(s.frame->size()<34||rd16(s.frame->data()+12)!=ETH_IPV4)return;
+        auto h=Ipv4Hdr::parse(s.frame->data()+14,s.frame->size()-14);
+        EXPECT(h);
+        if(h&&h->src==p.b.ip)wire.emplace_back(h->proto,h->ttl);
+    };
+    auto emitted=[&](int proto,int ttl){
+        return std::find(wire.begin(),wire.end(),std::make_pair(proto,ttl))!=wire.end();
+    };
+    p.b.wireStacks();p.a.wireStacks();
+    p.b.ping(p.a.ip,1);
+    auto payload=data(5);
+    p.b.udp.sendTo(p.b.ip,5100,p.a.ip,9000,payload.data(),payload.size());
+    p.a.udp.sendTo(p.a.ip,5200,p.b.ip,9000,payload.data(),payload.size());
+    p.b.tcp.connect(p.b.ip,p.a.ip,8080);
+    p.advance(SEC);
+    EXPECT(emitted(PROTO_ICMP,64)&&emitted(PROTO_UDP,64)&&emitted(PROTO_TCP,64));
+    EXPECT(std::none_of(wire.begin(),wire.end(),[](auto p){return p.second!=64;}));
+    const std::string set="netsh interface ipv4 set global defaultcurhoplimit=";
+    hostCommand(p.b,set+"37");
+    EXPECT(hostCommand(p.b,"netsh interface ipv4 show global").find("37")!=std::string::npos);
+    for(auto invalid:{"0","-1","256","64x","257 1",""})hostCommand(p.b,set+invalid);
+    EXPECT(p.probe("10.0.2.2").received==1&&p.log.find("TTL=35")!=std::string::npos);
+    wire.clear();
+    hostCommand(p.b,"ping -n 1 -i 7 10.0.0.2");p.advance(SEC);
+    EXPECT(emitted(PROTO_ICMP,7));
+    wire.clear();
+    hostCommand(p.b,"ping -n 1 10.0.0.2");p.advance(SEC);
+    EXPECT(emitted(PROTO_ICMP,37));
+    hostCommand(p.b,set+"1");
+    EXPECT(p.probe("10.0.2.2").received==0);
+    hostCommand(p.b,set+"255");
+    EXPECT(p.probe("10.0.2.2").received==1&&p.log.find("TTL=253")!=std::string::npos);
+}
+static void trafficClass(){
+    Path p;
+    std::vector<uint8_t> replies;
+    p.cables.front()->observe=[&](const FrameSight& s){
+        if(s.frame->size()<42||rd16(s.frame->data()+12)!=ETH_IPV4)return;
+        auto h=Ipv4Hdr::parse(s.frame->data()+14,s.frame->size()-14);
+        if(h&&h->dst==p.a.ip&&h->proto==PROTO_ICMP&&s.frame->data()[34]==ICMP_ECHOREPLY)
+            replies.push_back(h->tos);
+    };
+    EXPECT(p.probe("-Q 0xB8 10.0.2.2").received==1);
+    EXPECT(p.finalHop.size()==1&&p.finalHop.front().tos==184);
+    EXPECT(p.probe("-Q 187 10.0.0.1").received==1);
+    EXPECT(p.probe("10.0.2.2").received==1);
+    EXPECT((replies==std::vector<uint8_t>{184,187,0}));
+    auto id=p.a.nextIdent;
+    for(auto invalid:{"256","0x100","-1","0x","-","10z","0xgg"})
+        EXPECT(!hostCommand(p.a,std::string("ping -Q ")+invalid+" 10.0.0.1").empty());
+    EXPECT(p.a.nextIdent==id);
+}
 static void hops(){
     Path p;
     auto job=p.probe("10.0.2.2 -l 1472");
@@ -183,6 +282,109 @@ static void quotedDatagram(){
     }
     int before=count;p.a.ping(p.b.ip,1,700,false,1);p.advance(SEC);
     EXPECT(count==before+1&&last.size()==548);
+}
+static void neighborValidation(){
+    // Use a real wire. An ARP request supplies an address, not proof that
+    // the sender can receive a frame in the opposite direction.
+    for(int mode=0;mode<10;++mode){
+        Engine e;Host pc,server(Node::Kind::Server);
+        pc.eng=server.eng=&e;
+        pc.ip=ip("192.0.2.1");server.ip=ip("192.0.2.2");
+        pc.nic().mac=Mac{{2,2,3,4,0,1}};server.nic().mac=Mac{{2,2,3,4,0,2}};
+        auto cable=connect(&pc.nic(),&server.nic());
+        pc.wireStacks();server.wireStacks();
+        std::vector<Ns> unicast,discovery;
+        cable->observe=[&](const FrameSight& s){
+            auto eth=EthHdr::parse(*s.frame);
+            if(!eth||eth->ethertype!=ETH_ARP||eth->src!=server.nic().mac)return;
+            auto a=ArpPkt::parse(s.frame->data()+14,s.frame->size()-14);
+            if(!a||a->op!=ArpPkt::REQUEST)return;
+            EXPECT(a->spa==server.ip&&a->tpa==ip("192.0.2.1")&&a->tha.isZero());
+            EXPECT(eth->dst.isBroadcast()||eth->dst==pc.nic().mac);
+            (eth->dst.isBroadcast()?discovery:unicast).push_back(s.time);
+        };
+        auto advance=[&](Ns t){EXPECT(e.runUntil(e.now()+t,5000));};
+        auto id=pc.nextIdent;
+        pc.ping(server.ip,1);advance(20*MS);
+        EXPECT(pc.pings.at(id).received==1&&unicast.empty()&&discovery.empty());
+        auto target=pc.ip;
+        auto learn=[&](Mac sender,bool broadcastReply=false){
+            ArpPkt msg;msg.spa=target;msg.sha=sender;msg.tpa=server.ip;
+            msg.op=broadcastReply?ArpPkt::REPLY:ArpPkt::REQUEST;
+            msg.tha=broadcastReply?server.nic().mac:Mac::zero();
+            Bytes data(ArpPkt::LEN);msg.write(data.data());
+            server.onFrame(server.nic(),makeFrame(Mac::broadcast(),sender,ETH_ARP,data));
+        };
+        if(mode==0){
+            EXPECT(hostCommand(server,"ip neigh show").find("DELAY")!=std::string::npos);
+            server.ping(target,3);
+            advance(4950*MS);
+            EXPECT(unicast.empty());
+            advance(100*MS);
+            EXPECT(unicast.size()==1&&unicast.front()>=5*SEC&&unicast.front()<5001*MS);
+            EXPECT(hostCommand(server,"ip neigh").find("REACHABLE")!=std::string::npos);
+            advance(46*SEC);
+            EXPECT(hostCommand(server,"ip neigh").find("STALE")!=std::string::npos&&unicast.size()==1);
+            server.ping(target,1);advance(6*SEC);
+            EXPECT(unicast.size()==2&&discovery.empty());
+        }else if(mode==1){
+            pc.ip={};
+            advance(5800*MS);
+            EXPECT(hostCommand(server,"ip neigh").find("PROBE")!=std::string::npos);
+            advance(3*SEC);
+            EXPECT(unicast.size()==3&&discovery.empty()&&!server.arpCache.count(target));
+            if(unicast.size()==3)EXPECT(unicast[1]-unicast[0]==SEC&&unicast[2]-unicast[1]==SEC);
+            server.ping(target,1);advance(5*MS);
+            EXPECT(discovery.size()==1);
+        }else if(mode==2){
+            server.resetNeighbors();
+            advance(6*SEC);EXPECT(unicast.empty()&&server.arpCache.empty());
+        }else if(mode==3){
+            EXPECT(server.tcp.listen(8080));
+            pc.tcp.connect(pc.ip,server.ip,8080);advance(6*SEC);
+            EXPECT(server.tcp.accept(8080).has_value());
+            EXPECT(unicast.empty()&&hostCommand(server,"ip neigh").find("REACHABLE")!=std::string::npos);
+        }else if(mode==4){
+            // An answer on the second attempt cancels the last attempt.
+            pc.ip={};advance(5500*MS);
+            pc.ip=target;advance(5*SEC);
+            EXPECT(unicast.size()==2&&discovery.empty()&&server.arpCache.count(target));
+        }else if(mode==5){
+            server.arpCache.clear();
+            server.ping(target,1);advance(7*SEC);
+            EXPECT(discovery.size()==1&&unicast.empty()&&server.arpCache.count(target));
+        }else if(mode==6){
+            for(int n=0;n<12;++n){
+                advance(500*MS);
+                learn(pc.nic().mac);
+            }
+            EXPECT(unicast.size()==1&&unicast.front()<5001*MS);
+            EXPECT(hostCommand(server,"ip neigh").find("REACHABLE")!=std::string::npos);
+        }else if(mode==7){
+            // The final ACK belongs to a connection using the old path.
+            // A different mapping learned in the meantime needs its own proof.
+            auto send=server.tcp.output;
+            auto changed=pc.nic().mac;changed.b[5]=77;
+            server.tcp.output=[&,send](Ipv4 dst,Ipv4 src,const Bytes& seg,ecn::Code code,uint8_t dscp){
+                send(dst,src,seg,code,dscp);
+                if(seg[13]&TCP_SYN)learn(changed);
+            };
+            EXPECT(server.tcp.listen(8080));
+            pc.tcp.connect(pc.ip,server.ip,8080);advance(200*MS);
+            EXPECT(server.tcp.accept(8080).has_value());
+            EXPECT(server.arpCache.at(target).mac==changed);
+            EXPECT(hostCommand(server,"ip neigh").find("STALE")!=std::string::npos);
+        }else if(mode==8){
+            advance(124*SEC); // 119 s since the first positive validation.
+            unicast.clear();
+            server.ping(target,1);advance(7*SEC);
+            EXPECT(unicast.empty()&&!server.arpCache.count(target));
+        }else{
+            server.arpCache.clear();
+            learn(pc.nic().mac,true);
+            EXPECT(hostCommand(server,"ip neigh").find("STALE")!=std::string::npos);
+        }
+    }
 }
 static void arpAndTimers(){
     Path p;
@@ -274,6 +476,10 @@ static void echoIdentity(){
     EXPECT(!p.a.pings.at(id).failure.empty()&&p.a.pings.at(id).sentAt.empty());
 }
 int main(){
+    serverOptions();
+    initialTtl();
+    trafficClass();
+    neighborValidation();
     quotedDatagram();
     echoIdentity();
     pathMtu();

@@ -102,7 +102,8 @@ struct VlanInfo {
 // covers VLAN 1 and the other VLANs own independent state and timers.
 struct TreeInstance {
     struct TreePort {
-        bool legacy=false,proposed=false,agreed=false,received=false;
+        bool legacy=false,proposed=false,agreed=false,received=false,ackPending=false;
+        bool classicTransit=false;
         uint64_t proposalRoot=0;
         uint32_t proposalCost=0;
         Ns holdStart=0;
@@ -113,14 +114,19 @@ struct TreeInstance {
     std::map<uint64_t,Ns> retired;
     uint32_t rootPathCost=0;
     Port* rootPort=nullptr;
-    Ns lastTopology=0,changedUntil=0,helloDue=0;
-    bool notify=false,tcnPending=false;
+    Ns lastTopology=0,changedUntil=0,helloDue=0,nextTcn=0;
+    bool notify=false,tcnPending=false,lostForwarding=false;
     std::map<Port*,TreePort> tree;
     std::map<Port*,StpPortState> stpState;
     std::map<Port*,StpBpdu> bestBpdu;
     std::map<Port*,Ns> bpduAge,stateSince;
     explicit TreeInstance(uint16_t vlan=0):vid(vlan){}
     void forget(Port* p){
+        // The cable can already be detached. Preserve the previous logical
+        // port role until root selection decides where to send the TCN.
+        auto it=tree.find(p);
+        if(it!=tree.end()&&it->second.classicTransit&&stpState[p]==StpPortState::Forwarding)
+            lostForwarding=true;
         bestBpdu.erase(p);bpduAge.erase(p);tree.erase(p);stateSince.erase(p);
         stpState[p]=StpPortState::Disabled;
     }
@@ -182,7 +188,10 @@ public:
                 forgetAll(p);
             }
         }
-        macTable.clear();
+        // A carrier event invalidates only destinations behind lost ports.
+        // Spanning-tree events handle the remaining paths in their own VLAN.
+        for(auto it=macTable.begin();it!=macTable.end();)
+            if(!carrier(*it->second.port))it=macTable.erase(it);else ++it;
         recompute();
     }
     uint16_t bridgePriority = 32768;
@@ -365,11 +374,14 @@ public:
                        !macTable.count(macKey(vlan, eth->dst));
         if (!isFlood) {
             auto& e = macTable[macKey(vlan, eth->dst)];
-            if(!carrier(*e.port)||portState(e.port,vlan)!=StpPortState::Forwarding){
-                macTable.erase(macKey(vlan,eth->dst));
-                floodFrame(port,frame,vlan,ethertype,hdrLen);return;
+            const auto state=portState(e.port,vlan);
+            const bool fresh=carrier(*e.port)&&now-e.learnedAt<fdbAgeLimit(vlan,now);
+            if(fresh&&(state==StpPortState::Learning||
+                       (!rapid&&(state==StpPortState::Blocking||state==StpPortState::Listening)))){
+                decision+=" Получатель известен, но STP пока не разрешает пересылку через "+e.port->name+".";
+                return;
             }
-            if (now - e.learnedAt > agingTime) {
+            if (!fresh||state!=StpPortState::Forwarding) {
                 macTable.erase(macKey(vlan, eth->dst));
                 floodFrame(port, frame, vlan, ethertype, hdrLen);
                 return;
@@ -448,10 +460,12 @@ public:
         portCfg[p].dynamic.clear();portCfg[p].mode = PortMode::Access;
         portCfg[p].accessVlan = vlan;
         if (!vlans.count(vlan)) vlanCreate(vlan);
+        moveLearned(logical(p),logical(p));
         if(perVlan&&clockActive)recompute();
     }
     void setTrunk(Port* p) {
         portCfg[p].dynamic.clear();portCfg[p].mode = PortMode::Trunk;
+        moveLearned(logical(p),logical(p));
         if(perVlan&&clockActive)recompute();
     }
 
@@ -461,7 +475,9 @@ public:
             uint16_t vlan = uint16_t(key >> 48);
             Mac m;
             for (int i = 0; i < 6; i++) m.b[i] = uint8_t(key >> (40 - 8 * i));
-            out += std::to_string(vlan) + "     " + m.str() + "   " + e.port->name + "\n";
+            auto group=portCfg.at(e.port).group;
+            auto name=group?"Po"+std::to_string(group):e.port->name;
+            out += std::to_string(vlan) + "     " + m.str() + "   " + name + "\n";
         }
         return out;
     }

@@ -242,6 +242,12 @@ static void adjacent(){
     };
     change("65000:999");EXPECT(!test());
     change("65000:100");EXPECT(!test()&&peer.session.deferred>0);
+    EXPECT(peer.session.vpnLast.size()==1);
+    if(peer.session.vpnLast.size()!=1)return;
+    const auto due=peer.session.vpnLast.begin()->second+peer.interval*SEC;
+    const auto sent=peer.session.updateCount;
+    EXPECT(l.e.runUntil(due-1,200000)&&peer.session.updateCount==sent);
+    EXPECT(l.e.runUntil(due,200000)&&peer.session.updateCount==sent+1);
     l.run(9*SEC);EXPECT(test()&&l.ping(l.a,l.b.ip));
     l.cable(4,false);l.run();EXPECT(!test());
     l.cable(4,true);l.run(16*SEC);EXPECT(test()&&l.ping(l.a,l.b.ip));

@@ -1124,6 +1124,19 @@ int runInteractions(QQuickWindow* w,Bridge* b){
         expect(paths.size()==1&&!flag(paths.value(0).toMap(),"resolved")&&num(peer(),"received")==1,"one address family lost only");
         click("editBgp-10.31.0.1");click("bgpSelf6");click("applyBgpPeer");b->advance(3*SEC);
         expect(flag(b->info(3)["bgp"].toMap()["paths6"].toList().value(0).toMap(),"resolved"),"restored IPv6 family");
+        show("bgpLive");click("editBgpProcess");click("bgpAdvanced");
+        for(auto name:{"fieldKeepalive, с","fieldHold Time, с"}){
+            click(name);key(Qt::Key_A,"",Qt::ControlModifier);type("0");
+        }
+        click("startBgp");settle();
+        auto timers=b->info(3)["bgp"].toMap();
+        expect(num(timers,"keep",-1)==0&&num(timers,"hold",-1)==0,"disable BGP timers");
+        click("editBgpProcess");
+        if(!item("fieldKeepalive, с"))click("bgpAdvanced");
+        for(auto name:{"fieldKeepalive, с","fieldHold Time, с"}){
+            auto field=item(name);
+            expect(field&&field->property("text").toString()=="0","reopen timer without a default");
+        }
         qInfo()<<"bgp checks"<<passed<<"failed"<<failed;return failed?7:0;
     }
     if(QCoreApplication::arguments().contains("--ospf-check")){

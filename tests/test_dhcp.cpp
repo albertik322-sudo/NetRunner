@@ -65,12 +65,144 @@ static void clientTimers(){
         time=client.leaseExpiry;client.tick();EXPECT(client.state==DhcpClient::State::Selecting);
     }
 }
+static void subnetBroadcast(){
+    DhcpServer server;server.serverIp=ip("10.2.0.2");
+    const auto addr=ip("192.0.2.74");
+    auto req=request(1,1,DHCP_DISCOVER);
+    server.mask=Ipv4(maskBits(27));server.prefixLen=27;
+    EXPECT(!server.makeReply(req,DHCP_OFFER,addr).option(28));
+    req.addOpt(55,{1,28,3});
+    EXPECT(server.makeReply(req,DHCP_OFFER,addr).number(28)==ip("192.0.2.95").v);
+    EXPECT(!server.makeReply(req,DHCP_NAK,{}).option(28));
+    req.options.front().second[0]=DHCP_INFORM;req.ciaddr=addr;
+    EXPECT(server.makeReply(req,DHCP_ACK,{}).number(28)==ip("192.0.2.95").v);
+    for(int bits:{31,32}){
+        server.mask=Ipv4(maskBits(bits));server.prefixLen=bits;
+        EXPECT(!server.makeReply(req,DHCP_ACK,{}).option(28));
+    }
+}
 static void configure(Cli& c,const char* text){
     c.mode=Mode::Config;std::istringstream input(text);std::string line;
     while(getline(input,line)){
         auto reply=c.execute(line);
         EXPECT(reply.empty());if(!reply.empty())std::cerr<<line<<" -> "<<reply<<"\n";
     }
+}
+// BusyBox udhcpc / dnsmasq profile, captured on the client's second NIC.
+// The server knows chaddr, but the client cannot answer ARP before DAD.
+static void directDora(){
+    Engine e;Host pc,server(Node::Kind::Server);pc.eng=server.eng=&e;
+    pc.nic().mac=mac(1);pc.ip=ip("10.0.0.1");
+    auto port=pc.addAdapter();port->mac=mac(2);
+    server.nic().mac=mac(3);server.ip=ip("192.0.2.2");server.dhcpServerOn=true;
+    auto& pool=server.dhcpServer;pool.serverIp=server.ip;pool.leaseTime=80*SEC;
+    pool.poolStart=pool.poolEnd=ip("192.0.2.40");pool.mask=Ipv4(maskBits(24));
+    auto cable=connect(port,&server.nic());server.wireStacks();
+    int replies=0,queries=0,serverArp=0,renew=0,rebind=0;
+    cable->observe=[&](const FrameSight& s){
+        auto eth=EthHdr::parse(*s.frame);if(!eth)return;
+        if(eth->ethertype==ETH_ARP&&s.dir&&!pc.adapter(1).ip.v)++serverArp;
+        if(eth->ethertype!=ETH_IPV4)return;
+        auto p=s.frame->data()+14;auto n=s.frame->size()-14;
+        auto h=Ipv4Hdr::parse(p,n);if(!h||h->proto!=PROTO_UDP||n<28)return;
+        auto d=DhcpPkt::parse(p+28,n-28);EXPECT(d);if(!d)return;
+        EXPECT(!d->flags&&d->chaddr==port->mac);
+        EXPECT(h->ttl==(s.dir?server.defaultTtl():pc.defaultTtl()));
+        EXPECT(rd16(p+26)&&!udpChecksum(h->src,h->dst,p+20,h->totalLen-20));
+        if(s.dir){
+            ++replies;
+            EXPECT(eth->dst==port->mac&&h->dst==pool.poolStart);
+            EXPECT(d->yiaddr==h->dst&&h->src==server.ip);
+            EXPECT(d->number(28)==ip("192.0.2.255").v);
+        }else if(!d->ciaddr.v){
+            ++queries;
+            EXPECT(d->asksFor(28));
+            EXPECT(eth->dst.isBroadcast()&&h->dst.isLimitedBroadcast()&&!h->src.v);
+        }else{
+            EXPECT(h->src==pool.poolStart&&d->ciaddr==h->src&&!d->option(54));
+            if(h->dst==server.ip&&eth->dst==server.nic().mac)++renew;
+            if(h->dst.isLimitedBroadcast()&&eth->dst.isBroadcast())++rebind;
+        }
+    };
+    pc.dhcpStart(1);EXPECT(e.runUntil(100*MS,2000));
+    auto& adapter=pc.adapter(1);
+    EXPECT(replies==2&&queries==2&&!serverArp&&server.arpCache.empty());
+    EXPECT(pc.udp.out==2&&server.udp.out==2);
+    EXPECT(!adapter.ip.v&&adapter.dhcpClient.state==DhcpClient::State::Probing);
+    EXPECT(e.runUntil(8*SEC,2000));
+    EXPECT(pc.ip==ip("10.0.0.1")&&adapter.ip==pool.poolStart);
+    auto old=adapter.dhcpClient.leaseExpiry;
+    server.dhcpServerOn=false;EXPECT(e.runUntil(69*SEC,2000));
+    EXPECT(renew==1&&rebind==0&&adapter.dhcpClient.state==DhcpClient::State::Renewing);
+    server.dhcpServerOn=true;EXPECT(e.runUntil(71*SEC,2000));
+    EXPECT(renew==1&&rebind==1&&replies==3);
+    EXPECT(adapter.dhcpClient.leaseExpiry>old&&adapter.dhcpClient.usable());
+}
+static void earlyReplies(){
+    Engine e;Host pc;pc.eng=&e;pc.nic().mac=mac(1);pc.dhcpStart();
+    auto server=ip("192.0.2.2"),addr=ip("192.0.2.40");
+    auto offer=request(1,1,DHCP_OFFER,server);offer.xid=pc.dhcpClient.xid;
+    offer.op=2;offer.yiaddr=addr;
+    UdpStack sender;
+    sender.output=[&](Ipv4 src,Ipv4 dst,const std::vector<uint8_t>& payload){
+        std::vector<uint8_t> data(20+payload.size());
+        Ipv4Hdr h;h.totalLen=uint16_t(data.size());h.src=src;h.dst=dst;h.proto=PROTO_UDP;
+        h.write(data.data());std::copy(payload.begin(),payload.end(),data.begin()+20);
+        pc.onIpv4(data.data(),data.size());
+    };
+    auto deliver=[&](const DhcpPkt& pkt,Ipv4 dst,int sport=67,int dport=68){
+        std::vector<uint8_t> wire;pkt.write(wire);
+        sender.sendTo(server,sport,dst,dport,wire.data(),wire.size());
+    };
+    // The pre-bind exception must not turn the host into a listener on
+    // arbitrary destinations. The DHCP machine still owns xid and chaddr.
+    pc.udp.bind(9010);deliver(offer,addr,67,9010);
+    EXPECT(pc.udp.socks[9010].inbox.empty());
+    deliver(offer,addr,9001);deliver(offer,ip("192.0.2.41"));
+    auto other=offer;other.chaddr=mac(2);deliver(other,addr);
+    other=offer;++other.xid;deliver(other,addr);
+    EXPECT(pc.dhcpClient.state==DhcpClient::State::Selecting&&!pc.ip.v);
+    deliver(offer,addr);
+    EXPECT(pc.dhcpClient.state==DhcpClient::State::Requesting&&!pc.ip.v);
+    offer.options.front().second[0]=DHCP_ACK;offer.addNumber(51,120);
+    deliver(offer,ip("192.0.2.41"));
+    EXPECT(pc.dhcpClient.state==DhcpClient::State::Requesting);
+    deliver(offer,addr);
+    EXPECT(pc.dhcpClient.state==DhcpClient::State::Probing&&!pc.ip.v);
+}
+static void fallbackReplies(bool broadcast){
+    Engine e;Host pc,server(Node::Kind::Server);pc.eng=server.eng=&e;
+    pc.nic().mac=mac(1);server.nic().mac=mac(2);
+    auto link=connect(&pc.nic(),&server.nic());
+    pc.wireStacks();server.wireStacks();server.ip=ip("192.0.2.2");
+    pc.dhcpClient.unicastBeforeBind=!broadcast;
+    server.dhcpServerOn=true;
+    auto& pool=server.dhcpServer;pool.serverIp=server.ip;
+    pool.poolStart=pool.poolEnd=ip("192.0.2.40");pool.mask=Ipv4(maskBits(24));
+    // After an unsuccessful INIT-REBOOT the server must broadcast NAK
+    // even when a client capable of early unicast left the flag clear.
+    pc.dhcpClient.remembered=ip("198.51.100.10");pc.dhcpClient.rememberUntil=10*SEC;
+    int nak=0,fragments=0;
+    link->observe=[&](const FrameSight& s){
+        auto eth=EthHdr::parse(*s.frame);
+        if(!s.dir||!eth||eth->ethertype!=ETH_IPV4)return;
+        auto p=s.frame->data()+14;auto n=s.frame->size()-14;
+        auto h=Ipv4Hdr::parse(p,n);if(!h||h->proto!=PROTO_UDP||n<28)return;
+        if(!ip4::fragmented(*h)){
+            auto d=DhcpPkt::parse(p+28,n-28);
+            EXPECT(d&&d->msgType()==DHCP_NAK);
+            EXPECT(h->dst.isLimitedBroadcast()&&eth->dst.isBroadcast());
+            ++nak;server.ipMtu=140;
+        }else{
+            ++fragments;
+            EXPECT(h->dst==(broadcast?Ipv4(0xffffffff):pool.poolStart));
+            EXPECT(eth->dst==(broadcast?Mac::broadcast():pc.nic().mac));
+        }
+    };
+    pc.dhcpStart(0,true);
+    EXPECT(e.runUntil(8*SEC,2000));
+    EXPECT(nak==1&&fragments>=4&&server.fragmentsSent==uint64_t(fragments));
+    EXPECT(pc.ip==pool.poolStart&&pc.dhcpClient.usable());
 }
 static void conflict(){
     Engine e;SwitchL2 sw;Router router;Cli c;Host pc,printer;
@@ -91,12 +223,18 @@ static void conflict(){
     EXPECT(text.find("lease 0 0 1")!=std::string::npos);
     Router copy;copy.addIface("Gi0/0");Cli restored;setupRouterCli(restored,copy);
     configure(restored,text.c_str());EXPECT(routerConfig(copy)==text);
+    int overheard=0;
+    cables[2]->observe=[&](const FrameSight& s){
+        auto& f=*s.frame;
+        if(f.size()>=42&&rd16(f.data()+12)==ETH_IPV4&&f.data()[23]==PROTO_UDP&&rd16(f.data()+34)==67)++overheard;
+    };
     pc.dhcpStart();EXPECT(e.runUntil(2*SEC,2000));
     EXPECT(pc.dhcpClient.state==DhcpClient::State::Declined&&!pc.ip.v);
     EXPECT(pool.conflicts.count(printer.ip.v)&&pool.leases.empty());
     EXPECT(c.execute("show ip dhcp conflict").find("10.4.0.2")!=std::string::npos);
     EXPECT(e.runUntil(19*SEC,2000));EXPECT(pc.ip==ip("10.4.0.3"));
     EXPECT(pc.dhcpClient.state==DhcpClient::State::Bound);
+    EXPECT(!overheard); // Only the intended client sees the router's OFFER and ACK.
     EXPECT(pool.availableCount(e.now())==251);
     EXPECT(c.execute("show ip dhcp pool").find("251")!=std::string::npos);
     EXPECT(c.execute("show ip dhcp binding").find("BOUND")!=std::string::npos);
@@ -168,7 +306,7 @@ static void retransmissions(){
     EXPECT(!tx.back().flags&&tx.back().ciaddr==server.poolStart&&!tx.back().option(54));
     EXPECT(d.retryAt-time==(d.t2-time)/2);
     time=d.t2;d.tick();EXPECT(d.usable()&&d.state==DhcpClient::State::Rebinding);
-    EXPECT(tx.back().flags==0x8000&&tx.back().ciaddr==server.poolStart&&!tx.back().option(54));
+    EXPECT(!tx.back().flags&&tx.back().ciaddr==server.poolStart&&!tx.back().option(54));
     d.disconnect();d.start(true);EXPECT(d.state==DhcpClient::State::Rebooting);
     EXPECT(tx.back().msgType()==DHCP_REQUEST&&tx.back().number(50)==server.poolStart.v&&!tx.back().option(54));
     auto ret=server.handle(tx.back(),time);EXPECT(ret&&ret->msgType()==DHCP_ACK);
@@ -184,7 +322,7 @@ static void retransmissions(){
 static void validateOptions(){
     std::vector<uint8_t> bytes;
     for(auto option:std::vector<std::pair<int,std::vector<uint8_t>>>{
-        {1,{255,255,255}},{3,{1}},{6,{}},{51,{1,2,3,4,5}},{53,{1}},{54,{}},{61,{1}},{82,{1,2,3}}
+        {1,{255,255,255}},{3,{1}},{6,{}},{28,{1,2,3}},{51,{1,2,3,4,5}},{53,{1}},{54,{}},{61,{1}},{82,{1,2,3}}
     }){
         auto bad=request(1,2,DHCP_DISCOVER);bad.addOpt(uint8_t(option.first),option.second);
         bad.write(bytes);EXPECT(!DhcpPkt::parse(bytes.data(),bytes.size()));
@@ -221,7 +359,11 @@ static void relay(){
         auto d=DhcpPkt::parse(p+28,n-28);EXPECT(d);if(!d)return;
         EXPECT(d->option(61)&&*d->option(61)==d->ethernetId());
         if(access){
-            EXPECT(!d->option(82));if(s.dir)++delivered;
+            EXPECT(!d->option(82));if(s.dir){
+                ++delivered;
+                auto eth=EthHdr::parse(*s.frame);
+                EXPECT(eth&&eth->dst==pc.nic().mac&&h->dst==d->yiaddr);
+            }
         }else if(d->giaddr.v){
             EXPECT(d->giaddr==gateway.ifaces[0].ip&&rd16(p+20)==67&&rd16(p+22)==67);
             EXPECT(d->option(82)&&*d->option(82)==gateway.relayOption(0));
@@ -266,6 +408,7 @@ int main(){
     EXPECT(bytes.size()==321&&bytes.back()==255);
     auto longPacket=DhcpPkt::parse(bytes.data(),bytes.size());
     EXPECT(longPacket&&longPacket->options==packet.options);
-    allocation();clientTimers();retransmissions();validateOptions();conflict();relay();
+    allocation();clientTimers();retransmissions();validateOptions();directDora();conflict();relay();
+    earlyReplies();fallbackReplies(false);fallbackReplies(true);subnetBroadcast();
     std::cout<<checks<<" checks, "<<failures<<" failures\n";return failures!=0;
 }

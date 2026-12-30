@@ -27,12 +27,14 @@ static void clocks(){
     EXPECT(c.timestamp(123456*US)=="2026-01-01T00:00:00.123456Z");
     int64_t afterWrap=4100ll*86400*int64_t(SEC)+32;
     EXPECT(NetworkClock::read(NetworkClock::stamp(afterWrap))==afterWrap);
-    c.observe(10*SEC,100*MS,10*MS,3,2000);
+    c.observe(10*SEC,100*MS,10*MS,3,2000,30*MS);
     EXPECT(c.now(10*SEC)==int64_t(10100*MS)&&c.stratum==4);
-    c.observe(11*SEC,80*MS,200*MS,3,2000);
+    c.observe(11*SEC,80*MS,200*MS,3,2000,90*MS);
+    EXPECT(c.rootDelay==int64_t(40*MS)); // The older, faster peer sample still wins.
     EXPECT(c.jitter==double(80*MS)&&c.offset==int64_t(100*MS));
     EXPECT(c.selected==10*SEC&&c.now(11*SEC)==int64_t(11100*MS));
     c.observe(12*SEC,-1000000,4*MS,2,2000);
+    EXPECT(c.rootDelay==int64_t(4*MS));
     EXPECT(c.selected==12*SEC&&c.stratum==3&&c.offset==-1000000);
     EXPECT(c.now(13*SEC)==int64_t(13100*MS-500*US));
     EXPECT(c.now(15*SEC)==int64_t(15099*MS));
@@ -62,23 +64,91 @@ static void clocks(){
         t.server.udp.output=[&](Ipv4 from,Ipv4 to,const std::vector<uint8_t>& p){
             if(p.size()<56)return;
             ++requests;
-            for(size_t index:{size_t(0),size_t(1),size_t(2),size_t(3)}){
+            for(unsigned index=0;index<7;++index){
                 std::vector<uint8_t> b(p.begin()+8,p.end());
                 if(index==0)b[0]|=0xc0;
                 if(index==1)b[1]=0;
                 if(index==2)b[24]^=1;
                 if(index==3)NetworkClock::put(b.data()+40,0);
-                original(from,to,Router::udpPacket(from,to,123,123,b));
+                if(index==4)wr32(b.data()+4,32u<<16);
+                if(index==5){wr32(b.data()+4,2u<<16);wr32(b.data()+8,15u<<16);}
+                if(index==6)wr32(b.data()+8,0x80000000u);
+                original(from,to,Router::udpPacket(from,to,123,rd16(p.data()+2),b));
             }
             t.engine.schedule(12*MS,[=](){original(from,to,p);});
         };
         t.a.services.configureTime(0,t.server.ip);t.run();
         auto& time=t.a.services.clock;
-        EXPECT(requests==1&&time.rejected==4&&time.accepted==1&&time.stratum==3);
+        EXPECT(requests==1&&time.rejected==7&&time.accepted==1&&time.stratum==3);
         // Only the return path had an extra 12 ms. NTP attributes half to
         // clock offset. The asymmetry is visible instead of auto-corrected.
         EXPECT(std::abs(time.delay-12000000)<200000&&std::abs(time.offset+6000000)<150000);
         t.r.services.configureTime(0,t.a.ip);t.run();
+        EXPECT(t.r.services.clock.stratum==4);
+    }
+}
+static void ntpAssociations(){
+    {
+        Topology t;t.server.services.configureTime(2,{});
+        auto original=t.server.udp.output;std::vector<uint16_t> ports;
+        t.server.udp.output=[&](Ipv4 from,Ipv4 to,const std::vector<uint8_t>& p){
+            if(p.size()==56&&(p[8]&7)==4){
+                ports.push_back(rd16(p.data()+2));
+                // A plausible reply on the service socket must not satisfy
+                // a client request that belongs to a different local port.
+                std::vector<uint8_t> b(p.begin()+8,p.end());
+                b[1]=7;
+                original(from,to,Router::udpPacket(from,to,123,123,b));
+            }
+            original(from,to,p);
+        };
+        t.a.services.configureTime(0,t.server.ip);t.run(133*SEC);
+        const auto& c=t.a.services.clock;
+        EXPECT(c.accepted==3&&c.stratum==3&&c.rejected==3&&!c.missed);
+        EXPECT(ports.size()==3&&ports[0]!=ports[1]&&ports[1]!=ports[2]);
+        for(auto port:ports)EXPECT(port>=ClientPorts::first&&!t.a.udp.socks.count(port));
+        EXPECT(t.a.udp.socks.count(123));
+    }
+    {
+        Topology t;t.server.services.configureTime(2,{});
+        auto tx=t.a.udp.output;uint16_t active=0;
+        t.a.udp.output=[&](Ipv4 from,Ipv4 to,const std::vector<uint8_t>& p){
+            if(p.size()==56&&(p[8]&7)==3){active=rd16(p.data());return;}
+            tx(from,to,p);
+        };
+        t.a.services.configureTime(0,t.server.ip);t.run(SEC);
+        auto first=active;EXPECT(first>=ClientPorts::first&&t.a.udp.socks.count(first));
+        t.a.services.configureTime(0,t.server.ip);t.run(3200*MS);
+        EXPECT(active!=first&&!t.a.udp.socks.count(first)&&t.a.udp.socks.count(active));
+        EXPECT(!t.a.services.clock.missed);
+        t.run(SEC);
+        EXPECT(t.a.services.clock.missed==1&&!t.a.udp.socks.count(active));
+        t.a.services.configureTime(0,t.server.ip);t.run(SEC);
+        EXPECT(t.a.udp.socks.count(active));
+        t.a.services.configureTime(0,{});t.run(5*SEC);
+        EXPECT(!t.a.udp.socks.count(123)&&!t.a.udp.socks.count(active)&&t.a.services.clock.missed==1);
+        t.a.services.configureTime(0,t.server.ip);t.run(SEC);
+        t.a.services.reset();t.run(5*SEC);
+        EXPECT(!t.a.udp.socks.count(active)&&!t.a.services.clock.missed);
+    }
+    {
+        Topology t;t.server.services.configureTime(2,{});
+        auto source=t.server.udp.output;auto relay=t.a.udp.output;
+        uint32_t advertised=0;
+        t.server.udp.output=[&](Ipv4 from,Ipv4 to,const std::vector<uint8_t>& p){
+            std::vector<uint8_t> b(p.begin()+8,p.end());
+            wr32(b.data()+4,4096); // 62.5 ms accumulated upstream, in NTP 16.16.
+            source(from,to,Router::udpPacket(from,to,123,rd16(p.data()+2),b));
+        };
+        t.a.udp.output=[&](Ipv4 from,Ipv4 to,const std::vector<uint8_t>& p){
+            if(p.size()==56&&(p[8]&7)==4)advertised=rd32(p.data()+12);
+            relay(from,to,p);
+        };
+        t.a.services.configureTime(0,t.server.ip);t.run();
+        t.r.services.configureTime(0,t.a.ip);t.run();
+        auto delay=t.a.services.clock.delay;
+        EXPECT(delay>0&&delay<int64_t(MS));
+        EXPECT(std::abs(int64_t(advertised)-4096-int64_t(delay*65536/SEC))<=1);
         EXPECT(t.r.services.clock.stratum==4);
     }
 }
@@ -146,7 +216,15 @@ static void transfers(){
         auto rev=receiver.disk.revision;
         t.run(4100*MS);
         EXPECT(sender.tftpRetries==1&&receiver.disk.revision==rev);
-        EXPECT(!sender.transferCount()&&!receiver.transferCount()&&!t.engine.pending());
+        EXPECT(!sender.transferCount()&&!receiver.transferCount());
+        // The server learned the gateway from an ARP request. Only its
+        // five-second DELAY probe may outlive this completed transfer.
+        auto gateway=t.server.gateway;
+        EXPECT(t.server.arpCache.count(gateway)&&t.server.arpCache.at(gateway).state==ArpEntry::Delay);
+        EXPECT(t.engine.queued()==1&&t.engine.nextTime()>=5*SEC&&t.engine.nextTime()<5*SEC+MS);
+        t.run(2*SEC);
+        EXPECT(t.server.arpCache.count(gateway)&&t.server.arpCache.at(gateway).state==ArpEntry::Reachable);
+        EXPECT(!t.engine.pending()&&sender.tftpRetries==1&&receiver.disk.revision==rev);
     }
     {
         Topology t;t.server.services.serveFiles(true,true);t.server.services.acceptFileOptions=false;
@@ -180,8 +258,123 @@ static void transfers(){
         EXPECT(!t.a.services.transferCount()&&!t.server.services.transferCount());
     }
 }
+static void transferLoss(){
+    // A real tftp-hpa download with one missing ACK 1 or DATA 2. Compare
+    // both recovery sequences and exercise the reverse path in the model.
+    for(bool upload:{false,true})for(bool lostAck:{false,true}){
+        Topology t;t.server.services.serveFiles(true,true);
+        auto& sender=upload?t.a:t.server;auto& receiver=upload?t.server:t.a;
+        const auto text=std::string(511,'A')+"\n"+std::string(510,'Z')+"\r";
+        EXPECT(sender.services.disk.write("notes",text));
+        std::vector<std::string> events;
+        bool lost=false;
+        auto tx=sender.udp.output,rx=receiver.udp.output;
+        sender.udp.output=[&](Ipv4 from,Ipv4 to,const std::vector<uint8_t>& frame){
+            if(rd16(frame.data()+8)==3){
+                auto block=rd16(frame.data()+10);
+                events.push_back("D"+std::to_string(block));
+                if(!lostAck&&!lost&&block==2){lost=true;return;}
+            }
+            tx(from,to,frame);
+        };
+        receiver.udp.output=[&](Ipv4 from,Ipv4 to,const std::vector<uint8_t>& frame){
+            if(rd16(frame.data()+8)==4){
+                auto block=rd16(frame.data()+10);
+                if(block)events.push_back("A"+std::to_string(block));
+                if(lostAck&&!lost&&block==1){lost=true;return;}
+            }
+            rx(from,to,frame);
+        };
+        hostCommand(t.a,std::string("tftp 10.0.1.2 ")+(upload?"put":"get")+" notes mode netascii");
+        t.run(900*MS);
+        EXPECT(lost&&!receiver.services.disk.files.count("notes"));
+        t.run(5*SEC);
+        const std::vector<std::string> ackLoss{"D1","A1","D1","A1","D2","A2","D3","A3"};
+        const std::vector<std::string> dataLoss{"D1","A1","D2","D2","A2","D3","A3"};
+        EXPECT(events==(lostAck?ackLoss:dataLoss));
+        EXPECT(sender.services.tftpRetries==1&&receiver.services.tftpRetries==0);
+        EXPECT(receiver.services.disk.files.count("notes")&&receiver.services.disk.files.at("notes")==text);
+        EXPECT(!sender.services.transferCount()&&!receiver.services.transferCount());
+    }
+}
+static void netasciiTransfers(){
+    // RFC 1350 / RFC 764. The virtual disk stores LF line endings. On the
+    // wire CR LF and CR NUL can each straddle a DATA boundary.
+    for(bool upload:{false,true})for(bool exact:{false,true}){
+        Topology t;t.server.services.serveFiles(true,true);
+        auto& sender=upload?t.a:t.server;auto& receiver=upload?t.server:t.a;
+        std::string text=exact?"1234567\n12345\r":"1234567\nABCDEF\r";
+        std::string wire=exact?"1234567\r\n12345\r":"1234567\r\nABCDEF\r";
+        wire.push_back(0);
+        EXPECT(sender.services.disk.write("notes",text));
+        EXPECT(receiver.services.disk.write("notes","previous"));
+        auto revision=receiver.services.disk.revision;
+        int lost=0,terminal=0;std::string options;
+        auto tx=sender.udp.output,rx=receiver.udp.output;
+        sender.udp.output=[&](Ipv4 from,Ipv4 to,const std::vector<uint8_t>& frame){
+            auto op=rd16(frame.data()+8);
+            if(op==6)options.assign(frame.begin()+10,frame.end());
+            if(op==3){
+                unsigned block=rd16(frame.data()+10);
+                EXPECT(block>=1&&block<=3);
+                if(block>=1&&block<=3)
+                    EXPECT(std::string(frame.begin()+12,frame.end())==wire.substr((block-1)*8,8));
+                if(block==3)++terminal;
+                if(!exact&&block==2&&!lost){++lost;return;}
+            }
+            tx(from,to,frame);
+        };
+        receiver.udp.output=[&](Ipv4 from,Ipv4 to,const std::vector<uint8_t>& frame){
+            auto op=rd16(frame.data()+8);
+            if(op==6)options.assign(frame.begin()+10,frame.end());
+            if(exact&&op==4&&rd16(frame.data()+10)==3&&!lost){++lost;return;}
+            rx(from,to,frame);
+        };
+        auto cmd=std::string("tftp 10.0.1.2 ")+(upload?"put":"get")+" notes mode NetAscii blksize 8 tsize";
+        hostCommand(t.a,cmd);t.run(100*MS);
+        EXPECT(lost==1&&receiver.services.disk.files.at("notes")==(exact?text:"previous"));
+        EXPECT(options.find(std::string("blksize\0008\0",10))!=std::string::npos);
+        if(upload)EXPECT(options.find(std::string("tsize\0",6)+std::to_string(wire.size())+'\0')!=std::string::npos);
+        else EXPECT(options.find("tsize")==std::string::npos);
+        t.run(5*SEC);
+        EXPECT(receiver.services.disk.files.at("notes")==text&&receiver.services.disk.revision==revision+1);
+        EXPECT(terminal==(exact?2:1)&&sender.services.tftpRetries==1);
+        EXPECT(!sender.services.transferCount()&&!receiver.services.transferCount());
+    }
+    for(bool upload:{false,true}){
+        Topology t;t.server.services.serveFiles(true,true);
+        auto& sender=upload?t.a.services:t.server.services;auto& receiver=upload?t.server.services:t.a.services;
+        const std::string full(VirtualFiles::maxSize,'\n');
+        EXPECT(sender.disk.write("text",full));
+        auto cmd=std::string("tftp 10.0.1.2 ")+(upload?"put":"get")+" text mode netascii blksize 1024 windowsize 4 tsize";
+        hostCommand(t.a,cmd);t.run(5*SEC);
+        EXPECT(receiver.disk.files.count("text")&&receiver.disk.files.at("text")==full);
+        EXPECT(sender.tftpBlocks==129&&!sender.transferCount()&&!receiver.transferCount());
+    }
+    {
+        Topology t;t.server.services.serveFiles(true,true);
+        EXPECT(t.a.services.disk.write("notes","x\n"));
+        EXPECT(t.server.services.disk.write("notes","old"));
+        // Announced wire length 3. Shorten it to the local length of 2.
+        // The rejected upload must not overwrite an existing file.
+        auto tx=t.a.udp.output;bool shortened=false;
+        t.a.udp.output=[&](Ipv4 from,Ipv4 to,const std::vector<uint8_t>& frame){
+            if(rd16(frame.data()+8)!=3){tx(from,to,frame);return;}
+            shortened=true;
+            const std::vector<uint8_t> body{0,3,0,1,'x','y'};
+            tx(from,to,Router::udpPacket(from,to,rd16(frame.data()),rd16(frame.data()+2),body));
+        };
+        hostCommand(t.a,"tftp 10.0.1.2 put notes mode netascii tsize");t.run(4*SEC);
+        EXPECT(shortened&&t.server.services.disk.files.at("notes")=="old");
+        EXPECT(!t.a.services.transferCount()&&!t.server.services.transferCount());
+    }
+    Topology t;
+    for(auto opt:{"mode","mode mail","mode netascii mode octet","mode octet mode octet"})
+        EXPECT(hostCommand(t.a,std::string("tftp 10.0.1.2 get notes ")+opt).find("mode octet|netascii")!=std::string::npos);
+    EXPECT(!t.a.services.transferCount());
+}
 int main(){
-    clocks();logging();transfers();
+    clocks();ntpAssociations();logging();transfers();netasciiTransfers();transferLoss();
     for(int64_t t:{-34567891234LL,-234567LL,0LL,1LL,1234567LL,1000000000LL,15153152345123LL})
         EXPECT(NetworkClock::read(NetworkClock::stamp(t))==t);
     {

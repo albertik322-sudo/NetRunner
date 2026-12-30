@@ -230,6 +230,19 @@ if(QCoreApplication::arguments().contains("--air-check")){
         click("savePlan");expect(num(current(2),"channel")!=6&&b->dirty(),"chosen channel applied");b->undo(false);settle(150);
     }
     expect(b->openPreset("26-air"),"reload lab");settle(180);
+    const auto original24=b->snapshot();
+    click("node2");settle(160);click("wifiMode");settle(120);
+    expect(item("radioMixed24")&&!value("radioMixed24","checked").toBool(),"2.4 GHz mixed mode is opt-in");
+    if(item("radioMixed24")){
+        click("radioMixed24");
+        b->advance(SEC);QMetaObject::invokeMethod(b,"changed");settle(220);
+        expect(value("radioMixed24","checked").toBool()&&b->snapshot()==original24,"live radio refresh preserves unapplied option");
+        click("saveWireless");settle(190);
+        expect(flag(current(2),"mixed24")&&!flag(current(4),"mixed24")&&b->dirty(),"mixed mode affects only the selected AP");
+        b->undo(false);settle(180);
+        expect(b->snapshot()==original24&&!flag(current(2),"mixed24"),"undo restores OFDM and original document");
+    }
+    expect(b->openPreset("26-air"),"reset AP pane");settle(180);
     click("node2");settle(150);click("openAir");settle(150);
     expect(item("powerMark4")&&graph->property("receiverId").toInt()==3,"shortcut from access point");
     click("airDouble");click("startMeter");expect(initial==b->snapshot(),"closing a preview cannot write changes");
@@ -247,6 +260,7 @@ if(QCoreApplication::arguments().contains("--air-check")){
     click("Снять выделение");settle(120);click("sampleStep2");settle(120);
     expect(prop("section")=="radio"&&prop("selected").toInt()==2,"jump to left client");
     click("wifiMode");click("radioRts");
+    expect(!item("radioMixed24"),"no 802.11b option on a 5 GHz client");
     expect(value("radioRtsBytes","text")=="512","initial threshold");
     click("saveWireless");settle(120);
     expect(num(current(2),"rtsThreshold")==512&&num(current(2),"aid")>0,"change MAC without a new association");

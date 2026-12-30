@@ -294,7 +294,11 @@ static void updates(){
     EXPECT(session.deferred==500&&session.updateCount==2);
     p.med=72;run(1);p.med=31;run(1);
     EXPECT(session.deferred==501&&session.updateCount==2);
-    run(5);EXPECT(remote.received.size()==500&&!remote.received.count(k)&&remote.received.at(extra).med==42);
+    auto due=session.lastUpdate.at(k)+8*SEC;
+    EXPECT(l.e.runUntil(due-1,100000)&&session.updateCount==2);
+    EXPECT(l.e.runUntil(due,100000)&&session.updateCount==4&&!session.sent.count(k));
+    EXPECT(l.e.runUntil(10*SEC,100000));
+    EXPECT(remote.received.size()==500&&!remote.received.count(k)&&remote.received.at(extra).med==42);
     EXPECT(session.deferred==1&&session.updateCount==4);
     run(3);EXPECT(session.deferred==0&&session.updateCount==5);
     for(const auto& [key,info]:remote.received)EXPECT(info.med==31&&session.sent.at(key).med==31);
@@ -464,6 +468,133 @@ static void remoteBgp(){
     a.staticRoutes.clear();run(2);
     EXPECT(!active()&&p.session.state==bgp::Idle&&!a.lookup(y.ip,rt));
 }
+static void equalProviders(bool sameAs,bool internal=false){
+    Lab l;Router edge,primary,spare;Host a,b;
+    l.router(edge,"10.77.1.1","10.77.2.1");
+    l.router(primary,"10.77.1.2","10.77.99.1");l.router(spare,"10.77.2.2","10.77.99.1");
+    l.pc(a,"10.77.99.2");l.pc(b,"10.77.99.2");
+    l.wire(edge,0,primary,0);l.wire(edge,1,spare,0);
+    l.wire(primary,1,a,0);l.wire(spare,1,b,0);
+    edge.bgpAs=65010;primary.bgpAs=65011;spare.bgpAs=sameAs?65011:65012;
+    if(internal)primary.bgpAs=spare.bgpAs=edge.bgpAs;
+    edge.bgpRouterId=ip("10.77.0.1");primary.bgpRouterId=ip("10.77.0.2");spare.bgpRouterId=ip("10.77.0.3");
+    auto key=*bgp::parsePrefix("10.77.99.0/24");
+    auto low=primary.ifaces[0].ip,high=spare.ifaces[0].ip;
+    primary.bgpNetworks.insert(key);
+    edge.bgpSetPeer(low,primary.bgpAs);primary.bgpSetPeer(edge.ifaces[0].ip,edge.bgpAs);
+    edge.bgpSetPeer(high,spare.bgpAs);spare.bgpSetPeer(edge.ifaces[1].ip,edge.bgpAs);
+    auto via=[&](Ipv4 hop){
+        EXPECT(l.e.runUntil(l.e.now()+4*SEC,100000));
+        Route route;
+        EXPECT(edge.lookup(a.ip,route)&&route.origin=='B'&&route.nextHop==hop);
+        EXPECT(edge.bgpTable.at(key).from==hop);
+    };
+    via(low);
+    auto& lower=edge.bgpPeers.at(low).session;
+    auto& higher=edge.bgpPeers.at(high).session;
+    auto old=lower.connection;
+    spare.bgpNetworks.insert(key);via(low);
+    primary.bgpNetworks.erase(key);via(high);
+    primary.bgpNetworks.insert(key);via(internal?low:high);
+    EXPECT(lower.received.count(key)&&higher.received.count(key));
+    if(!internal)EXPECT(edge.bgpWhy(key,low).find("При равных условиях eBGP")!=std::string::npos);
+    Cli cli;setupRouterCli(cli,edge);
+    config(cli,"router bgp 65010\nbgp bestpath compare-routerid\nend");via(low);
+    EXPECT(edge.bgpWhy(key,high).find("идентификатор")!=std::string::npos);
+    config(cli,"router bgp 65010\nno bgp bestpath compare-routerid\nend");via(low);
+    auto installed=[&](size_t expected){
+        std::set<Ipv4> hops,used;
+        size_t rows=0;
+        for(const auto& route:edge.learned)if(route.origin=='B'&&route.net.v==key.first&&route.mask.v==key.second){
+            ++rows;hops.insert(route.nextHop);
+        }
+        EXPECT(rows==expected&&hops.size()==expected);
+        for(int i=1;i<=64;++i){
+            auto source=Ipv4::bytes(192,0,2,uint8_t(i));Route one,two;
+            EXPECT(edge.lookup(a.ip,one,true,source)&&edge.lookup(a.ip,two,true,source)&&one.nextHop==two.nextHop);
+            used.insert(one.nextHop);
+        }
+        EXPECT(hops==used);
+    };
+    installed(1);
+    config(cli,"router bgp 65010\nmaximum-paths 2\nend");via(low);
+    installed(sameAs&&!internal?2:1);
+    config(cli,"router bgp 65010\nmaximum-paths ibgp 2\nend");via(low);
+    installed(sameAs?2:1);
+    EXPECT((edge.bgpWhy(key,high).find("ECMP")!=std::string::npos)==sameAs);
+    primary.bgpNetworks.erase(key);via(high);installed(1);
+    primary.bgpNetworks.insert(key);via(internal?low:high);installed(sameAs?2:1);
+    edge.bgpPeers.at(high).preference=125;via(high);installed(1);
+    if(internal){
+        edge.bgpPeers.at(high).preference=0;via(low);installed(2);
+        // Distinct peers can announce the same resolved gateway. Equal-length
+        // internal AS paths are also insufficient when the AS sequence differs.
+        auto saved=higher.received.at(key);
+        higher.received.at(key).next=lower.received.at(key).next;
+        edge.bgpChoose();installed(1);
+        higher.received.at(key)=saved;
+        higher.received.at(key).as={65110};lower.received.at(key).as={65111};
+        edge.bgpChoose();installed(1);
+        higher.received.at(key).as={65111};edge.bgpChoose();installed(2);
+        config(cli,"router bgp 65010\nno maximum-paths ibgp\nend");
+        edge.bgpChoose();installed(1);
+        return;
+    }
+    edge.bgpPeers.at(high).preference=0;via(high);
+    spare.bgpPeers.at(edge.ifaces[1].ip).med=25;
+    via(sameAs?low:high);installed(1); // MED is local to the neighboring AS
+    EXPECT(lower.connection==old&&lower.state==bgp::Established);
+}
+static void stableEcmp(bool internal){
+    Lab lab;Router edge,peers[3];Host services[3];
+    edge.eng=&lab.e;edge.bgpAs=65010;edge.bgpRouterId=ip("10.78.0.1");
+    auto prefix=*bgp::parsePrefix("10.78.99.0/24");
+    for(int i=0;i<3;++i)edge.addIface("Gi0/"+std::to_string(i));
+    lab.assign(edge);
+    for(int i=0;i<3;++i){
+        auto net="10.78."+std::to_string(i+1);
+        auto& peer=peers[i];
+        lab.router(peer,net+".2","10.78.99.1");lab.pc(services[i],"10.78.99.2");
+        edge.setIp(i,ip(net+".1"),24);
+        lab.wire(edge,i,peer,0);lab.wire(peer,1,services[i],0);
+        peer.bgpAs=internal?edge.bgpAs:65011;
+        peer.bgpRouterId=Ipv4::bytes(10,78,0,uint8_t(i+2));
+        peer.bgpNetworks.insert(prefix);
+        edge.bgpSetPeer(peer.ifaces[0].ip,peer.bgpAs);peer.bgpSetPeer(edge.ifaces[i].ip,edge.bgpAs);
+    }
+    Cli cli;setupRouterCli(cli,edge);
+    config(cli,internal?"router bgp 65010\nmaximum-paths ibgp 3\nend":"router bgp 65010\nmaximum-paths 3\nend");
+    auto sample=[&](size_t expected){
+        EXPECT(lab.e.runUntil(lab.e.now()+4*SEC,100000));
+        Route local;
+        EXPECT(edge.lookup(services[0].ip,local)&&local.nextHop==edge.bgpTable.at(prefix).next);
+        std::set<Ipv4> used;
+        std::array<Ipv4,256> path{};
+        for(size_t i=0;i<path.size();++i){
+            auto source=Ipv4::bytes(192,168,0,uint8_t(i));Route entry;
+            EXPECT(edge.lookup(services[0].ip,entry,true,source)&&entry.origin=='B');
+            path[i]=entry.nextHop;used.insert(entry.nextHop);
+        }
+        EXPECT(used.size()==expected);
+        return path;
+    };
+    const auto before=sample(3);
+    auto removed=edge.bgpTable.at(prefix).next;
+    const int failed=edge.direct(removed);
+    EXPECT(failed>=0&&failed<3);
+    if(failed<0||failed>=3)return;
+    auto& changing=peers[failed].bgpNetworks;
+    changing.erase(prefix);
+    const auto down=sample(2);
+    auto retained=edge.bgpTable.at(prefix).next;
+    changing.insert(prefix);
+    const auto after=sample(3);
+    EXPECT(edge.bgpTable.at(prefix).next==(internal?removed:retained));
+    for(size_t i=0;i<before.size();++i){
+        EXPECT(down[i]!=removed&&(before[i]==removed||down[i]==before[i]));
+        EXPECT(after[i]==before[i]);
+    }
+}
 static void commands(){
     Lab lab;Router first,restored;
     lab.router(first,"10.0.0.1","10.0.1.1");lab.router(restored,"0.0.0.0","0.0.0.0");
@@ -471,7 +602,16 @@ static void commands(){
     config(a,"router bgp 4200000013\nbgp router-id 10.77.0.1\ntimers bgp 4 12\nneighbor 10.0.1.2 remote-as 65100\nneighbor 10.0.1.2 next-hop-self\nneighbor 10.0.1.2 local-preference 110\nneighbor 10.0.1.2 med 11\nnetwork 10.0.0.0 mask 255.255.255.0\nend");
     config(a,"ip prefix-list LAN seq 7 permit 10.0.0.0/8 ge 12 le 24\nip prefix-list LAN seq 9 deny 0.0.0.0/0 le 32\nrouter bgp 4200000013\nbgp cluster-id 10.20.0.1\nneighbor 10.0.1.2 prefix-list LAN out\nneighbor 10.0.1.2 set-community no-export\nneighbor 10.0.1.2 maximum-prefix 19\nneighbor 10.0.0.2 remote-as 4200000013\nneighbor 10.0.0.2 route-reflector-client\nneighbor 10.0.0.2 update-source Gi0/0\nneighbor 10.0.1.2 advertisement-interval 30\nend");
     config(a,"router bgp 4200000013\nbgp ebgp-requires-policy\nneighbor 10.0.1.2 ebgp-multihop\nneighbor 10.0.1.2 transport connection-mode passive\nneighbor 10.0.1.2 update-source Gi0/0\nneighbor 10.0.1.9 remote-as 64512\nneighbor 10.0.1.9 ttl-security hops 4\nend");
+    config(a,"router bgp 4200000013\nbgp bestpath compare-routerid\nmaximum-paths 2\nmaximum-paths ibgp 3\nend");
     auto text=routerConfig(first);config(b,text);
+    EXPECT(restored.bgpCompareRouterId);
+    EXPECT(restored.bgpEbgpPaths==2&&restored.bgpIbgpPaths==3);
+    config(b,"router rip\nmaximum-paths 6\nexit\nrouter ospf 2\nmaximum-paths 5\nexit\nrouter eigrp 99\nmaximum-paths 8\nend");
+    EXPECT(restored.ospfPaths==5&&restored.ripPolicy.paths==6&&restored.eigrpPaths==8);
+    EXPECT(restored.bgpEbgpPaths==2&&restored.bgpIbgpPaths==3);
+    config(b,"router rip\nno maximum-paths\nexit\nrouter ospf 2\nno maximum-paths\nexit\nrouter eigrp 99\nno maximum-paths\nend");
+    EXPECT(restored.ospfPaths==4&&restored.ripPolicy.paths==4&&restored.eigrpPaths==4);
+    config(b,"no router rip\nno router ospf 2\nno router eigrp 99\nend");
     EXPECT(restored.bgpRequirePolicy&&restored.bgpPeers.at(ip("10.0.1.2")).multihop==255);
     EXPECT(restored.bgpPeers.at(ip("10.0.1.9")).gtsm==4&&restored.bgpPeers.at(ip("10.0.1.2")).passive);
     EXPECT(restored.bgpFilters.at("LAN").size()==2&&restored.bgpCluster()==ip("10.20.0.1"));
@@ -487,12 +627,73 @@ static void commands(){
     EXPECT(b.execute("neighbor 10.0.1.1 remote-as 1234")[0]=='%');
     EXPECT(b.execute("neighbor 10.0.1.2 remote-as 4294967296")[0]=='%');
     EXPECT(b.execute("timers bgp 20 9")[0]=='%');
+    for(auto line:{"timers bgp 0 3","timers bgp 1 0","timers bgp 1 2","timers bgp -1 0"})
+        EXPECT(b.execute(line).find('%')==0);
+    config(b,"timers bgp 0 0");
+    EXPECT(restored.bgpKeep==0&&restored.bgpHold==0);
+    EXPECT(routerConfig(restored).find("timers bgp 0 0")!=std::string::npos);
+    config(b,"no timers bgp 0 0");
+    EXPECT(restored.bgpKeep==30&&restored.bgpHold==90);
+    for(auto line:{"maximum-paths ibgp 0","maximum-paths 17","maximum-paths ibgp","maximum-paths"})
+        EXPECT(b.execute(line).find('%')==0);
+    EXPECT(restored.bgpEbgpPaths==2&&restored.bgpIbgpPaths==3);
+    config(b,"no maximum-paths");
+    EXPECT(restored.bgpEbgpPaths==1&&restored.bgpIbgpPaths==3);
     for(auto line:{"neighbor 10.0.1.2 ttl-security hops 2","neighbor 10.0.1.2 ebgp-multihop 256","neighbor 10.0.0.2 ebgp-multihop 2","neighbor 10.0.1.9 ttl-security hops 0"})
         EXPECT(b.execute(line).find('%')==0);
     config(b,"no neighbor 10.0.1.2\nno network 10.0.0.0 mask 255.255.255.0\nexit\nno router bgp 4200000013");
-    EXPECT(!restored.bgpAs&&restored.bgpPeers.empty()&&restored.bgpNetworks.empty());
+    EXPECT(!restored.bgpAs&&restored.bgpPeers.empty()&&restored.bgpNetworks.empty()&&!restored.bgpCompareRouterId);
+    EXPECT(restored.bgpEbgpPaths==1&&restored.bgpIbgpPaths==1);
+}
+static void sessionClock(Ns phase,bool idle=false){
+    Lab lab;Host h;Router a,b;
+    lab.router(a,"10.0.0.1","10.0.1.1");lab.router(b,"10.0.1.2","10.0.2.1");
+    lab.pc(h,"10.0.2.5","10.0.2.1");
+    lab.wire(a,1,b,0);lab.wire(b,1,h,0);
+    const auto left=a.ifaces[1].ip,right=b.ifaces[0].ip;
+    a.bgpAs=65001;b.bgpAs=65002;
+    a.bgpKeep=4;a.bgpHold=12;b.bgpKeep=2;b.bgpHold=6;
+    if(idle)b.bgpKeep=b.bgpHold=0;
+    a.bgpSetPeer(right,b.bgpAs);b.bgpSetPeer(left,a.bgpAs);
+    auto run=[&](Ns when){EXPECT(when>lab.e.now()&&lab.e.runUntil(when,10000));};
+    auto& s=a.bgpPeers.at(right).session;
+    auto& t=b.bgpPeers.at(left).session;
+    auto key=*bgp::parsePrefix("10.0.2.0/24");
+    run(phase);
+    EXPECT(s.state==bgp::Established&&t.state==bgp::Established);
+    EXPECT(s.hold==(idle?0:6)&&s.hold==t.hold);
+    b.bgpNetworks.insert(key);b.bgpChanged();run(phase+25*MS);
+    EXPECT(s.lastRead>phase&&t.lastSent>phase&&a.bgpTable.count(key));
+    if(idle){
+        auto sent=s.out,received=s.in;
+        run(phase+18*SEC);
+        EXPECT(s.state==bgp::Established&&s.in==received&&s.out==sent);
+        b.bgpNetworks.clear();b.bgpChanged();run(phase+19*SEC);
+        EXPECT(!a.bgpTable.count(key)&&s.state==bgp::Established);
+        return;
+    }
+    // A real UPDATE arrived between the one-second housekeeping ticks.
+    // Keep carrier up and silently lose traffic in both directions.
+    lab.cables[0]->profile.berExponent=1;
+    const auto expires=s.lastRead+6*SEC;
+    const auto heartbeat=t.lastSent+2*SEC;
+    auto before=t.out;
+    run(heartbeat-1);EXPECT(t.out==before);
+    run(heartbeat);EXPECT(t.out==before+1&&t.lastSent==heartbeat);
+    run(expires-1);EXPECT(s.state==bgp::Established&&a.bgpTable.count(key));
+    run(expires);EXPECT(s.state==bgp::Active&&!s.connection&&s.reason.find("Hold Time")!=std::string::npos);
+    run(expires+2*MS);EXPECT(!a.bgpTable.count(key));
+    // Deleting and recreating a peer must invalidate its old deadlines.
+    lab.cables[0]->profile.berExponent=0;
+    a.bgpSetPeer(right,0);b.bgpSetPeer(left,0);
+    a.bgpSetPeer(right,b.bgpAs);b.bgpSetPeer(left,a.bgpAs);
+    run(expires+12*SEC);
+    EXPECT(a.bgpPeers.at(right).session.state==bgp::Established&&a.bgpTable.count(key));
 }
 int main(){
+    sessionClock(239*MS);sessionClock(757*MS);sessionClock(539*MS,true);
+    equalProviders(false);equalProviders(true);equalProviders(true,true);
+    stableEcmp(false);stableEcmp(true);
     codec();codecPolicy();commands();collisions();remoteBgp();reflect(true);reflect(false);
     session(false);session(true);updates();sharedNext();routedSources();optionalAttributes();
     std::cout<<"BGP checks "<<checks<<" failed "<<failures<<"\n";

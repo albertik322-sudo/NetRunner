@@ -17,6 +17,7 @@ Map Radio::data(bool detail)const{
         {"streams",streams},{"guardNs",guardNs},{"wifi6",wifi6},{"auth",security()},{"reflections",reflections}};
     if(storey!=1||detail)config["storey"]=storey;
     if(band==60&&(!unsolicited||detail))config["unsolicited"]=unsolicited;
+    if(band==24&&(mixed24||detail))config["mixed24"]=mixed24;
     if(measured)config["measured"]=true;
     if(!trustDscp)config["trustDscp"]=false;
     if(rtsThreshold!=2347)config["rtsThreshold"]=rtsThreshold;
@@ -61,6 +62,8 @@ QString Radio::set(const Map& config,bool accessPoint){
     if(level<1||level>rf::topStorey)return "Укажите этаж от 1 до 16.";
     if(config.contains("unsolicited")&&config.value("unsolicited").typeId()!=QMetaType::Bool)
         return "Проверьте настройку объявлений точки доступа.";
+    if(config.contains("mixed24")&&config.value("mixed24").typeId()!=QMetaType::Bool)
+        return "Проверьте режим совместимости Wi-Fi на 2,4 ГГц.";
     int freq=num(config,"band",accessPoint?24:0);
     int bandwidth=num(config,"width",20),busy=num(config,"load",10);
     int ch=num(config,"channel",freq==60?5:freq==50?36:6),limit=num(config,"radius",300);
@@ -105,9 +108,14 @@ QString Radio::set(const Map& config,bool accessPoint){
     reflections=config.value("reflections",true).toBool();
     measured=accessPoint&&flag(config,"measured");
     trustDscp=!accessPoint||config.value("trustDscp",true).toBool();rtsThreshold=rts;
+    const bool wasAdvertising=band==60&&unsolicited;
     ssid=network;secure=lock;key=lock?pass:QString();channel=ch;band=freq;width=bandwidth;
     power=tx;load=busy;enabled=on;storey=level;
     unsolicited=!accessPoint||band!=60||config.value("unsolicited",true).toBool();
+    // Reschedule on the new 20/100 TU grid. Otherwise the old slot can
+    // emit an unsolicited response after the user has switched it off.
+    if(accessPoint&&wasAdvertising!=(band==60&&unsolicited))nextBeacon=0;
+    mixed24=accessPoint&&band==24&&flag(config,"mixed24");
     radius=accessPoint?int(std::lround(site(0,0,0).radius())):300;
     if(accessPoint)state=enabled?"Точка доступа":"Радио выключено";
     ++generation;return {};

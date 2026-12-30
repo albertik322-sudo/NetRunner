@@ -292,7 +292,8 @@ public:
         // specific route (in particular the upstream default).
         if(found)for(auto& block:ospfDiscard)
             if(block.second>best.mask.v&&(dst.v&block.second)==block.first)return false;
-        if(found&&source.v&&((best.origin=='O'&&ospfPaths>1)||best.origin=='D'||(best.origin=='R'&&ripPolicy.paths>1))){
+        if(found&&source.v&&((best.origin=='O'&&ospfPaths>1)||best.origin=='D'||(best.origin=='R'&&ripPolicy.paths>1)||
+                             (best.origin=='B'&&bgpPathLimit(best.distance==200)>1))){
             // The same source/destination pair, including all fragments,
             // follows one next hop. The variance multiplier changes path
             // eligibility. Integer traffic shares determine bucket widths.
@@ -303,7 +304,22 @@ public:
                 rt.distance==best.distance&&(rt.metric==best.metric||varied)&&direct(rt.nextHop)>=0&&count<paths.size()){
                 paths[count++]=&rt;maximum=std::max(maximum,rt.metric);
             }
-            if(count>1){
+            if(count>1&&best.origin=='B'){
+                // Highest random weight (RFC 2991 §4). Score each actual
+                // gateway so replacing the best BGP path cannot reshuffle
+                // unrelated flows. All fragments use the same address pair.
+                const auto flow=phy::mix((uint64_t(source.v)<<32)|dst.v);
+                auto score=[flow](Ipv4 hop){return phy::mix(flow^hop.v);};
+                auto selected=paths[0];
+                auto highest=score(selected->nextHop);
+                for(unsigned i=1;i<count;++i){
+                    auto value=score(paths[i]->nextHop);
+                    if(value>highest||(value==highest&&paths[i]->nextHop<selected->nextHop)){
+                        selected=paths[i];highest=value;
+                    }
+                }
+                best=*selected;
+            }else if(count>1){
                 uint32_t key=source.v*0x9e3779b1u+dst.v;
                 key^=key>>16;key*=0x85ebca6bu;key^=key>>13;
                 auto share=[&](unsigned i){return varied?unsigned(maximum/std::max(1,paths[i]->metric)):1u;};
@@ -502,7 +518,7 @@ public:
                 reply[0] = ICMP_ECHOREPLY;
                 wr16(reply.data() + 2, 0);
                 wr16(reply.data() + 2, ipChecksum(reply.data(), reply.size()));
-                ipSendLocal(h->src, PROTO_ICMP, reply,h->dst);
+                ipSendLocal(h->src,PROTO_ICMP,reply,h->dst,255,false,false,ecn::get(h->tos),h->tos>>2);
             }
             return;
         }

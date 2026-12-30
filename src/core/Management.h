@@ -55,7 +55,7 @@ public:
         if(!eth||eth->src!=host.nic().mac)return;
         if(!eth->dst.isMulticast()){
             auto it=fabric.macTable.find(fabric.macKey(vlan,eth->dst));
-            if(it!=fabric.macTable.end()&&clock.now()-it->second.learnedAt<fabric.agingTime&&fabric.carrier(*it->second.port)){
+            if(it!=fabric.macTable.end()&&clock.now()-it->second.learnedAt<fabric.fdbAgeLimit(vlan,clock.now())&&fabric.carrier(*it->second.port)){
                 fabric.forwardOut(it->second.port,in,data,vlan,eth->ethertype,EthHdr::LEN);
                 return;
             }

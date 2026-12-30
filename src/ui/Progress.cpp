@@ -33,7 +33,8 @@ static bool originalArpTask(Map task){
 }
 Map Bridge::lesson()const{
     const auto& original=net_->lesson;
-    if(original.contains("edition")&&num(original,"code")!=6&&num(original,"code")!=39&&num(original,"code")!=40)return original;
+    const int code=num(original,"code");
+    if(original.contains("edition")&&code!=6&&code!=11&&code!=39&&code!=40)return original;
     const int id=knownLesson(original);
     if(!id)return original;
     auto revised=library().at(id).toMap()["doc"].toMap()["lesson"].toMap();
@@ -49,11 +50,15 @@ int Bridge::knownLesson(const Map& task)const{
     if(id>=list.size())return 0;
     const auto item=list.at(id).toMap();
     auto actual=task;actual.remove("used");actual.remove("inspected");
+    const auto expected=item.value("doc").toMap().value("lesson").toMap();
+    // The original OSPF paragraph shipped both before and after the edition field.
+    // Match the entire assignment below so a teacher's changes stay separate.
+    if(id==11&&str(actual,"theory")=="Область 0 объединяет соседей. Обмен LSA описывает связи, затем каждый роутер рассчитывает кратчайшие пути.")
+        actual["theory"]=expected.value("theory");
     if(!actual.contains("edition")){
         const auto hash=QCryptographicHash::hash(studyJson(actual),QCryptographicHash::Sha256).toHex();
         return hash==item.value("previous").toByteArray()||originalArpTask(actual)?id:0;
     }
-    const auto expected=item.value("doc").toMap().value("lesson").toMap();
     auto bytes=studyJson(actual);
     if(bytes==studyJson(expected))return id;
     auto prior=item.value("prior").toByteArray();

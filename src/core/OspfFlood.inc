@@ -10,7 +10,10 @@ void Router::ospfAck(NeighborKey key,const uint8_t* p,size_t len){
     auto area=ospfPorts.at(key.first).area;
     for(size_t pos=0;pos<len;pos+=20){
         auto h=p+pos;auto it=nb.pending.find(lsaKey(area,h));
-        if(it!=nb.pending.end()&&!compare(h,it->second.raw.data()))nb.pending.erase(it);
+        if(it!=nb.pending.end()&&!compare(h,it->second.raw.data())){
+            nb.pending.erase(it);
+            if(rd16(h)==maxAge&&rd32(h+12)==maxSequence&&rd32(h+8)==rid())ospfSchedule();
+        }
     }
 }
 void Router::ospfFlood(uint32_t area,const Bytes& raw,NeighborKey from){
@@ -25,12 +28,28 @@ void Router::ospfFlood(uint32_t area,const Bytes& raw,NeighborKey from){
         for(auto& [key,nb]:neighbors){
             if(key.first!=i||key==from||nb.state<State::Exchange)continue;
             // On a shared network the other DROthers are only 2-Way.
-            if(nb.pending.size()>=maxLsas&&!nb.pending.count(k))continue;
+            auto prior=nb.pending.find(k);
+            if(prior==nb.pending.end()){
+                if(nb.pending.size()>=maxLsas)continue;
+            }else if(compare(raw.data(),prior->second.raw.data())<0)continue;
             nb.pending[k]={raw,eng->now()+ifaces[i].retransmit*SEC};
             send=true;
         }
         if(send)ospfSend(i,4,packet);
     }
+}
+void Router::ospfRollover(LsaKey key,Bytes last){
+    // RFC 2328 §§12.1.6, 14.1. Flood the exact final instance at MaxAge.
+    // The part held for retransmission includes its original checksum.
+    auto identity=sequenceKey(key);
+    ospfSequences[identity]=maxSequence;
+    wr16(last.data(),maxAge);
+    for(auto it=database.begin();it!=database.end();){
+        if(sequenceKey(it->first)!=identity){++it;continue;}
+        ospfFlood(std::get<0>(it->first),last);
+        it=database.erase(it);
+    }
+    ospfSchedule();
 }
 void Router::ospfOriginate(uint32_t area,int type,uint32_t id,Bytes b,bool force){
     if(b.size()<24||b.size()>bodyLimit-4)return;
@@ -58,9 +77,26 @@ void Router::ospfOriginate(uint32_t area,int type,uint32_t id,Bytes b,bool force
             return;
         }
     }
+    // Each LSA advances independently, including after a temporary withdrawal.
+    // Unsigned addition covers the legitimate signed transition -1 -> 0.
+    auto identity=sequenceKey(k);
+    auto previous=ospfSequences.find(identity);
+    auto seq=firstSequence;
+    if(previous!=ospfSequences.end()){
+        if(previous->second==maxSequence){
+            if(it!=database.end()){ospfRollover(k,it->second.raw);return;}
+            for(const auto& [neighbor,nb]:neighbors){
+                if(nb.state==State::Exchange||nb.state==State::Loading)return;
+                auto pending=k;
+                if(type==5)std::get<0>(pending)=ospfPorts.at(neighbor.first).area;
+                auto sent=nb.pending.find(pending);
+                if(sent!=nb.pending.end()&&rd32(sent->second.raw.data()+12)==maxSequence)return;
+            }
+        }else seq=previous->second+1;
+    }
+    ospfSequences[identity]=seq;++ospfStats.originated;
     wr16(b.data(),0);wr32(b.data()+4,id);wr32(b.data()+8,rid());
-    if(lsaSequence==0x7fffffffu)lsaSequence=0x80000000u;
-    wr32(b.data()+12,++lsaSequence);wr16(b.data()+18,uint16_t(b.size()));checksum(b);
+    wr32(b.data()+12,seq);wr16(b.data()+18,uint16_t(b.size()));checksum(b);
     database[k]={b,eng->now()};wr16(b.data(),1);ospfFlood(area,b);
 }
 void Router::ospfShareExternal(const LsaKey& key){
@@ -87,6 +123,15 @@ void Router::ospfWithdraw(){
     std::vector<Key> expired;
     for(auto& [k,l]:database)if(std::get<2>(k)==rid()&&!ospfOwned.count(k))expired.push_back(k);
     for(auto& k:expired)ospfFlush(k);
+    // Bound the history if many distinct prefixes have been redistributed.
+    if(ospfSequences.size()>maxLsas){
+        std::set<Key> active;
+        for(const auto& k:ospfOwned)active.insert(sequenceKey(k));
+        for(auto it=ospfSequences.begin();it!=ospfSequences.end()&&ospfSequences.size()>maxLsas;){
+            if(!active.count(it->first))it=ospfSequences.erase(it);
+            else ++it;
+        }
+    }
 }
 void Router::ospfReceiveUpdate(NeighborKey key,const uint8_t* p,size_t len){
     auto& nb=neighbors.at(key);
@@ -114,16 +159,22 @@ void Router::ospfReceiveUpdate(NeighborKey key,const uint8_t* p,size_t len){
            eng->now()<it->second.seen+ospf_wire::minArrival*SEC)continue;
         if(req!=nb.requests.end())nb.requests.erase(req);
         auto pending=nb.pending.find(k);
-        if(pending!=nb.pending.end()&&compare(h,pending->second.raw.data())>=0)nb.pending.erase(pending);
+        if(pending!=nb.pending.end()&&compare(h,pending->second.raw.data())>=0){
+            nb.pending.erase(pending);
+            if(rd16(h)==maxAge&&rd32(h+12)==maxSequence&&rd32(h+8)==rid())ospfSchedule();
+        }
         if(order<0){ospfSendLsa(key,ospfInstance(it->second));continue;}
         ack.insert(ack.end(),h,h+20);
         if(!order)continue;
         Bytes b(h,h+size);
-        if(rd32(h+8)==rid()){
+        const bool localNetwork=h[3]==2&&std::any_of(ospfPorts.begin(),ospfPorts.end(),
+            [h](const auto& entry){return entry.second.address.v==rd32(h+4);});
+        if(rd32(h+8)==rid()||localNetwork){
             // A neighbour retained a previous instance across our restart.
             // Reassert only LSAs that are still justified by our configuration.
-            if((rd32(h+12)^0x80000000u)>(lsaSequence^0x80000000u))lsaSequence=rd32(h+12);
             if(it!=database.end()&&ospfOwned.count(k)){
+                if(rd32(h+12)==maxSequence){ospfRollover(k,b);continue;}
+                ospfSequences[sequenceKey(k)]=rd32(h+12);
                 ospfOriginate(area,h[3],rd32(h+4),it->second.raw,true);
                 if(h[3]==5)ospfShareExternal(k);
             }

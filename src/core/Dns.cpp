@@ -3,6 +3,7 @@
 #include "Ip6Packet.h"
 #include "Udp.h"
 #include <algorithm>
+#include <charconv>
 #include <limits>
 #include <set>
 #include <sstream>
@@ -11,7 +12,7 @@ namespace net {
 namespace {
 constexpr std::pair<uint16_t,const char*> types[]={
     {RT_A,"A"},{RT_AAAA,"AAAA"},{RT_CNAME,"CNAME"},{RT_PTR,"PTR"},{RT_NS,"NS"},
-    {RT_SOA,"SOA"},{RT_MX,"MX"},{RT_TXT,"TXT"},{RT_OPT,"OPT"},{RT_ANY,"ANY"}
+    {RT_SOA,"SOA"},{RT_MX,"MX"},{RT_TXT,"TXT"},{RT_SRV,"SRV"},{RT_OPT,"OPT"},{RT_ANY,"ANY"}
 };
 void add16(DnsBytes& b,uint16_t n){auto size=b.size();b.resize(size+2);wr16(b.data()+size,n);}
 void add32(DnsBytes& b,uint32_t n){auto size=b.size();b.resize(size+4);wr32(b.data()+size,n);}
@@ -21,6 +22,10 @@ bool domainOf(const std::string& child,const std::string& origin){
         child.compare(child.size()-origin.size(),origin.size(),origin)==0);
 }
 std::string cacheKey(const std::string& name,uint16_t type){return name+"|"+std::to_string(type);}
+bool cacheableAliases(const std::vector<DnsMsg::Record>& chain){
+    return !chain.empty()&&std::all_of(chain.begin(),chain.end(),
+        [](const auto& rr){return rr.type==RT_CNAME&&rr.ttl!=0;});
+}
 }
 std::string dnsType(uint16_t type){
     for(auto& [id,s]:types)if(id==type)return s;
@@ -83,6 +88,39 @@ std::optional<std::string> dnsReadName(const uint8_t* pkt,size_t len,size_t& pos
     return {};
 }
 namespace {
+// RFC 2782. A target in SRV RDATA is a complete, uncompressed DNS name.
+// Check the boundaries independently of labels elsewhere in the message.
+std::optional<std::string> srvTarget(const uint8_t* data,size_t size){
+    if(size<7)return {};
+    for(size_t p=6;p<size;){
+        auto n=data[p++];
+        if(n>63||p+n>size)return {};
+        if(!n){
+            if(p!=size)return {};
+            size_t pos=6;
+            return dnsReadName(data,size,pos);
+        }
+        p+=n;
+    }
+    return {};
+}
+std::optional<std::string> writeSrv(DnsBytes& bytes,const std::string& value){
+    std::istringstream input(value);
+    std::string word;
+    for(int i=0;i<3;++i){
+        if(!(input>>word))return {};
+        uint16_t number=0;
+        auto end=word.data()+word.size();
+        auto result=std::from_chars(word.data(),end,number);
+        if(result.ec!=std::errc{}||result.ptr!=end)return {};
+        add16(bytes,number);
+    }
+    std::string target;
+    if(!(input>>target)||input>>word||(target!="."&&!dnsValid(target)))return {};
+    target=dnsCanonical(target);
+    if(!dnsWriteName(bytes,target))return {};
+    return target;
+}
 struct NameWriter {
     DnsBytes& out;
     std::map<std::string,uint16_t> positions;
@@ -106,6 +144,7 @@ struct NameWriter {
         add16(out,r.type);add16(out,r.rclass);add32(out,r.ttl);
         auto start=out.size();add16(out,0);
         const auto& d=r.rdata;
+        if(r.type==RT_SRV&&!srvTarget(d.data(),d.size()))return false;
         if(namesOnly(r.type)||r.type==RT_MX||r.type==RT_SOA){
             size_t pos=0;
             if(r.type==RT_MX){
@@ -168,6 +207,7 @@ std::optional<DnsMsg> DnsMsg::parse(const uint8_t* p,size_t len){
                 }
             }else if(r.ttl&0x80000000u)r.ttl=0;
             if(r.rclass==RC_IN&&((r.type==RT_A&&size!=4)||(r.type==RT_AAAA&&size!=16)))return false;
+            if(r.type==RT_SRV&&!srvTarget(p+pos,size))return false;
             if(namesOnly(r.type)||r.type==RT_MX||r.type==RT_SOA){
                 if(r.type==RT_MX){
                     if(size<3)return false;
@@ -197,6 +237,12 @@ uint16_t DnsMsg::udpSize()const{
     return 512;
 }
 std::string DnsMsg::Record::text()const{
+    if(type==RT_SRV){
+        auto target=srvTarget(rdata.data(),rdata.size());if(!target)return {};
+        auto p=rdata.data();
+        return std::to_string(rd16(p))+" "+std::to_string(rd16(p+2))+" "+
+               std::to_string(rd16(p+4))+" "+(target->empty()?".":*target);
+    }
     if(type==RT_A&&rdata.size()==4)return Ipv4(rd32(rdata.data())).str();
     if(type==RT_AAAA&&rdata.size()==16){
         v6::Address a;std::copy(rdata.begin(),rdata.end(),a.b.begin());return a.str();
@@ -239,8 +285,13 @@ bool DnsServer::add(const std::string& raw,uint16_t type,const std::string& valu
     }else if(type==RT_AAAA){
         auto ip=v6::Address::parse(value);if(!ip)return false;
         bytes.assign(ip->b.begin(),ip->b.end());
+    }else if(type==RT_SRV){
+        auto target=writeSrv(bytes,value);if(!target)return false;
+        for(const auto& rr:zone)if(rr.type==RT_CNAME&&rr.name==*target)return false;
     }else if(namesOnly(type)||type==RT_MX){
         if(!dnsValid(value))return false;
+        if(type==RT_CNAME)for(const auto& rr:zone)
+            if(rr.type==RT_SRV&&srvTarget(rr.rdata.data(),rr.rdata.size())==name)return false;
         if(type==RT_MX)add16(bytes,preference);
         dnsWriteName(bytes,dnsCanonical(value));
     }else if(type==RT_TXT){
@@ -270,19 +321,56 @@ bool DnsServer::sendsReferral(const std::string& name,DnsMsg& r)const{
     if(cut.empty())return false;
     r.aa=!r.answers.empty();
     std::set<std::string> servers;
-    uint32_t ttl=0x7fffffff;
     for(auto& rr:zone)if(rr.type==RT_NS&&rr.name==cut){
         r.authorities.push_back({rr.name,rr.type,RC_IN,rr.ttl,rr.rdata});
-        ttl=std::min(ttl,rr.ttl);
         servers.insert(dnsCanonical(r.authorities.back().text()));
     }
-    for(auto& ns:r.authorities)ns.ttl=ttl;
     for(auto& rr:zone)if((rr.type==RT_A||rr.type==RT_AAAA)&&servers.count(rr.name)&&inZone(rr.name))
         r.additionals.push_back({rr.name,rr.type,RC_IN,rr.ttl,rr.rdata});
     // OPT is conventionally the last pseudo-record.
     if(r.additionals.size()>1&&r.additionals.front().type==RT_OPT)
         std::rotate(r.additionals.begin(),r.additionals.begin()+1,r.additionals.end());
     return true;
+}
+namespace {
+// A local server only creates class IN records. Never duplicate an answer
+// as a hint and keep a single TTL per RRset, including ANY and glue (RFC 2181).
+using RecordKey=std::pair<std::string,uint16_t>;
+void uniformTtl(std::vector<DnsMsg::Record>& records){
+    if(records.size()<2)return;
+    std::map<RecordKey,uint32_t> minimum;
+    for(const auto& rr:records)if(rr.type!=RT_OPT){
+        auto [i,inserted]=minimum.emplace(RecordKey{rr.name,rr.type},rr.ttl);
+        if(!inserted)i->second=std::min(i->second,rr.ttl);
+    }
+    for(auto& rr:records)if(rr.type!=RT_OPT)rr.ttl=minimum.at({rr.name,rr.type});
+}
+// Only attach locally known addresses. A delegation has its own glue rules.
+void addressHints(const DnsServer& server,DnsMsg& reply){
+    std::set<std::string> targets;
+    std::set<RecordKey> answered;
+    for(const auto& record:reply.answers){
+        if(record.type==RT_A||record.type==RT_AAAA)answered.emplace(record.name,record.type);
+        if(record.type!=RT_NS&&record.type!=RT_MX&&record.type!=RT_SRV)continue;
+        size_t pos=record.type==RT_SRV?6:record.type==RT_MX?2:0;
+        auto host=dnsReadName(record.rdata.data(),record.rdata.size(),pos);
+        if(host&&!host->empty()&&server.inZone(*host))targets.insert(dnsCanonical(*host));
+    }
+    if(targets.empty())return;
+    if(server.mode==DnsServer::Authoritative){
+        for(const auto& rr:server.zone)if(rr.type==RT_NS&&rr.name!=server.origin){
+            for(auto i=targets.begin();i!=targets.end();){
+                if(domainOf(*i,rr.name))i=targets.erase(i);else ++i;
+            }
+        }
+    }
+    for(const auto& rr:server.zone)if((rr.type==RT_A||rr.type==RT_AAAA)&&targets.count(rr.name)&&
+                                      !answered.count({rr.name,rr.type})){
+        reply.additionals.push_back({rr.name,rr.type,RC_IN,rr.ttl,rr.rdata});
+    }
+    if(reply.additionals.size()>1&&reply.additionals.front().type==RT_OPT)
+        std::rotate(reply.additionals.begin(),reply.additionals.begin()+1,reply.additionals.end());
+}
 }
 DnsMsg DnsServer::answer(const DnsMsg& q)const{
     DnsMsg r;r.id=q.id;r.rd=q.rd;r.qr=true;r.opcode=q.opcode;
@@ -313,8 +401,6 @@ DnsMsg DnsServer::answer(const DnsMsg& q)const{
         if(sendsReferral(current,r))break;
         bool exists=mode==Authoritative&&current==origin,found=false;
         std::string alias;
-        uint32_t ttl=0x7fffffff;
-        auto at=r.answers.size();
         for(const auto& rr:zone){
             if(rr.name!=current){exists|=domainOf(rr.name,current);continue;}
             exists=true;
@@ -322,11 +408,12 @@ DnsMsg DnsServer::answer(const DnsMsg& q)const{
             DnsMsg::Record record{rr.name,rr.type,RC_IN,rr.ttl,rr.rdata};
             if(rr.type==RT_CNAME&&question.type!=RT_CNAME&&question.type!=RT_ANY)alias=dnsCanonical(record.text());
             else found=true;
-            ttl=std::min(ttl,rr.ttl);r.answers.push_back(std::move(record));
+            r.answers.push_back(std::move(record));
         }
         if(!alias.empty()){current=alias;continue;}
         if(found){
-            if(question.type!=RT_ANY)for(size_t i=at;i<r.answers.size();++i)r.answers[i].ttl=ttl;
+            if(question.type==RT_MX||question.type==RT_NS||question.type==RT_SRV||question.type==RT_ANY)
+                addressHints(*this,r);
             break;
         }
         // Only the flat lab directory has no separately configured zone
@@ -348,6 +435,9 @@ DnsMsg DnsServer::answer(const DnsMsg& q)const{
         else{r.rcode=exists?0:3;r.authorities.push_back(soa);}
         break;
     }
+    uniformTtl(r.answers);
+    uniformTtl(r.authorities);
+    uniformTtl(r.additionals);
     return r;
 }
 DnsBytes DnsServer::reply(const DnsMsg& q,bool tcp){
@@ -359,7 +449,16 @@ DnsBytes DnsServer::payload(const DnsMsg& q,DnsMsg answerMsg,bool tcp){
     ++queries;if(tcp)++tcpQueries;
     if(!answerMsg.aa&&!answerMsg.authorities.empty()&&answerMsg.authorities.front().type==RT_NS)++stats.referrals;
     DnsBytes b;answerMsg.write(b);
-    if(b.empty()||(!tcp&&b.size()>std::min<uint16_t>(1232,q.udpSize()))){
+    auto limit=tcp?65535u:std::min<uint16_t>(1232,q.udpSize());
+    // Omit optional address hints before signalling truncation (RFC 2181 §9).
+    // Referral glue is required and must take the TC path when incomplete.
+    if((b.empty()||b.size()>limit)&&answerMsg.authorities.empty()&&!answerMsg.additionals.empty()){
+        auto& additional=answerMsg.additionals;
+        additional.erase(std::remove_if(additional.begin(),additional.end(),
+            [](const auto& rr){return rr.type==RT_A||rr.type==RT_AAAA;}),additional.end());
+        answerMsg.write(b);
+    }
+    if(b.empty()||b.size()>limit){
         // Do not present part of a required RRset as a complete answer.
         answerMsg.authorities.clear();answerMsg.answers.clear();
         auto& additional=answerMsg.additionals;
@@ -539,16 +638,12 @@ void DnsResolver::closeOutgoing(uint16_t id,const DnsMsg* answer){
     if(transaction.port)udp->close(transaction.port);
     transaction.raw(answer);
 }
-void DnsResolver::complete(uint16_t id,Result reply,uint32_t ttl){
-    auto it=pending.find(id);if(it==pending.end())return;
-    if(it->second.raw){closeOutgoing(id,nullptr);return;}
-    auto p=std::move(it->second);pending.erase(it);
-    if(p.port)udp->close(p.port);
+void DnsResolver::saveResult(const Pending& p,const std::string& qname,const Result& reply,uint32_t ttl){
     if(ttl&&server==p.peer&&p.rd){
-        auto name=cacheKey(p.name,p.type);
-        auto missing=cacheKey(p.name,0);
+        auto name=cacheKey(qname,p.type);
+        auto missing=cacheKey(qname,0);
         if(reply.status=="NXDOMAIN"&&reply.records.empty()){
-            for(auto i=cache.lower_bound(p.name+"|");i!=cache.end()&&i->first.rfind(p.name+"|",0)==0;)
+            for(auto i=cache.lower_bound(qname+"|");i!=cache.end()&&i->first.rfind(qname+"|",0)==0;)
                 i=cache.erase(i);
             name=missing;
         }else cache.erase(missing);
@@ -560,6 +655,13 @@ void DnsResolver::complete(uint16_t id,Result reply,uint32_t ttl){
         }
         cache[name]={reply,p.peer,clock->now()+Ns(ttl)*SEC};
     }
+}
+void DnsResolver::complete(uint16_t id,Result reply,uint32_t ttl){
+    auto it=pending.find(id);if(it==pending.end())return;
+    if(it->second.raw){closeOutgoing(id,nullptr);return;}
+    auto p=std::move(it->second);pending.erase(it);
+    if(p.port)udp->close(p.port);
+    saveResult(p,p.name,reply,ttl);
     for(auto& cb:p.callbacks)cb(reply);
 }
 void DnsResolver::receive(const DnsMsg& msg,uint16_t port,uint32_t connection,Ipv4 remote,Ipv4 local){
@@ -597,6 +699,10 @@ void DnsResolver::receive(const DnsMsg& msg,uint16_t port,uint32_t connection,Ip
     for(auto& rr:msg.authorities){
         auto neg=rr.negativeTtl();if(!neg||!domainOf(current,dnsCanonical(rr.name)))continue;
         reply.status=msg.rcode==3?"NXDOMAIN":"NODATA";
+        // RFC 2308 §§1,5. The SOA denies the final name. Its negative TTL
+        // can outlive a cacheable alias, but the complete chain cannot.
+        if(current!=p.name&&cacheableAliases(reply.records))
+            saveResult(p,current,{reply.status,{},reply.tcp},*neg);
         complete(msg.id,reply,std::min(ttl,*neg));return;
     }
     if(!msg.rcode){

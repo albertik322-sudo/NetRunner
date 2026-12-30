@@ -150,7 +150,7 @@ Column {
             }
             Para {
                 visible:dnsHelp.visible&&dnsHelp.checked;small:true
-                text:"По одной записи на строку. TTL в конце необязателен. Например, 300 секунд — пять минут в кэше.\n\nA portal.test 192.0.2.10 300\nAAAA portal.test 2001:db8::10\nCNAME www.test portal.test\nPTR 10.2.0.192.in-addr.arpa portal.test\nNS portal.test ns.portal.test\nMX portal.test 10 mail.portal.test\nTXT portal.test \"Учебный сайт\"\n\nПроверка с ПК — nslookup -type=MX portal.test. Запись AAAA задаёт IPv6 сайта."
+                text:"По одной записи на строку. TTL в конце необязателен. Например, 300 секунд — пять минут в кэше.\n\nA portal.test 192.0.2.10 300\nAAAA portal.test 2001:db8::10\nCNAME www.test portal.test\nPTR 10.2.0.192.in-addr.arpa portal.test\nNS portal.test ns.portal.test\nMX portal.test 10 mail.portal.test\nSRV _sip._tcp.test 10 5 5060 portal.test 300\nTXT portal.test \"Учебный сайт\"\n\nПроверка с ПК — nslookup -type=MX portal.test. AAAA задаёт IPv6 сайта. SRV указывает, где работает служба. После имени идут приоритет, вес, порт, сервер и TTL. Сначала пробуют сервер с меньшим приоритетом. Вес помогает выбрать один из равных."
             }
             Btn {
                 id:insert;visible:role.currentIndex!==2&&!svc.guided;compact:true;checkable:true;objectName:"dnsAssist"

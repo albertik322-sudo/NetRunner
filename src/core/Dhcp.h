@@ -157,6 +157,15 @@ struct DhcpPkt {
         auto o = opt(53);
         return o&&o->size()==1?(*o)[0]:0;
     }
+    // RFC 2131 §4.1, last hop only. For a new lease the sender already
+    // knows chaddr, but the client cannot answer ARP for yiaddr yet.
+    Ipv4 clientDestination() const {
+        if(msgType()!=DHCP_NAK){
+            if(ciaddr.v)return ciaddr;
+            if(!(flags&0x8000)&&yiaddr.v)return yiaddr;
+        }
+        return Ipv4(0xffffffffu);
+    }
     void addOpt(uint8_t code, std::vector<uint8_t> data) { options.emplace_back(code,std::move(data)); }
     std::optional<uint32_t> number(uint8_t code) const {
         for(auto& [key,bytes]:options)
@@ -225,7 +234,7 @@ struct DhcpPkt {
             // Avoid interpreting a short or repeated identifier as "missing".
             switch(code){
             case 53:if(ln!=1||d.option(code))return {};break;
-            case 1:case 50:case 51:case 54:case 58:case 59:
+            case 1:case 28:case 50:case 51:case 54:case 58:case 59:
                 if(ln!=4||d.option(code))return {};
                 break;
             case 3:case 6:if(!ln||ln%4)return {};break;
@@ -389,6 +398,10 @@ struct DhcpServer {
                 }
             }
             r.addOptIp(1, mask);      // subnet mask
+            // RFC 2132 §5.3. Option 28 describes the client's subnet, not
+            // the server's interface. A /31 or /32 has no directed broadcast.
+            if(req.asksFor(28)&&prefixLen>0&&prefixLen<31&&mask.v==maskBits(prefixLen))
+                r.addNumber(28,(yiaddr.v?yiaddr.v:req.ciaddr.v)|~mask.v);
             // With a classless list the default, if desired, belongs in
             // that list. Legacy clients still receive the Router option.
             if(!routes.empty()&&req.asksFor(121))r.addRoutes(DhcpRoute::encode(routes));
@@ -406,6 +419,7 @@ struct DhcpServer {
 struct DhcpClient {
     enum class State { Idle, Selecting, Requesting, Probing, Bound, Renewing, Rebinding, Declined, Rebooting };
     State state=State::Idle;
+    bool unicastBeforeBind=false; // WAN clients require broadcasts until they own the IP.
     uint32_t xid=0;
     Ipv4 offered,serverId,remembered;
     Ns leaseExpiry=0,t1=0,t2=0,rememberUntil=0,defendUntil=0;
@@ -427,6 +441,17 @@ struct DhcpClient {
     Ns time()const{return now?now():0;}
     bool usable()const{
         return (state==State::Bound||state==State::Renewing||state==State::Rebinding)&&leaseExpiry>time();
+    }
+    bool awaitingUnicast(Ipv4 dst)const{
+        return unicastBeforeBind&&dst.v&&dst.v<0xe0000000u&&
+            (state==State::Selecting||((state==State::Requesting||state==State::Rebooting)&&dst==offered));
+    }
+    Ipv4 serverDestination(const DhcpPkt& request)const{
+        // BROADCAST asks for a broadcast *reply*. At T2 a configured
+        // client asks every server, but it can receive a unicast ACK.
+        if(!request.ciaddr.v||(state==State::Rebinding&&request.msgType()==DHCP_REQUEST))
+            return Ipv4(0xffffffffu);
+        return serverId;
     }
     void scheduleRetry(Ns delay){
         auto t=time();
@@ -451,7 +476,7 @@ struct DhcpClient {
         DhcpPkt pkt;pkt.xid=xid;pkt.chaddr=chaddr;
         pkt.addOpt(53,{kind});pkt.addOpt(61,pkt.ethernetId());
         if(kind==DHCP_DISCOVER||kind==DHCP_REQUEST){
-            pkt.addOpt(55,{1,121,3,6,51,58,59}); // RFC 3442 requires 121 before 3
+            pkt.addOpt(55,{1,121,3,6,28,51,58,59}); // RFC 3442 requires 121 before 3
             pkt.addOpt(57,{5,220});              // maximum message size 1500
         }
         return pkt;
@@ -474,7 +499,7 @@ struct DhcpClient {
     void solicit(){
         bool discover=state==State::Selecting;
         auto d=message(discover?DHCP_DISCOVER:DHCP_REQUEST);
-        d.flags=0x8000;
+        d.flags=unicastBeforeBind?0:0x8000;
         if(discover)discoverySecs=elapsed();
         d.secs=state==State::Rebooting?elapsed():discoverySecs;
         if(!discover){
@@ -590,7 +615,6 @@ struct DhcpClient {
         auto t=time();
         state=t>=t2?State::Rebinding:State::Renewing;
         auto r=message(DHCP_REQUEST);r.ciaddr=offered;r.secs=elapsed();
-        r.flags=state==State::Rebinding?0x8000:0;
         requestedAt=t;
         if(attempts<65535)++attempts;
         auto remain=(state==State::Rebinding?leaseExpiry:t2)-t;

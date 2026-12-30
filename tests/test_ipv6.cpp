@@ -18,6 +18,7 @@ struct Lan {
     std::unique_ptr<Link> l1,l2;
     v6::Stack left{a,engine},right{b,engine},router{r,engine};
     std::map<int,int> nd,dh;
+    std::function<void(const v6::Dhcp&)> onDhcp;
     Lan(){
         a.eng=b.eng=r.eng=&engine;
         r.addIface("Gi0/0");r.addIface("Gi0/1");
@@ -34,6 +35,7 @@ struct Lan {
             else if(h->next==17){
                 EXPECT(rd16(p+46));auto d=v6::Dhcp::parse(p+48,h->length-8);
                 EXPECT(d.has_value());if(d)++dh[d->type];
+                if(d&&onDhcp)onDhcp(*d);
             }
         };
     }
@@ -47,6 +49,50 @@ struct Lan {
     }
     A target(){return ip("2001:db8:2::").eui(b.nic().mac);}
 };
+static void solicitationSource(){
+    Lan m;
+    m.setup();m.run(8*SEC);
+    auto& host=m.left.ports[0];
+    auto& egress=m.router.ports[1];
+    auto dst=m.target(),src=host.source(dst);
+    auto route=m.left.lookup(dst);
+    EXPECT(route&&route->gateway.local()&&host.owns(src)&&!src.local());
+    host.cache.clear();egress.cache.clear();
+    int fromClient=0,fromRouter=0;
+    auto watch=[&](const FrameSight& s,bool local){
+        const auto& f=*s.frame;
+        if(f.size()<78||rd16(f.data()+12)!=ETH_IPV6||f.data()[54]!=135)return;
+        auto h=v6::Header::parse(f.data()+14,f.size()-14);
+        if(!h||h->next!=v6::ICMP||h->src.empty()||!h->dst.multicast())return;
+        if(local&&route&&h->dst==route->gateway.solicited()){
+            ++fromClient;EXPECT(h->src==src);
+        }else if(!local&&h->dst==dst.solicited()){
+            ++fromRouter;EXPECT(egress.owns(h->src)&&h->src!=src);
+        }
+    };
+    m.l1->observe=[&](const FrameSight& s){watch(s,true);};
+    m.l2->observe=[&](const FrameSight& s){watch(s,false);};
+    EXPECT(m.left.run(dst));m.run();
+    EXPECT(m.left.ping.success&&fromClient==1&&fromRouter==1);
+}
+static void trafficClass(){
+    Lan m;
+    m.setup();m.run(8*SEC);
+    std::vector<uint8_t> request,reply;
+    m.l1->observe=[&](const FrameSight& s){
+        const auto& f=*s.frame;
+        if(f.size()<62||rd16(f.data()+12)!=ETH_IPV6)return;
+        auto h=v6::Header::parse(f.data()+14,f.size()-14);
+        if(!h||h->next!=v6::ICMP)return;
+        if(f.data()[54]==128)request.push_back(h->traffic);
+        if(f.data()[54]==129)reply.push_back(h->traffic);
+    };
+    for(auto dst:{m.target(),ip("2001:db8:1::1")}){
+        EXPECT(m.left.run(dst,-1,false,64,32,false,185));m.run();EXPECT(m.left.ping.success);
+        EXPECT(m.left.run(dst));m.run();EXPECT(m.left.ping.success);
+    }
+    EXPECT((request==std::vector<uint8_t>{185,0,185,0})&&request==reply);
+}
 static void fragmentation(){
     v6::Header h{ip("2001:db8:1::a"),ip("2001:db8:2::b"),v6::ICMP,48};
     v6::Bytes body(65535);body[0]=128;
@@ -308,6 +354,122 @@ static void preferences(){
     EXPECT(best&&best->gateway==second&&port.routers.count(first)==0);
     EXPECT(port.owns(ip("2001:db8:a::200")));
 }
+static void withdrawnAddress(){
+    auto old=ip("2001:db8:1::100");
+    for(bool rebind:{false,true}){
+        Lan m;m.setup(v6::Stateful);m.run(8*SEC);
+        auto& p=m.left.ports[0];auto& r=m.router.ports[0];
+        auto expires=p.client.expires;
+        EXPECT(p.owns(old)&&expires>m.engine.now());
+        r.cfg.advertise=v6::None;
+        v6::Dhcp reply;
+        m.onDhcp=[&](const v6::Dhcp& d){if(d.type==5||d.type==6)reply=d;};
+        EXPECT(m.left.renew(0));m.run(20*MS);
+        EXPECT(reply.ia&&reply.ip==old&&!reply.valid&&!reply.preferred);
+        EXPECT(!reply.server.empty()&&!reply.client.empty());
+        if(reply.server.empty()||reply.client.empty())return;
+        reply.type=7;
+        auto deliver=[&](const v6::Dhcp& d){
+            auto msg=d.encode(true);
+            v6::Bytes udp(8);
+            wr16(udp.data(),547);wr16(udp.data()+2,546);wr16(udp.data()+4,uint16_t(msg.size()+8));
+            udp.insert(udp.end(),msg.begin(),msg.end());
+            auto packet=v6::Header{r.link(),p.link(),v6::UDP,64}.packet(udp);
+            m.a.receive6(0,packet.data(),packet.size(),m.r.ports[0]->mac);
+        };
+        // A missing IAADDR or an unrelated Reply must not revoke the current lease.
+        auto wrong=reply;wrong.ip={};deliver(wrong);
+        wrong=reply;wrong.ip=ip("2001:db8:1::101");deliver(wrong);
+        wrong=reply;wrong.server.back()^=1;deliver(wrong);
+        wrong=reply;wrong.client.back()^=1;deliver(wrong);
+        wrong=reply;++wrong.iaid;deliver(wrong);
+        wrong=reply;wrong.xid^=1;deliver(wrong);
+        wrong=reply;wrong.preferred=1;deliver(wrong);
+        wrong=reply;wrong.messageStatus=1;deliver(wrong);
+        EXPECT(p.owns(old)&&p.client.expires==expires&&p.client.operation==5);
+        if(rebind){
+            // NetLab dnsmasq grants a 120 s lease with T1=60 and T2=105.
+            // A client must obey these even if its own server uses other defaults.
+            auto grant=reply;grant.valid=grant.preferred=120;grant.t1=60;grant.t2=105;
+            auto now=m.engine.now();auto renewals=m.dh[5];
+            deliver(grant);
+            EXPECT(p.client.expires==now+120*SEC&&!p.client.operation);
+            m.run(60*SEC-10*MS);EXPECT(m.dh[5]==renewals);
+            m.run(20*MS);EXPECT(m.dh[5]==renewals+1&&p.client.operation==5);
+            m.run(45*SEC-20*MS);EXPECT(!m.dh[6]);
+            m.run(20*MS);EXPECT(m.dh[6]==1&&reply.type==6&&reply.server.empty());
+            reply.type=7;reply.server=grant.server;reply.server.back()^=1;
+            // The replacement reports NoAddrsAvail at message level AND
+            // explicitly revokes this IAADDR. The status alone is not a revocation.
+            reply.messageStatus=2;reply.t1=reply.t2=0xffffffff;
+            wrong=reply;wrong.ip={};deliver(wrong);
+            wrong=reply;wrong.ip=ip("2001:db8:1::101");deliver(wrong);
+            EXPECT(p.owns(old)&&p.client.operation==6);
+        }
+        auto local=p.link(),rdn=p.rdn;
+        deliver(reply);
+        EXPECT(!p.owns(old)&&p.client.ip.empty()&&!p.client.expires&&p.client.operation==1);
+        EXPECT(!local.empty()&&p.link()==local&&p.rdn==rdn);
+        m.run(2*SEC);EXPECT(m.dh[1]>=2&&!p.owns(old));
+    }
+    for(bool moved:{false,true}){
+        Lan m;m.setup(v6::Stateful);m.run(8*SEC);
+        auto& p=m.left.ports[0];auto& r=m.router.ports[0];
+        auto cfg=r.cfg;cfg.first=cfg.last=0x200;
+        if(moved)cfg.ip=ip("2001:db8:3::1");
+        m.router.configure(0,cfg);m.run(6*SEC);
+        EXPECT(r.pool.empty()&&p.owns(old));
+        // Same server, lost binding. Renew gets NoBinding. Request
+        // distinguishes an unavailable address from a foreign prefix.
+        std::vector<int> status;
+        m.onDhcp=[&](const v6::Dhcp& d){if(d.type==7&&d.ia)status.push_back(d.status);};
+        auto requests=m.dh[3];
+        EXPECT(m.left.renew(0));m.run(100*MS);
+        EXPECT(m.dh[3]==requests+1&&status.size()==2&&status[0]==3&&status[1]==(moved?4:2));
+        EXPECT(p.owns(old)==!moved);
+    }
+    enum Replacement : uint8_t {SamePool,NewLink,OtherPool};
+    for(auto scenario:{SamePool,NewLink,OtherPool}){
+        bool moved=scenario==NewLink;
+        Lan m;m.setup(v6::Stateful);m.run(8*SEC);
+        auto& p=m.left.ports[0];auto& r=m.router.ports[0];
+        auto expires=p.client.expires,t2=p.client.t2;
+        auto server=p.client.server;
+        auto cfg=r.cfg;r.cfg.advertise=v6::None;
+        EXPECT(t2>m.engine.now()+6*SEC&&t2<expires);
+        if(t2<=m.engine.now()+6*SEC)continue;
+        m.run(t2-m.engine.now()-6*SEC);
+        EXPECT(p.owns(old)&&p.client.operation==5);
+        // A replacement server can reply to Rebind, but not to Renew.
+        m.r.ports[0]->mac=Mac{{2,1,1,1,1,9}};
+        if(moved)cfg.ip=ip("2001:db8:3::1");
+        if(scenario==OtherPool)cfg.first=cfg.last=0x200;
+        m.router.configure(0,cfg);
+        bool confirmed=false,withdrawn=false,noAddresses=false;
+        m.onDhcp=[&](const v6::Dhcp& d){
+            if(d.type==7&&d.ia&&d.status==2&&d.ip.empty()&&d.server!=server)noAddresses=true;
+            if(d.type==7&&d.ia&&!d.status&&d.server!=server&&d.ip==old){
+                if(d.valid)confirmed=true;
+                else if(!d.preferred)withdrawn=true;
+            }
+        };
+        m.run(6*SEC+200*MS);
+        EXPECT(m.dh[6]&&m.engine.now()<expires);
+        if(scenario==OtherPool){
+            // Same /64, but another pool. NoAddrsAvail must not cancel the old address.
+            EXPECT(noAddresses&&!withdrawn&&!confirmed);
+            EXPECT(p.owns(old)&&p.client.expires==expires&&p.client.server==server);
+            m.run(expires-m.engine.now()+8*SEC);
+            EXPECT(!p.owns(old)&&p.owns(ip("2001:db8:1::200"))&&p.client.server!=server);
+            continue;
+        }
+        EXPECT(confirmed==!moved&&withdrawn==moved);
+        EXPECT(p.owns(old)==!moved);
+        m.run(6*SEC);
+        EXPECT(p.owns(moved?ip("2001:db8:3::100"):old)&&p.client.server!=server);
+        EXPECT(p.client.expires>expires&&!p.client.operation);
+    }
+}
 static void loopback(){
     Lan m;m.setup();auto lo=m.r.loopbackPort(0);
     auto cfg=manual("2001:db8:ffff::1");m.router.configure(lo,cfg);
@@ -362,8 +524,55 @@ static void enhancedDad(){
         }
     }
 }
+static void unicastValidation(){
+    Engine engine;
+    Host a,b(Node::Kind::Server);
+    a.eng=b.eng=&engine;
+    v6::Stack left(a,engine),right(b,engine);
+    a.nic().mac=Mac{{2,0,0,0,0,1}};b.nic().mac=Mac{{2,0,0,0,0,2}};
+    auto cable=connect(&a.nic(),&b.nic());
+    auto client=manual("2001:db8:1::1"),server=manual("2001:db8:1::2");
+    left.configure(0,client);right.configure(0,server);
+    auto advance=[&](Ns t){EXPECT(engine.runUntil(engine.now()+t,5000));};
+    advance(3*SEC);
+    int probes=0,confirmations=0,initial=0;
+    auto link=right.ports.at(0).link();
+    cable->observe=[&](const FrameSight& s){
+        const auto& f=*s.frame;
+        if(f.size()<78||rd16(f.data()+12)!=ETH_IPV6)return;
+        auto h=v6::Header::parse(f.data()+14,f.size()-14);
+        if(!h||h->next!=v6::ICMP||h->length<24)return;
+        const auto p=f.data()+54;
+        if(p[0]!=135&&p[0]!=136)return;
+        EXPECT(h->hops==255&&h->sum(p,h->length)==0);
+        if(p[0]==136&&h->src==server.ip){
+            ++initial;
+            EXPECT(h->length==32&&p[4]==0x60&&p[24]==2);
+        }
+        if(p[0]==135&&h->dst==client.ip){
+            ++probes;
+            EXPECT(h->src==link&&h->length==32&&p[24]==1);
+        }
+        if(p[0]==136&&h->src==client.ip){
+            ++confirmations;
+            EXPECT(h->dst==link&&h->length==24&&p[4]==0x40);
+        }
+    };
+    EXPECT(left.run(server.ip,-1,false,64,32));
+    advance(4990*MS);
+    auto& cache=right.ports.at(0).cache;
+    EXPECT(cache.count(client.ip)&&cache.at(client.ip).state==v6::Delay);
+    EXPECT(left.ping.success&&initial==1&&probes==0&&confirmations==0);
+    advance(30*MS);
+    EXPECT(probes==1&&confirmations==1);
+    EXPECT(cache.at(client.ip).state==v6::Reachable&&cache.at(client.ip).mac==a.nic().mac);
+}
 int main(){
+    solicitationSource();
+    unicastValidation();
+    trafficClass();
     enhancedDad();
+    withdrawnAddress();
     loopback();
     fragmentation();extensionHeaders();pathMtu();preferences();
     for(auto raw:{"::1","::","f::","2001:db8::1","1:2:3:4:5:6:7:8","fe80::200:ff:fe00:1234","1:0:1::1:0:1","ff02::1:ff00:1"}){

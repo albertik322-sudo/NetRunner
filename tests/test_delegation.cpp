@@ -169,6 +169,29 @@ static void aliasesAndNegatives(){
     EXPECT(t.query("deeper.nothing.office.test").status=="NXDOMAIN");
     EXPECT(t.steps.back()=="4 A deeper.nothing.office.test");
 }
+static void cachedAliasTargets(){
+    Tree t;
+    t.org.negativeSeconds=9;
+    EXPECT(t.org.add("gone.office.test",RT_CNAME,"late.office.test",2));
+    auto answer=t.query("gone.office.test");
+    EXPECT(answer.status=="NXDOMAIN"&&answer.records.size()==1);
+    const auto count=t.steps.size();
+    t.run(3*SEC);
+    // RD=0 can only use the recursive server's cache. The alias is gone,
+    // but its target is still negative across types with the SOA aged by 3 s.
+    auto missing=t.query("late.office.test",RT_TXT,false,false);
+    EXPECT(missing.status=="NXDOMAIN"&&missing.records.empty()&&t.steps.size()==count);
+    EXPECT(!t.replies.empty()&&t.replies.back().authorities.size()==1&&
+           t.replies.back().authorities.front().negativeTtl()==6);
+    EXPECT(t.org.add("late.office.test",RT_A,t.site.ip.str()));
+    EXPECT(t.query("late.office.test").status=="NXDOMAIN"&&t.steps.size()==count);
+    t.run(7*SEC);
+    EXPECT(t.query("late.office.test").address()==t.site.ip);
+    EXPECT(t.query("www.office.test",RT_TXT).status=="NODATA");
+    auto empty=t.query("portal.office.test",RT_TXT,false,false);
+    EXPECT(empty.status=="NODATA"&&empty.records.empty());
+    EXPECT(t.query("portal.office.test").address()==t.site.ip);
+}
 static void lifetimes(){
     Tree t;
     int resolved=0;
@@ -240,6 +263,6 @@ static void dual(){
     }
 }
 int main(){
-    zones();follow();aliasesAndNegatives();lifetimes();fallback();external();dual();
+    zones();follow();aliasesAndNegatives();cachedAliasTargets();lifetimes();fallback();external();dual();
     std::cout<<checks<<" DNS delegation checks, "<<failures<<" failures\n";return failures?1:0;
 }

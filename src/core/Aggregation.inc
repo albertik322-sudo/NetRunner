@@ -90,9 +90,20 @@ void copyTreeState(Port* old, Port* current){
     eachTree([&](TreeInstance& s){
         s.stpState[current]=s.stpState[old];s.stateSince[current]=s.stateSince[old];
         if(s.bestBpdu.count(old)){s.bestBpdu[current]=s.bestBpdu[old];s.bpduAge[current]=s.bpduAge[old];}
-        if(s.tree.count(old))s.tree[current]=s.tree.at(old);
+        if(s.tree.count(old)){s.tree[current]=s.tree.at(old);s.tree.erase(old);}
         if(s.rootPort==old)s.rootPort=current;
     });
+}
+// Entries are learned on the logical port. A change of bundle leader does
+// not relearn the address or extend its age. A null destination means the
+// path is gone. Keeping the same port rechecks its VLAN membership.
+void moveLearned(Port* previous,Port* current){
+    if(!previous)return;
+    for(auto it=macTable.begin();it!=macTable.end();){
+        if(it->second.port!=previous){++it;continue;}
+        if(!current||!treeMember(current,uint16_t(it->first>>48)))it=macTable.erase(it);
+        else{it->second.port=current;++it;}
+    }
 }
 // Selection is independent of collecting and distributing. A member must see
 // its own identity in the partner TLV before it can synchronize. Never merge
@@ -163,7 +174,11 @@ bool regroup() {
             forgetAll(p);
         }
     }
-    if(changed)macTable.clear();
+    if(changed&&!macTable.empty())for(auto& [group,old]:previous){
+        auto it=ready.find(group);
+        Port* current=it==ready.end()?nullptr:it->second;
+        if(old!=current)moveLearned(old,current);
+    }
     return changed;
 }
 void setLimits(uint16_t group,unsigned low,unsigned high){
@@ -183,6 +198,14 @@ void reflectMembers(TreeInstance& s){
 }
 void setPortConfig(Port* p,const PortCfg& cfg){
     auto old=portCfg[p];
+    auto path=logical(p);
+    if(cfg.group!=old.group){
+        // Other members can still represent the old channel in regroup().
+        if(!old.group||std::none_of(members.begin(),members.end(),[&](const auto& member){
+            return member.first!=p&&member.second.primary==path&&portCfg.at(member.first).group==old.group;
+        }))moveLearned(path,nullptr);
+        members[p].primary=nullptr;
+    }
     if(cfg.group!=old.group||cfg.channelMode!=old.channelMode){
         members[p].detach();
     }else if(cfg.group&&ieee(cfg.channelMode)&&(cfg.lacpFast!=old.lacpFast||cfg.lacpPriority!=old.lacpPriority)){
@@ -196,6 +219,10 @@ void setPortConfig(Port* p,const PortCfg& cfg){
         nextVtp=0;
     }
     portCfg[p]=cfg;
+    if(cfg.secure!=old.secure||(cfg.secure&&cfg.learned!=old.learned))moveLearned(path,nullptr);
+    else if(cfg.mode!=old.mode||cfg.accessVlan!=old.accessVlan||cfg.voice!=old.voice||
+            cfg.nativeVlan!=old.nativeVlan||cfg.trunkAllowed!=old.trunkAllowed)
+        moveLearned(logical(p),logical(p));
     if(old.group&&(old.group!=cfg.group||!ieee(cfg.channelMode))&&
        std::none_of(portCfg.begin(),portCfg.end(),[&](auto& it){return it.second.group==old.group&&ieee(it.second.channelMode);})){
         minimumLinks.erase(old.group);maximumLinks.erase(old.group);
@@ -207,7 +234,7 @@ void setPortConfig(Port* p,const PortCfg& cfg){
         hasBundles=true;regroup();
         hasBundles=std::any_of(portCfg.begin(),portCfg.end(),[](auto& pc){return pc.second.group!=0;});
     }
-    macTable.clear();recompute();
+    recompute();
 }
 uint16_t portId(Port* p)const{
     for(size_t i=0;i<ports.size();++i)if(ports[i].get()==p)return uint16_t(i+1);
@@ -322,7 +349,7 @@ void receiveDtp(Port* p,l2::View view){
         bool trunk=msg->mode==1||msg->mode==3||(msg->mode==4&&c.dynamic=="desirable");
         if(trunk!=(c.mode==PortMode::Trunk)){
             c.mode=trunk?PortMode::Trunk:PortMode::Access;
-            macTable.clear();nextVtp=0;reply=true;
+            moveLearned(logical(p),logical(p));nextVtp=0;reply=true;
             if((hasBundles&&regroup())||perVlan)recompute();
         }
     }
@@ -334,8 +361,8 @@ bool vtpPort(Port* p) const {
     return carrier(*p)&&logical(p)==p&&portCfg.at(p).mode==PortMode::Trunk&&
         (!stpEnabled||portState(p,1)==StpPortState::Forwarding);
 }
-void vlanChanged(){
-    macTable.clear();
+void vlanChanged(uint16_t removed=0){
+    if(removed)flushTree(removed);
     if(perVlan&&clockActive)recompute();
     if(vtpMode=="server"){++vtpRevision;nextVtp=0;}
 }
@@ -395,8 +422,9 @@ void receiveVtp(Port* p,l2::View view){
     }
     if(++buffer.received!=buffer.expected){decision="VTP принял часть списка VLAN.";return;}
     if(!buffer.vlans.count(1)){pendingVtp.erase(p);decision="В объявлении отсутствует VLAN 1.";return;}
+    for(const auto& [id,_]:vlans)if(!buffer.vlans.count(id))flushTree(id);
     vlans.clear();for(auto& [id,name]:buffer.vlans)vlans[id]={id,name};
-    vtpRevision=message->revision;pendingVtp.clear();macTable.clear();nextVtp=0;
+    vtpRevision=message->revision;pendingVtp.clear();nextVtp=0;
     if(perVlan)recompute();
     for(auto& [_,m]:members)m.vtpRetry=m.vtpAttempts=0;
     decision="VTP обновил базу VLAN. Версия "+std::to_string(vtpRevision)+".";
@@ -422,7 +450,7 @@ void controlTick(){
         if(c.group&&c.channelMode!="on"&&!m.alarm)channelTick(p);
         if(m.remoteMode&&now>=m.dtpUntil){
             m.remoteMode=0;
-            if(!c.dynamic.empty()){c.mode=PortMode::Access;macTable.clear();}
+            if(!c.dynamic.empty()){c.mode=PortMode::Access;moveLearned(logical(p),logical(p));}
         }
         if(!c.nonegotiate&&(c.mode==PortMode::Trunk||!c.dynamic.empty())&&now>=m.nextDtp&&!edge(p))sendDtp(p);
         if(!vtpDomain.empty()&&vtpPort(p)){

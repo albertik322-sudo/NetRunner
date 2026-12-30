@@ -19,6 +19,7 @@ class Transport {
     uint32_t epoch=0;
     DnsServer emptyZone;
     int scope(Ipv4 id)const;
+    std::pair<int,Neighbor*> outgoingNeighbor(Ipv4 from,Ipv4 to);
     void wire(Ipv4 from,Ipv4 to,uint8_t next,const Bytes& payload,ecn::Code code=ecn::NotEct,uint8_t dscp=0);
     void schedule(Ns when);
     void pump();

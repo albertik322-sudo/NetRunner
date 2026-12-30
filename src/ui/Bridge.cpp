@@ -232,6 +232,11 @@ List Bridge::commandList(int id,QString prefix)const{
             }
             extra("netstat -6","Порты, соединения и счётчики IPv6");
             extra("nslookup -6","Запросить запись AAAA · nslookup -6 portal.test");
+            extra("nslookup -type=SRV","Найти порт службы · nslookup -type=SRV _sip._tcp.office.test");
+            if(d->host()->kind==Node::Kind::Server){
+                extra("sysctl net.ipv4.tcp_ecn","Проверить режим ECN для TCP");
+                extra("sysctl -w net.ipv4.tcp_ecn=1","Предлагать ECN при новых соединениях");
+            }
             extra("nslookup -norecurse","Спросить один DNS-сервер · nslookup -norecurse portal.test 192.0.2.53");
             if(d->host()->dnsServerOn)extra("dnsstat","Показать путь запроса и счётчики DNS");
         }
@@ -239,6 +244,7 @@ List Bridge::commandList(int id,QString prefix)const{
         extra(d->router()?"show ipv6 interface brief":"ipconfig /6","Адреса IPv6 на интерфейсах");
         extra(d->router()?"show ipv6 neighbors":"netsh interface ipv6 show neighbors","Таблица соседей NDP");
         extra("ping -6 -l","Задать размер данных IPv6 в байтах");
+        extra("ping -6 -Q 0xB8","Проверить маркировку DSCP 46 в ответе IPv6");
         extra("show ipv6 mtu","MTU интерфейсов и известных путей");
         extra("show ipv6 traffic","Счётчики фрагментации IPv6");
         extra(d->router()?"show ipv6 route":"route print -6","Таблица маршрутов IPv6");
@@ -250,9 +256,9 @@ List Bridge::commandList(int id,QString prefix)const{
         if(!d->cli){
             int pos=text.indexOf("  ");
             QString cmd=text.left(pos),hint=pos>=0?text.mid(pos).trimmed():QString();
-            auto keyword=cmd.section(' ',0,0);
             if(!cmd.startsWith(line,Qt::CaseInsensitive))continue;
-            QString insert=cmd.contains('<')||cmd.contains('|')?keyword:cmd.section('[',0,0).trimmed();
+            QString insert=cmd.section('[',0,0).section('<',0,0).trimmed();
+            if(insert.contains('|'))insert=cmd.section(' ',0,0);
             add(cmd,hint,insert+' ');continue;
         }
         auto word=text.section(' ',0,0);
@@ -274,7 +280,9 @@ QString Bridge::complete(int id,QString command)const{
     if(!d->pendingLogin.isEmpty()||(d->apps&&d->apps->terminal.active))return command;
     if(d->cli)return qs(d->cli->complete(command.toStdString()));
     QStringList matches;
-    for(QString word:{"ipconfig","curl","netstat","ss","route","arp","ping","tracert","nslookup","help","ntp","time","syslog","tftp","dir","type"})
+    if(d->host()&&d->host()->kind==Node::Kind::Server&&QStringLiteral("sysctl").startsWith(command,Qt::CaseInsensitive))
+        matches<<"sysctl";
+    for(QString word:{"ipconfig","curl","netstat","netsh","ss","route","arp","ping","tracert","nslookup","help","ntp","time","syslog","tftp","dir","type"})
         if(word.startsWith(command,Qt::CaseInsensitive))matches<<word;
     return matches.size()==1?matches.first()+" ":command;
 }
@@ -587,7 +595,7 @@ List Bridge::insert(const Map& doc,double dx,double dy){
         auto copyName=d.name();
         if(d.host()){
             resetAddresses|=!str(data,"ip").isEmpty();
-            auto err=d.configureHost({{"prefix",24},{"dhcp",flag(data,"dhcp")}},false);
+            auto err=d.configureHost({{"prefix",24},{"dhcp",flag(data,"dhcp")},{"metric",data.value("metric",10)}},false);
             for(auto entry:data["adapters"].toList()){
                 auto values=entry.toMap();
                 if(!err.isEmpty())break;
@@ -596,6 +604,7 @@ List Bridge::insert(const Map& doc,double dx,double dy){
                 err=d.configureHost({{"port",qs(d.host()->nic(d.modules).name)},{"prefix",24},{"dhcp",flag(values,"dhcp")},{"metric",values["metric"]}},false);
             }
             if(err.isEmpty()&&d.type=="server")err=d.services(data["services"].toMap());
+            if(err.isEmpty()&&!d.restoreHostOptions(data))return rollback("Не удалось перенести сетевые настройки узла.");
             if(err.isEmpty()&&data.contains("equipment")){
                 auto values=data["equipment"].toMap();values["action"]="settings";err=d.stationAction(values);
             }
@@ -1106,7 +1115,7 @@ bool Bridge::probe(int from,int to,QString portName,int family,QString sourcePor
             if(!it->second.running)it=jobs.erase(it);else ++it;
         }
         auto ident=a->host()->nextIdent;
-        a->host()->ping(destination,1,32,false,128,endpoints.bound);
+        a->host()->ping(destination,1,32,false,a->host()->defaultTtl(),endpoints.bound);
         if(ident==a->host()->nextIdent)return fail("Дождитесь окончания предыдущей проверки.");
         compare(ipText(destination),ipText(endpoints.bound.v?endpoints.bound:a->host()->sourceFor(destination)));
         probeIdent=ident;

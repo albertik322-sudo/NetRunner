@@ -9,9 +9,27 @@ void tagged(Octets& v,uint8_t kind,const Octets& data){
     v.push_back(kind);v.push_back(uint8_t(data.size()));v.insert(v.end(),data.begin(),data.end());
 }
 Mac address(const uint8_t* v){Mac m;std::copy_n(v,6,m.b.begin());return m;}
+bool blindSixGhzProbe(const Frame& f){
+    return f.kind==Kind::ProbeRequest&&f.band==60&&f.to.isBroadcast()&&f.bssid.isBroadcast()&&f.ssid.empty();
+}
+}
+Scan scanMode(int band,int primary){
+    // The selected AP is already operating. A client on a DFS primary
+    // first listens for its beacon. This is not a simulation of AP radar/CAC.
+    if(band==50&&((primary>=52&&primary<=64)||(primary>=100&&primary<=144)))
+        return Scan::Listen;
+    if(band==60)
+        return primary>=5&&primary<=229&&primary%16==5?Scan::NamedAfterDelay:Scan::Listen;
+    return band==24||band==50?Scan::Wildcard:Scan::Listen;
+}
+bool Frame::probes(Mac ap,int channel,const std::string& network)const{
+    return kind==Kind::ProbeRequest&&!blindSixGhzProbe(*this)&&!ap.isMulticast()&&!ap.isZero()
+        &&(to.isBroadcast()||to==ap)&&(bssid.isBroadcast()||bssid==ap)
+        &&(!primary||primary==channel)&&(ssid.empty()||ssid==network);
 }
 Octets Frame::bytes()const{
     if(ssid.size()>32||sequence>4095||from.isMulticast()||from.isZero())return {};
+    if(blindSixGhzProbe(*this))return {};
     Octets v;v.reserve(170);
     word(v,(uint16_t(kind)<<4)|(retry?0x800:0));
     word(v,to.isMulticast()?0:duration);addr(v,to);addr(v,from);addr(v,bssid);word(v,sequence<<4);
@@ -39,10 +57,20 @@ Octets Frame::bytes()const{
         if(!status&&(!aid||aid>2007))return {};
         word(v,status);word(v,status?0:aid|0xc000);
     }else tagged(v,0,Octets(ssid.begin(),ssid.end()));
-    // OFDM rates in units of 500 kbit/s. Bit 7 marks basic rates.
-    if(band!=60)tagged(v,1,{0x8c,18,0x98,36,0xb0,72,96,108});
-    if(discovery()&&band==24)tagged(v,3,{uint8_t(primary)});
+    // The AP marks the BSS basic set. The station only announces support.
+    // In a mixed ERP BSS the first four rates are DSSS / HR-DSSS.
+    const bool erp=mixed24&&band==24;
+    if(erp){
+        if(probe||request())tagged(v,1,{2,4,11,22,12,18,24,36});
+        else tagged(v,1,{0x82,0x84,0x8b,0x96,12,18,24,36});
+    }else if(probe||request())tagged(v,1,{12,18,24,36,48,72,96,108});
+    else tagged(v,1,{0x8c,18,0x98,36,0xb0,72,96,108});
+    if(erp&&probe)tagged(v,50,{48,72,96,108});
+    if(band==24&&(discovery()||(probe&&primary)))tagged(v,3,{uint8_t(primary)});
     if(kind==Kind::Beacon)tagged(v,5,{0,1,0,0}); // TIM, no buffered unicast
+    // Long preamble. No non-ERP stations associated, no protection requested.
+    if(erp&&discovery())tagged(v,42,{4});
+    if(erp&&!probe)tagged(v,50,{48,72,96,108});
     if(secure&&!probe&&!response()){
         const bool required=security==Security::Wpa3||security==Security::Owe;
         Octets rsn={1,0,0,15,172,4,1,0,0,15,172,4,1,0,0,15,172,uint8_t(security)};
@@ -77,7 +105,8 @@ Octets Frame::bytes()const{
                        0x42,0x43,94,0,0x62,0x32,47,0});
     return v;
 }
-std::optional<Frame> Frame::read(const Octets& v){
+std::optional<Frame> Frame::read(const Octets& v,int tunedBand,Octets* outRates){
+    if(outRates)outRates->clear();
     if(v.size()<24||v.size()>4096)return {};
     auto p=v.data();auto end=p+v.size();
     uint16_t fc=le(p),sc=le(p+22);
@@ -120,7 +149,9 @@ std::optional<Frame> Frame::read(const Octets& v){
         if(!f.status&&((p[3]&0xc0)!=0xc0||!f.aid||f.aid>2007))return {};
         p+=4;
     }
-    bool named=false,rates=false,six=false,advertised=false;
+    bool named=false,rates=false,extended=false,six=false,advertised=false;
+    Octets rateSet;
+    unsigned legacy=0;
     f.band=50;
     while(p<end){
         if(end-p<2||p[1]>end-p-2)return {};
@@ -128,11 +159,21 @@ std::optional<Frame> Frame::read(const Octets& v){
         if(id==0){
             if(named||n>32)return {};
             named=true;f.ssid.assign(reinterpret_cast<const char*>(p),n);
-        }else if(id==1){
-            if(rates||!n||n>8)return {};
-            rates=true;
+        }else if(id==1||id==50){
+            if(!n||(id==1?(rates||n>8):(!rates||extended)))return {};
+            if(id==1)rates=true;
+            else extended=true;
+            // Basic bits and the order in Supported/Extended Supported Rates
+            // may differ between the station and AP.
+            for(unsigned i=0;i<n;++i)switch(p[i]&127){
+            case 2: legacy|=1;break;
+            case 4: legacy|=2;break;
+            case 11:legacy|=4;break;
+            case 22:legacy|=8;break;
+            }
+            if(outRates)rateSet.insert(rateSet.end(),p,p+n);
         }else if(id==3){
-            if(n!=1||!p[0]||p[0]>14)return {};
+            if(f.primary||n!=1||!p[0]||p[0]>14)return {};
             f.primary=p[0];f.band=24;
         }else if(id==48){
             if(f.security!=Security::Open||n<20||le(p)!=1||le(p+6)!=1||le(p+12)!=1)return {};
@@ -154,7 +195,7 @@ std::optional<Frame> Frame::read(const Octets& v){
                     advertised=true;f.primary=p[7];f.width=20<<(p[8]&3);f.center=p[10]?p[10]:p[9];
                 }
             }else if(p[0]==59){
-                if(n!=3)return {};
+                if(six||n!=3)return {};
                 six=true;
             }
         }
@@ -162,10 +203,21 @@ std::optional<Frame> Frame::read(const Octets& v){
     }
     if(!f.response()&&(!named||(!probe&&f.ssid.empty())))return {};
     if(!probe&&!f.response()&&bool(f.capabilities&16)!=(f.security!=Security::Open))return {};
-    if(six){
+    // Multiband stations can include HE 6 GHz capabilities in a 2.4/5 GHz
+    // probe. Its receive channel, when known, takes precedence over that IE.
+    if(probe&&tunedBand){
+        if((tunedBand!=24&&tunedBand!=50&&tunedBand!=60)||(f.primary&&tunedBand!=24)
+           ||!rates||advertised||(tunedBand==60&&(!six||!f.he)))return {};
+        f.band=tunedBand;
+    }else if(six){
         if(!f.he||((f.response()||f.discovery())&&!advertised)||(!probe&&!f.response()&&!f.pmf))return {};
         f.band=60;
     }else if(!rates||advertised)return {};
+    if(legacy==15){
+        if((tunedBand&&tunedBand!=24)||advertised)return {};
+        f.band=24;f.mixed24=true;
+    }
+    if(outRates)*outRates=std::move(rateSet);
     return f;
 }
 } // namespace net::wlan

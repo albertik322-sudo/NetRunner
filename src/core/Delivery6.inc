@@ -114,7 +114,7 @@ void Stack::receive(int i,const uint8_t* b,size_t n,Mac src,bool internal){
             if(p[0]==128&&!p[1]){
                 Bytes msg(p,p+n);msg[0]=129;
                 node.decision="ICMPv6 · эхо-запрос доставлен, отправляем ответ.";
-                originate(h.src,msg,h.src.local()?i:-1,64,h.dst);
+                originate(h.src,msg,h.src.local()?i:-1,64,h.dst,false,h.traffic);
             }else if(!endpoints||!endpoints->control(i,h,p,n))echo(h,p,n);
         }else if(h.next==UDP){
             if(n<8||rd16(p+4)!=n||!rd16(p+6)||h.sum(p,n)){
@@ -242,7 +242,7 @@ Address Stack::sourceFor(int output,Address dst)const{
     }
     return best;
 }
-bool Stack::originate(Address dst,Bytes icmp,int port,uint8_t hops,Address src,bool destinationOptions){
+bool Stack::originate(Address dst,Bytes icmp,int port,uint8_t hops,Address src,bool destinationOptions,uint8_t traffic){
     auto r=lookup(dst,port);if(!r)return false;
     if(src.empty())src=sourceFor(r->port,dst);
     if(src.empty())return false;
@@ -250,7 +250,9 @@ bool Stack::originate(Address dst,Bytes icmp,int port,uint8_t hops,Address src,b
        dst==ping.destination&&rd16(icmp.data()+6)==ping.seq){
         ping.source=src;ping.egress=r->port;
     }
-    auto wire=Header{src,dst,ICMP,hops}.packet(std::move(icmp));
+    Header header{src,dst,ICMP,hops};
+    header.traffic=traffic;
+    auto wire=header.packet(std::move(icmp));
     if(wire.empty())return false;
     if(destinationOptions){
         if(wire.size()>40+65535-8)return false;
@@ -303,23 +305,24 @@ void Stack::error(int input,const Header& old,const uint8_t* b,int type,int code
     auto src=!old.dst.multicast()&&owns(old.dst)?old.dst:Address{};
     originate(old.src,icmp,old.src.local()?input:-1,64,src);
 }
-bool Stack::run(Address dst,int i,bool trace,int limit,int size,bool destinationOptions){
+bool Stack::run(Address dst,int i,bool trace,int limit,int size,bool destinationOptions,uint8_t traffic){
     if(!dst.usable()||size<0||size>(destinationOptions?65519:65527)||limit<1||limit>255||ping.waiting||i< -1||(i>=0&&!enabled(i)))return false;
     ping={};ping.destinationOptions=destinationOptions;ping.destination=dst;ping.port=i;ping.trace=trace;ping.limit=trace?1:limit;ping.size=size;
+    ping.traffic=traffic;
     probe();return true;
 }
-bool Stack::sendEcho(Address dst,uint16_t id,uint16_t sequence,const Bytes& data,int port,uint8_t hops,bool destinationOptions){
+bool Stack::sendEcho(Address dst,uint16_t id,uint16_t sequence,const Bytes& data,int port,uint8_t hops,bool destinationOptions,uint8_t traffic){
     if(!dst.usable()||data.size()>(destinationOptions?65519u:65527u)||!hops||port< -1||(port>=0&&!enabled(port)))return false;
     Bytes echo(data.size()+8);echo[0]=128;wr16(echo.data()+4,id);wr16(echo.data()+6,sequence);
     std::copy(data.begin(),data.end(),echo.begin()+8);
-    return originate(dst,std::move(echo),port,hops,{},destinationOptions);
+    return originate(dst,std::move(echo),port,hops,{},destinationOptions,traffic);
 }
 void Stack::probe(){
     ping.waiting=true;ping.since=now();ping.seq=uint16_t(++serial);
     ping.nd=ping.elapsed=0;ping.source={};ping.egress=-1;
     Bytes data(size_t(ping.size));
     for(size_t i=0;i<data.size();++i)data[i]='a'+i%26;
-    if(!sendEcho(ping.destination,0x4e54,ping.seq,data,ping.port,uint8_t(ping.limit),ping.destinationOptions)){
+    if(!sendEcho(ping.destination,0x4e54,ping.seq,data,ping.port,uint8_t(ping.limit),ping.destinationOptions,ping.traffic)){
         std::string reason=ping.destination.local()&&ping.port<0?"Укажите порт для локального адреса":"Нет маршрута или готового адреса IPv6";
         answer(ping.seq,{},reason,false);
     }else if(ping.waiting)arm(3*SEC);

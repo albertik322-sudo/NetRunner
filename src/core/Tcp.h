@@ -73,9 +73,9 @@ struct TcpHdr {
         wr16(p + 14, window);
         wr16(p + 16, 0); // checksum — считается отдельно с псевдозаголовком
         wr16(p + 18, urgPtr);
-        std::copy(options.begin(), options.end(), p + LEN);
-        // padding опций до кратности 4
-        for (size_t i = LEN + options.size(); i < dataOff; i++) p[i] = 0;
+        // Header options end on a 32-bit boundary. A bare RST has no tail.
+        for (size_t i = LEN; i < dataOff; ++i)
+            p[i] = i - LEN < options.size() ? options[i - LEN] : 0;
     }
 
     size_t paddedOptLen() const { return (options.size() + 3) / 4 * 4; }
@@ -186,7 +186,10 @@ inline uint16_t udpChecksumTx(Ipv4 src, Ipv4 dst, const uint8_t* udp, size_t len
 // ---------------- конфигурация стека (как у настоящих ОС) ----------------
 struct TcpCfg {
     // как в Linux
-    uint32_t rxWindow = 131070;     // 65535 << 1, per connection
+    // Explicit overrides are in payload bytes. The Linux server profile has
+    // a socket memory budget instead (Linux 6.12, tcp_rmem in the lab VM).
+    std::optional<uint32_t> rxWindow=131070u;
+    static constexpr uint32_t rmemDefault=128u*1024, rmemMax=6u*1024*1024;
     bool scaling=true,timestamps=true;
     uint16_t mssLocal = 1460;       // MTU 1500 - 40
     uint32_t rtoInitMs = 1000;      // RFC 6298: начальное RTO 1 с
@@ -202,6 +205,9 @@ struct TcpCfg {
     bool sack=true;
     bool ipv6=false;
     bool classicEcn=true;
+    bool passiveEcn=false,zeroTimestampOffset=false;
+    int ecnMode()const{return classicEcn?(passiveEcn?2:1):0;}
+    int timestampMode()const{return timestamps?(zeroTimestampOffset?2:1):0;}
     bool cubic=true,fastConvergence=true;
 };
 
@@ -243,6 +249,7 @@ struct TcpSeg {
     Ns sentAt = 0;            // когда последний раз отправлен
     int retries = 0;
     bool acked = false,resized=false,uniqueTime=true;
+    uint32_t pathId=0;
 };
 
 // ---------------- TCB: одно соединение ----------------
@@ -279,6 +286,10 @@ struct Tcb {
     bool timestamps=false,scaled=false;
     uint8_t sndShift=0,rcvShift=0;
     uint32_t rcvCapacity=65535,recent=0,tsOffset=0,lastAckSent=0,advertisedEnd=0;
+    Ns readSince=0,receiveRtt=0;
+    std::optional<Ns> receiveSince=std::nullopt;
+    uint32_t readPeak=0,readBytes=0,receiveTarget=0,receiveEcho=0;
+    bool tuneReceive=false;
     Ns recentAt=0;
     std::optional<uint32_t> pendingFin;
 
@@ -354,6 +365,21 @@ struct ClientPorts {
 class TcpStack {
 public:
     TcpCfg cfg;
+    // Both families share a host's handshake policy. A stack can restrict
+    // its local capabilities further, e.g. IPv6 without ECN support.
+    const TcpCfg* hostOptions=nullptr;
+    TcpCfg options()const{
+        auto result=cfg;
+        if(hostOptions){
+            result.classicEcn=cfg.classicEcn&&hostOptions->classicEcn;
+            result.passiveEcn=cfg.passiveEcn||hostOptions->passiveEcn;
+            result.sack=cfg.sack&&hostOptions->sack;
+            result.timestamps=cfg.timestamps&&hostOptions->timestamps;
+            result.scaling=cfg.scaling&&hostOptions->scaling;
+            result.zeroTimestampOffset=cfg.zeroTimestampOffset||hostOptions->zeroTimestampOffset;
+        }
+        return result;
+    }
     std::map<uint32_t, Tcb> conns;
     std::map<uint16_t, bool> listeners; // порт -> слушается
     uint32_t nextConnId = 1;
@@ -367,6 +393,8 @@ public:
     std::function<void(Ipv4 dst, Ipv4 srcIp, const std::vector<uint8_t>&,ecn::Code,uint8_t)> output;
     std::function<Ns()> now;
     std::function<unsigned(Ipv4,Ipv4)> routeMtu;
+    std::function<uint32_t(Ipv4,Ipv4)> identifyPath;
+    std::function<void(Ipv4,Ipv4,uint32_t)> confirmPath;
     // The transport demultiplexer needs only stable endpoint identities.
     // A native IPv6 socket table supplies its own pseudo-header function.
     std::function<uint16_t(Ipv4,Ipv4,const uint8_t*,size_t)> pseudo;
@@ -518,14 +546,16 @@ public:
         Tcb t;
         setAlgorithm(t,cfg.cubic);
         t.id = nextConnId++;
-        t.state = TcpState::SynSent;t.activeOpen=true;t.sack=cfg.sack;t.offeredEcn=cfg.classicEcn;
+        t.state = TcpState::SynSent;t.activeOpen=true;
+        t.offeredEcn=options().ecnMode()==1;
         t.localIp = srcIp; t.remoteIp = dstIp;
         t.localPort = srcPort; t.remotePort = dstPort;
         t.iss = genIsn();
         t.sndUna = t.iss;
         t.sndNxt = t.iss + 1;   // SYN занимает один номер
-        offerExtensions(t);
         t.rcvMss = uint16_t(interfaceMss(t.localIp,t.remoteIp));
+        offerExtensions(t);
+        initialWindow(t);
         t.cwnd = cfg.initialCwndSegs * t.sndMss;
         t.rto = cfg.rtoInitMs;
         // SYN-сегмент в очередь неподтверждённых
@@ -540,7 +570,15 @@ public:
 
     void unackedPush(Tcb& t, TcpSeg& seg) {
         seg.sentAt = now ? now() : 0;
+        if(identifyPath)seg.pathId=identifyPath(t.localIp,t.remoteIp);
         t.unacked.push_back(seg);
+    }
+
+    void confirmProgress(const Tcb& t)const{
+        if(!confirmPath||t.unacked.empty())return;
+        const auto& first=t.unacked.front();
+        if(first.pathId&&!first.retries&&!first.resized)
+            confirmPath(t.localIp,t.remoteIp,first.pathId);
     }
 
     uint16_t nextEphemeralPort() {
@@ -617,7 +655,7 @@ public:
         h.seq = seq; h.ack = ack;
         h.flags = TCP_RST | (withAck ? TCP_ACK : 0);
         h.window = 0;
-        std::vector<uint8_t> seg(TcpHdr::LEN);
+        std::vector<uint8_t> seg(h.headerLen());
         h.write(seg.data());
         wr16(seg.data() + 16, 0);
         wr16(seg.data() + 16, checksum(srcIp,dstIp,seg.data(),seg.size()));
@@ -673,8 +711,7 @@ public:
                 if (t.finQueued && !t.finSent && canSend > 0) {
                     TcpSeg fin;
                     fin.seq = t.sndNxt; fin.len = 1; fin.flags = TCP_FIN | TCP_ACK;
-                    fin.sentAt = now ? now() : 0;
-                    t.unacked.push_back(fin);
+                    unackedPush(t,fin);
                     buildAndSend(t, TCP_FIN, nullptr, 0, t.sndNxt);
                     t.sndNxt += 1;
                     t.finSent=true;
@@ -697,9 +734,11 @@ public:
             if(limited)t.limited+=seg.len;
             seg.flags = TCP_ACK | TCP_PSH;
             seg.data.assign(t.sendBuf.begin(), t.sendBuf.begin() + chunk);
-            seg.sentAt = instant;t.lastFresh=instant;
+            t.lastFresh=instant;
+            seg.sentAt=instant;
+            if(identifyPath)seg.pathId=identifyPath(t.localIp,t.remoteIp);
             buildAndSend(t, seg.flags, seg.data.data(), chunk, seg.seq, true);
-            t.unacked.push_back(seg);
+            t.unacked.push_back(std::move(seg));
             t.sendBuf.erase(t.sendBuf.begin(), t.sendBuf.begin() + chunk);
             t.sndNxt += uint32_t(chunk);
             armRto(t);
@@ -757,7 +796,10 @@ public:
         size_t n = std::min(maxLen, t.recvBuf.size());
         std::vector<uint8_t> out(t.recvBuf.begin(), t.recvBuf.begin() + n);
         t.recvBuf.erase(t.recvBuf.begin(), t.recvBuf.begin() + n);
-        if (n && t.state!=TcpState::Closed && t.state!=TcpState::TimeWait)replenish(t);
+        if (n && t.state!=TcpState::Closed && t.state!=TcpState::TimeWait){
+            receiveSample(t,uint32_t(n));
+            replenish(t);
+        }
         return out;
     }
 
@@ -863,7 +905,7 @@ public:
         setAlgorithm(t,cfg.cubic);
         t.id = nextConnId++;
         t.state = TcpState::SynReceived;
-        t.ecnOk=cfg.classicEcn&&(h.flags&TCP_ECN)==TCP_ECN;
+        t.ecnOk=options().classicEcn&&(h.flags&TCP_ECN)==TCP_ECN;
         t.localIp = dstIp; t.remoteIp = srcIp;
         t.localPort = h.dport; t.remotePort = h.sport;
         t.iss = genIsn();
@@ -871,18 +913,18 @@ public:
         t.sndNxt = t.iss + 1;
         t.irs = h.seq;
         t.rcvNxt = h.seq + 1;
-        offerExtensions(t);
         t.rcvMss = uint16_t(interfaceMss(t.localIp,t.remoteIp));
+        offerExtensions(t);
         negotiateExtensions(t,h);
+        initialWindow(t);
         t.sndMss=effective(t,h.mssOption().value_or(defaultMss()));
-        t.sack=cfg.sack&&h.sackPermitted();t.sndWnd=t.maxWnd=h.window;
+        t.sndWnd=t.maxWnd=h.window;
         t.windowSeq=h.seq;
         t.cwnd = cfg.initialCwndSegs * t.sndMss;
         t.rto = cfg.rtoInitMs;
         TcpSeg synack;
         synack.seq = t.iss; synack.len = 1; synack.flags = TCP_SYN | TCP_ACK;
-        synack.sentAt = now ? now() : 0;
-        t.unacked.push_back(synack);
+        unackedPush(t,synack);
         conns[t.id] = t;
         Tcb& ref = conns[t.id];
         buildAndSend(ref, TCP_SYN, nullptr, 0, ref.iss);
@@ -938,7 +980,7 @@ public:
             t.state=TcpState::SynReceived;t.irs=h.seq;t.rcvNxt=h.seq+1;
             negotiateExtensions(t,h);
             t.ecnOk=t.offeredEcn&&(h.flags&TCP_ECN)==TCP_ECN;
-            t.sndMss=effective(t,h.mssOption().value_or(defaultMss()));t.sack=cfg.sack&&h.sackPermitted();
+            t.sndMss=effective(t,h.mssOption().value_or(defaultMss()));
             t.cwnd=cfg.initialCwndSegs*t.sndMss;
             if(!t.unacked.empty())t.unacked.front().flags=TCP_SYN|TCP_ACK;
             buildAndSend(t,TCP_SYN,nullptr,0,t.iss);return;
@@ -975,15 +1017,16 @@ public:
                         negotiateExtensions(t,h);
                         t.ecnOk=t.offeredEcn&&(h.flags&TCP_ECN)==TCP_ECE;
                         t.sndUna = h.ack;
+                        confirmProgress(t);
                         t.irs = h.seq;
                         t.rcvNxt = h.seq + 1;
                         t.sndWnd = t.maxWnd = h.window;
                         t.sndMss=effective(t,h.mssOption().value_or(defaultMss()));
-                        t.sack=cfg.sack&&h.sackPermitted();
                         t.windowSeq=h.seq;t.windowAck=h.ack;
                         t.cwnd = cfg.initialCwndSegs * t.sndMss;
                         handshakeRtt(t);
                         t.state = TcpState::Established;
+                        startReceive(t);
                         t.events.push_back({SockEvent::Connected, 0});
                         sendAck(t);
                         pushData(t);
@@ -998,10 +1041,12 @@ public:
                 if (h.ack==t.sndNxt) {
                     if(syn&&(h.flags&TCP_ECN)!=TCP_ECE)t.ecnOk=false;
                     t.sndUna = h.ack;
+                    confirmProgress(t);
                     t.sndWnd = uint32_t(h.window)<<(syn?0:t.sndShift);
                     t.maxWnd=std::max(t.maxWnd,t.sndWnd);
                     t.windowSeq=h.seq;t.windowAck=h.ack;handshakeRtt(t);
                     t.state = TcpState::Established;
+                    startReceive(t);
                     t.events.push_back({t.activeOpen?SockEvent::Connected:SockEvent::AcceptReady,0});
                     if(syn)sendAck(t);
                     pushData(t);
@@ -1044,6 +1089,7 @@ public:
                     if (newAck) {
                         uint32_t ackedBytes = h.ack - t.sndUna;
                         t.sndUna = h.ack;
+                        confirmProgress(t);
                         ackUnacked(t,h.ack,h.timestamp());
                         t.dupAcks = 0;t.limited=0;
                         if(t.timedOut&&seqGe(t.sndUna,t.recover))t.timedOut=false;
@@ -1136,6 +1182,7 @@ public:
             }
             if(t.rcvNxt!=previousNxt){
                 t.rcvWnd-=t.rcvNxt-previousNxt;
+                measureReceive(t,h,dataLen);
                 t.events.push_back({SockEvent::DataReady,uint32_t(t.recvBuf.size())});
                 if(gap)sendAck(t);else scheduleDelayedAck(t);
             }else sendAck(t);

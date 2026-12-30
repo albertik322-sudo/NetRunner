@@ -251,8 +251,40 @@ static void commands(){
     EXPECT(!restored.eigrpAs&&restored.eigrpNetworks.empty()&&restored.passiveEigrp.empty());
     EXPECT(!restored.ifaces[1].delay&&!restored.ifaces[1].bandwidth);
 }
+static void holdDeadline(bool update){
+    Lab l;Router a,b;Host lan;
+    l.router(a,{"10.17.0.1"});l.router(b,{"10.17.0.2","10.17.2.1"});
+    l.pc(lan,"10.17.2.2","10.17.2.1");
+    l.wire(a,0,b,0);l.wire(b,1,lan,0);
+    b.passiveEigrp.insert(1);b.eigrpIntervals[{0,120}]={2,7};
+    a.refreshRoutingLinks();l.run(375*MS);b.refreshRoutingLinks();
+    l.run(4*SEC+250*MS);
+    Router::EigrpKey peer{0,b.ifaces[0].ip};
+    Route route;
+    EXPECT(a.eigrpPeers.count(peer)&&a.lookup(lan.ip,route)&&route.origin=='D');
+    auto lastHello=a.eigrpPeers.at(peer).seen;
+    if(update){
+        // A reliable UPDATE received after the last Hello also renews Hold.
+        b.ifaces[1].delay=37;b.eigrpRescan();l.run(50*MS);
+        EXPECT(a.eigrpPeers.at(peer).seen>lastHello);
+    }
+    const auto& state=a.eigrpPeers.at(peer);
+    EXPECT(state.hold==7&&state.pending.empty());
+    auto due=state.seen+7*SEC;
+    l.cables[0]->profile.berExponent=1;
+    EXPECT(l.e.runUntil(due-1,120000));
+    EXPECT(a.eigrpPeers.count(peer)&&a.lookup(lan.ip,route));
+    for(int n=0;n<10000&&a.eigrpPeers.count(peer);++n)if(!l.e.step(due+2*SEC))break;
+    std::cout<<"EIGRP Hold after "<<(update?"UPDATE":"HELLO")<<" error "
+             <<(double(l.e.now())-double(due))/MS<<" ms\n";
+    EXPECT(l.e.now()==due);
+    EXPECT(!a.eigrpPeers.count(peer)&&!a.lookup(lan.ip,route)&&a.online(0));
+    l.cables[0]->profile.berExponent=0;l.run(9*SEC);
+    EXPECT(a.eigrpPeers.at(peer).ready()&&a.lookup(lan.ip,route));
+}
 #include "EigrpConvergence.inc"
 int main(){
+    holdDeadline(false);holdDeadline(true);
     encoding();chain();diamond();reliability();commands();stub();largeUpdate();
     stuck(0);stuck(1);stuck(2);retryLimit();
     std::cout<<checks<<" checks, "<<failures<<" failures\n";

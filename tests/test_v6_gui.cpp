@@ -40,6 +40,11 @@ int main(int argc,char** argv){
     }
     EXPECT(sawNonce);
     b.execute(1,"ping -6 "+addr(2));b.advance(SEC);EXPECT(flag(status(1),"ok"));
+    b.execute(1,"ping -6 -Q 0xB8 "+addr(2));b.advance(SEC);
+    EXPECT(flag(status(1),"ok")&&num(status(1),"traffic",-1)==184);
+    b.execute(1,"ping -6 -Q 256 "+addr(2));EXPECT(b.output(1).contains("0..255"));
+    b.execute(1,"ping -6 "+addr(2));b.advance(SEC);
+    EXPECT(flag(status(1),"ok")&&num(status(1),"traffic",-1)==0);
     b.execute(1,"ipconfig /6\nroute print -6\nnetsh interface ipv6 show neighbors\ntracert -6 "+addr(2));
     b.advance(SEC);EXPECT(flag(status(1),"trace")&&flag(status(1),"ok"));
     EXPECT(b.output(1).contains("SLAAC")&&b.output(1).contains("fe80::")&&b.output(1).contains("Hop Limit"));
@@ -127,6 +132,7 @@ int main(int argc,char** argv){
     QString body="<p>v6home</p>"+QString(12500,'W');
     QString zone="AAAA campus.test 2001:db8:14::3 600\nA campus.test 10.1.0.2\nA second.test 10.1.0.2\n"
                  "AAAA second.test 2001:db8:14::99\nAAAA missing.test 2001:db8:14::99\n"
+                 "SRV _sip._tcp.campus.test 10 5 5060 campus.test 300\n"
                  "PTR 3.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.4.1.0.0.8.b.d.0.1.0.0.2.ip6.arpa campus.test";
     EXPECT(b.configure(2,{{"op","services"},{"dnsOn",true},{"zone",zone},{"page",body},{"http",true}}));
     EXPECT(b.configure(2,{{"op","apps"},{"action","settings"},{"https",true},{"names","campus.test,second.test,2001:db8:14::3"}}));
@@ -145,6 +151,16 @@ int main(int argc,char** argv){
                 if(str(layer.toMap(),"name").contains(family))return true;
         return false;
     };
+    b.execute(1,"ping -6 2001:db8:14::3");b.advance(7*SEC);
+    bool validating=false,compactReply=false;
+    for(auto raw:b.events("NDP",0)){
+        for(auto layer:b.details(raw.toMap()["serial"].toULongLong())["layers"].toList()){
+            const auto part=layer.toMap();
+            validating|=str(part,"fields").contains("NS · проверка соседа")&&str(part,"why").contains("MAC уже известен");
+            compactReply|=str(part,"fields").contains("NA · ответ соседа")&&str(part,"why").contains("MAC уже был");
+        }
+    }
+    EXPECT(validating&&compactReply);
     auto firstPage=visit("http://[2001:db8:14::3]/");
     EXPECT(str(firstPage,"family")=="IPv6"&&str(firstPage,"status")=="200"&&b.webPage(1)==body);
     EXPECT(hasPacket("HTTP","IPv6"));
@@ -160,8 +176,12 @@ int main(int argc,char** argv){
     auto answer=dig("nslookup -6 -vc -type=A campus.test 2001:db8:14::3");
     EXPECT(answer.contains("TCP/53")&&answer.contains("10.1.0.2"));
     EXPECT(dig("nslookup -6 2001:db8:14::3").contains("campus.test"));
+    EXPECT(dig("nslookup -6 -vc -type=SRV _sip._tcp.campus.test").contains("10 5 5060 campus.test"));
     EXPECT(dig("nslookup campus.test").contains("AAAA   2001:db8:14::3"));
     EXPECT(dig("curl -6 -r 0-12 http://campus.test").contains("<p>v6home</p>"));
+    auto rangedHead=dig("curl -6 -I -r 0-12 http://campus.test");
+    EXPECT(rangedHead.contains("HTTP/1.1 200")&&rangedHead.contains("Content-Length: "+QString::number(body.toUtf8().size())));
+    EXPECT(!rangedHead.contains("Content-Range:")&&!rangedHead.contains("<p>v6home</p>"));
     EXPECT(dig("curl -6 -I https://campus.test").contains("HTTP/1.1 200"));
     EXPECT(dig("netstat -6").contains("IPv6   TCP"));
     EXPECT(dig("ping -6 campus.test").contains("→  2001:db8:14::3")&&flag(status(1),"ok"));

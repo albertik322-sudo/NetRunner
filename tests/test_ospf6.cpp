@@ -141,6 +141,67 @@ static void minArrival(){
     EXPECT(current.wire==next&&neighbor.wanted.empty()&&neighbor.outstanding.empty());
     EXPECT(proc.stats.sent[5]==acks+1);
 }
+static void sequenceRollover(bool localRefresh){
+    Lab l;l.link(0,0,1,0,circuit());l.link(0,1,2,0,circuit());l.run(12*SEC);
+    auto& local=l.proc(0);auto& peer=local.neighbors.at({0,2});
+    o::Key own{0,-1,o::routerType,0,1};
+    auto seq=[&](int router){
+        const auto& db=l.proc(router).database;
+        auto it=db.find(own);
+        EXPECT(it!=db.end());
+        return it==db.end()?0x80000000u:rd32(it->second.wire.data()+12);
+    };
+    auto previous=local.database.at(own).wire;
+    EXPECT(previous.size()>=40);
+    if(previous.size()<40)return;
+    auto retained=[&](uint32_t number){
+        auto copy=previous;
+        wr16(copy.data()+26,99); // Obsolete cost from before the restart.
+        wr32(copy.data()+12,number);ospf_wire::checksum(copy);
+        B body{0,0,0,1};body.insert(body.end(),copy.begin(),copy.end());
+        v6::Header h{peer.source,o::allSpf,89,1};
+        auto packet=o::packet(h,4,2,0,0,body);
+        local.receive(0,h,packet.data()+40,packet.size()-40);
+        return copy;
+    };
+    retained(0xfffffffeu);l.run(6*SEC);
+    EXPECT(seq(0)==0xffffffffu);
+    EXPECT(local.configure(0,circuit(0,2)));l.run(6*SEC);
+    EXPECT(seq(0)==0u&&seq(1)==0u);
+    EXPECT(local.configure(0,circuit(0,3)));l.run(6*SEC);
+    EXPECT(seq(0)==1u&&seq(1)==1u&&seq(2)==1u);
+    if(localRefresh){
+        retained(0x7ffffffeu);l.run(6*SEC);
+        EXPECT(seq(0)==0x7fffffffu&&seq(1)==0x7fffffffu&&seq(2)==0x7fffffffu);
+    }
+
+    // Drop exactly one LS Ack for the MaxSequenceNumber flush. The other
+    // neighbor's ACK must not release a new instance while this one is pending.
+    bool lost=false;
+    auto receive=l.r[0].receive6;
+    l.r[0].receive6=[&](int i,const uint8_t* p,size_t n,Mac src){
+        if(!lost&&i==0&&n>=76&&p[6]==89&&p[41]==5&&rd16(p+56)==ospf_wire::maxAge&&rd32(p+68)==0x7fffffffu){
+            lost=true;return;
+        }
+        receive(i,p,n,src);
+    };
+    auto flush=localRefresh?local.database.at(own).wire:retained(0x7fffffffu);
+    if(localRefresh)EXPECT(local.configure(0,circuit(0,4)));
+    wr16(flush.data(),ospf_wire::maxAge);
+    auto retries=local.stats.retries;
+    l.run(300*MS);
+    EXPECT(lost&&!local.database.count(own)&&!l.proc(1).database.count(own)&&!l.proc(2).database.count(own));
+    EXPECT(peer.pending.count(own)&&peer.pending.at(own).wire==flush);
+    EXPECT(!local.neighbors.at({1,3}).pending.count(own));
+    retained(0x7ffffffeu);l.run(300*MS);
+    EXPECT(!local.database.count(own)&&peer.pending.count(own)&&peer.pending.at(own).wire==flush);
+    l.run(3*SEC);
+    l.r[0].receive6=receive;
+    EXPECT(local.stats.retries>retries&&!peer.pending.count(own));
+    for(int i=0;i<3;++i)EXPECT(seq(i)==0x80000001u);
+    EXPECT(local.database.count(own)&&rd16(local.database.at(own).wire.data()+26)==(localRefresh?4:3));
+    EXPECT(local.full()==2&&l.proc(1).full()==1&&l.proc(2).full()==1&&!l.bad);
+}
 static void triangle(){
     {
         Lab p;p.link(0,0,1,0,circuit(0,4));p.host(0,1,true);p.host(1,1,false);p.run(14*SEC);
@@ -434,6 +495,7 @@ static void jumboHello(){
 #include "External6.inc"
 int main(){
     extensionCodec();externalBackbone();externalChoices();externalForwarding();
-    codec();minArrival();jumboHello();ring();triangle();unnumbered();parallel();backbone();lan();faults();
+    codec();minArrival();sequenceRollover(false);sequenceRollover(true);
+    jumboHello();ring();triangle();unnumbered();parallel();backbone();lan();faults();
     std::cout<<checks<<" OSPFv3 checks, "<<failures<<" failures\n";return failures?1:0;
 }

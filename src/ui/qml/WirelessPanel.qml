@@ -4,8 +4,16 @@ import QtQuick.Layouts
 Column {
     id:wifi
     required property var app
+    readonly property var backend:sim
     property int uid:app.selected
     property var setup:app.info.radio||({})
+    // Live observations can change while the user is editing a radio profile.
+    // Only re-read form values on selection, commit, undo or redo.
+    property int settingsRevision:0
+    readonly property var savedRadio:{
+        const revision=settingsRevision
+        return uid>0?(backend.info(uid).radio||{}):{}
+    }
     readonly property bool guided:app.study.focusForm&&!ap
     property bool ap:app.info.type==="ap"
     property bool shown:false
@@ -39,7 +47,7 @@ Column {
         // The extra power and mode controls can make the key a full screen below the SSID.
         app.revealGoal(keyTitle.visible?keyTitle:key)
     }
-    property var scan:{let r=app.revision;return ap?[]:sim.surveyBand(uid,[0,24,50,60][clientBand.currentIndex]||0)}
+    property var scan:{let r=app.revision;return ap?[]:backend.surveyBand(uid,[0,24,50,60][clientBand.currentIndex]||0)}
     property var stations:ap?app.board.points.filter(d=>d.ap===uid):[]
     readonly property var others:ap&&setup.measured&&stations.length?
         app.board.points.filter(d=>d.ap&&d.ap!==uid&&app.board.nodes[d.ap]?.measured&&app.board.nodes[d.ap]?.band===setup.band):[]
@@ -58,7 +66,7 @@ Column {
         if(!spectrum||!ap)return []
         const change={dbm:txLevel,storey:level.currentIndex+1,load:Number(duty.text),reflections:reflect.checked,
                       measured:actual.checked,wifi6:six||highEfficiency.checked}
-        return sim.forecastChannels(uid,chosenBand,bandwidth,change)
+        return backend.forecastChannels(uid,chosenBand,bandwidth,change)
     }
     readonly property var best:channelInfo.slice().sort((a,b)=>
         (b.score-a.score)||((a.rise||0)-(b.rise||0))||(Math.abs(a.channel-Number(channel.currentText))-Math.abs(b.channel-Number(channel.currentText))))[0]
@@ -75,7 +83,7 @@ Column {
         let v=app.revision
         if(ap||!setup.enabled)return null
         let p=app.board.pos(uid)
-        return sim.measureFor(p.x,p.y,setup.ap||0,setup.powerDbm??15,uid).find(s=>s.ssid===setup.ssid&&(!setup.band||s.band===setup.band))||null
+        return backend.measureFor(p.x,p.y,setup.ap||0,setup.powerDbm??15,uid).find(s=>s.ssid===setup.ssid&&(!setup.band||s.band===setup.band))||null
     }
     function bandName(value){return value===60?"6 ГГц":value===50?"5 ГГц":"2,4 ГГц"}
     property int previewOwner:0
@@ -104,23 +112,28 @@ Column {
             values.load=Number(duty.text)
             values.measured=actual.checked
             values.trustDscp=priority.checked
+            values.mixed24=chosenBand===24&&mixed.checked
             if(six)values.unsolicited=discovery.checked
         }else values.band=[0,24,50,60][clientBand.currentIndex]||0
         values.powerDbm=txLevel
         values.storey=level.currentIndex+1
-        if(sim.configure(uid,values)){
+        if(backend.configure(uid,values)){
             clearForecast()
             if(guided)app.study.saved=true
-            app.message(!on.checked?"Радиомодуль выключен":ap?"Параметры передатчика применены":sim.running?"Проверяем подключение":"Для подключения запустите симуляцию")
+            app.message(!on.checked?"Радиомодуль выключен":ap?"Параметры передатчика применены":backend.running?"Проверяем подключение":"Для подключения запустите симуляцию")
             app.board.suppressCoverage=false
             if(ap&&app.board.fitted)Qt.callLater(app.board.fit)
         }
     }
     spacing:11
     component Caption:Txt {font.pixelSize:12;muted:true;strong:true}
+    Connections {
+        target:wifi.backend
+        function onEdited(){wifi.settingsRevision++}
+    }
     RowLayout{
         width:parent.width
-        Check {id:on;objectName:text;help:wifi.ap?"Выключите радио, чтобы увидеть потерю связи и переход к другой точке.":"При включении используется беспроводной интерфейс wlan0.";checked:!!wifi.setup.enabled;text:wifi.ap?"Радиомодуль":"Использовать Wi-Fi";Layout.fillWidth:true}
+        Check {id:on;objectName:text;help:wifi.ap?"Выключите радио, чтобы увидеть потерю связи и переход к другой точке.":"При включении используется беспроводной интерфейс wlan0.";checked:!!wifi.savedRadio.enabled;text:wifi.ap?"Радиомодуль":"Использовать Wi-Fi";Layout.fillWidth:true}
         Glyph {symbol:on.checked?"wifi-high":"wifi-slash";ink:on.checked?Theme.device("ap"):Theme.sub;size:20}
     }
     Para {
@@ -140,7 +153,7 @@ Column {
         Column {
             visible:!wifi.ap;width:parent.width;spacing:6
             Caption {visible:!wifi.guided;text:"Диапазон приёмника"}
-            Choice {id:clientBand;visible:!wifi.guided;help:"Ноутбук будет искать точки с этим именем только в выбранном диапазоне.";model:["Все диапазоны","Только 2,4 ГГц","Только 5 ГГц","Только 6 ГГц"];width:parent.width;currentIndex:Math.max(0,[0,24,50,60].indexOf(wifi.setup.band));onActivated:wifi.syncSecurity()}
+            Choice {id:clientBand;visible:!wifi.guided;help:"Ноутбук будет искать точки с этим именем только в выбранном диапазоне.";model:["Все диапазоны","Только 2,4 ГГц","Только 5 ГГц","Только 6 ГГц"];width:parent.width;currentIndex:Math.max(0,[0,24,50,60].indexOf(wifi.savedRadio.band));onActivated:wifi.syncSecurity()}
             Txt {visible:!wifi.guided;text:"В зоне покрытия";strong:true}
             Para {visible:wifi.scan.length===0;text:"Нет доступных точек. Проверьте диапазон, расстояние и преграды на пути сигнала."}
             Repeater {
@@ -179,26 +192,26 @@ Column {
             }
         }
         Caption {visible:!wifi.guided;text:"Имя сети (SSID)"}
-        Field {id:ssid;visible:!wifi.guided;help:"Имя сети должно точно совпадать на точке и ноутбуке.";objectName:"ssid";width:parent.width;text:wifi.setup.ssid||"";placeholderText:"Например, Campus";maximumLength:32}
+        Field {id:ssid;visible:!wifi.guided;help:"Имя сети должно точно совпадать на точке и ноутбуке.";objectName:"ssid";width:parent.width;text:wifi.savedRadio.ssid||"";placeholderText:"Например, Campus";maximumLength:32}
         RowLayout{
             visible:wifi.ap;width:parent.width;spacing:9
             ColumnLayout {
                 Layout.fillWidth:true
                 Caption {text:"Диапазон"}
-                Choice {id:band;help:"Сравните покрытие 2,4, 5 и 6 ГГц. Обратите внимание на участки за стенами.";objectName:"apBand";model:["2,4 ГГц","5 ГГц","6 ГГц"];currentIndex:Math.max(0,[24,50,60].indexOf(wifi.setup.band));Layout.fillWidth:true;Layout.preferredWidth:103
+                Choice {id:band;help:"Сравните покрытие 2,4, 5 и 6 ГГц. Обратите внимание на участки за стенами.";objectName:"apBand";model:["2,4 ГГц","5 ГГц","6 ГГц"];currentIndex:Math.max(0,[24,50,60].indexOf(wifi.savedRadio.band));Layout.fillWidth:true;Layout.preferredWidth:103
                     onActivated:{channel.currentIndex=wifi.six?1:0;widthSelect.currentIndex=0;wifi.syncSecurity();Qt.callLater(wifi.forecast)}
                 }
             }
             ColumnLayout {
                 Layout.fillWidth:true
                 Caption {text:"Канал"}
-                Choice {id:channel;help:"Рабочий канал точки. Ниже можно сравнить загруженность соседних каналов.";objectName:"apChannel";onActivated:Qt.callLater(wifi.forecast);model:wifi.rfChannels.map(x=>String(x));currentIndex:Math.max(0,wifi.rfChannels.indexOf(wifi.setup.channel));Layout.fillWidth:true;Layout.preferredWidth:70}
+                Choice {id:channel;help:"Рабочий канал точки. Ниже можно сравнить загруженность соседних каналов.";objectName:"apChannel";onActivated:Qt.callLater(wifi.forecast);model:wifi.rfChannels.map(x=>String(x));currentIndex:Math.max(0,wifi.rfChannels.indexOf(wifi.savedRadio.channel));Layout.fillWidth:true;Layout.preferredWidth:70}
             }
             ColumnLayout {
                 Layout.fillWidth:true
                 Caption {text:"МГц"}
                 Choice {id:widthSelect;help:"Широкая полоса может передать больше данных, но захватывает соседние каналы.";objectName:"apWidth";model:band.currentIndex?(wifi.six||highEfficiency.checked?["20","40","80","160"]:["20","40","80"]):["20","40"];onActivated:{if(channel.currentIndex<0)channel.currentIndex=0;Qt.callLater(wifi.forecast)}
-                    currentIndex:Math.max(0,model.indexOf(String(wifi.setup.width||20)));Layout.fillWidth:true;Layout.preferredWidth:64}
+                    currentIndex:Math.max(0,model.indexOf(String(wifi.savedRadio.width||20)));Layout.fillWidth:true;Layout.preferredWidth:64}
             }
         }
         Para {
@@ -218,17 +231,17 @@ Column {
             ColumnLayout{
                 Layout.fillWidth:true
                 Caption {text:"Мощность  ·  дБм"}
-                Field {id:power;onTextEdited:wifi.forecast();objectName:"rfPower";text:String(Math.round((wifi.setup.powerDbm??15)*10)/10);Layout.fillWidth:true;Layout.preferredWidth:104;help:"От −5 до 32 дБм в учебной модели. Удвоение мощности добавляет около 3 дБ."}
+                Field {id:power;onTextEdited:wifi.forecast();objectName:"rfPower";text:String(Math.round((wifi.savedRadio.powerDbm??15)*10)/10);Layout.fillWidth:true;Layout.preferredWidth:104;help:"От −5 до 32 дБм в учебной модели. Удвоение мощности добавляет около 3 дБ."}
             }
             ColumnLayout{
                 Layout.fillWidth:true
                 visible:wifi.ap
                 Caption {text:"Загрузка  ·  %"}
-                Field {id:duty;objectName:"airtime";onTextEdited:wifi.forecast();text:String(wifi.setup.load??10);Layout.fillWidth:true;Layout.preferredWidth:97;help:"0–95%. Доля времени, занятого фоновыми передачами этой точки."}
+                Field {id:duty;objectName:"airtime";onTextEdited:wifi.forecast();text:String(wifi.savedRadio.load??10);Layout.fillWidth:true;Layout.preferredWidth:97;help:"0–95%. Доля времени, занятого фоновыми передачами этой точки."}
             }
         }
         Check {
-            id:actual;objectName:"measuredRadio";visible:wifi.ap&&wifi.tuning;checked:!!wifi.setup.measured
+            id:actual;objectName:"measuredRadio";visible:wifi.ap&&wifi.tuning;checked:!!wifi.savedRadio.measured
             width:parent.width;text:"Расчёт по измерениям";onClicked:wifi.forecast()
             help:"Свободный путь по МСЭ, чувствительность по данным NXP. Отдельно проверяется ответ ноутбука. Снятый флажок сохраняет прежнюю калибровку упражнений."
         }
@@ -239,7 +252,7 @@ Column {
             Caption {text:"Этаж";Layout.fillWidth:true}
             Choice {
                 id:level;objectName:"radioStorey";Layout.preferredWidth:135
-                model:wifi.app.board.storeyNames;currentIndex:(wifi.setup.storey||1)-1
+                model:wifi.app.board.storeyNames;currentIndex:(wifi.savedRadio.storey||1)-1
                 onActivated:wifi.forecast()
                 help:"Между этажами 3 м. Перекрытие из бетона толщиной 203 мм ослабляет сигнал. Отдельно укажите этаж клиента и стен."
             }
@@ -248,32 +261,38 @@ Column {
         Column {
             width:parent.width;visible:modeButton.checked&&!wifi.guided;spacing:7
             Check {
+                id:mixed;objectName:"radioMixed24";width:parent.width
+                visible:wifi.ap&&wifi.chosenBand===24;checked:!!wifi.savedRadio.mixed24
+                text:"Совместимость 802.11b/g"
+                help:"На 2,4 ГГц маяки и групповые кадры идут на 1 Мбит/с и дольше занимают эфир. Скорость данных Wi-Fi 4 и 6 сохраняется. Отдельных клиентов 802.11b в модели нет."
+            }
+            Check {
                 id:discovery;objectName:"sixDiscovery";visible:wifi.ap&&wifi.six;width:parent.width
-                checked:wifi.setup.unsolicited!==false;text:"Ускорять поиск сети на 6 ГГц"
+                checked:wifi.savedRadio.unsolicited!==false;text:"Ускорять поиск сети на 6 ГГц"
                 help:"Точка дополнительно объявляет сеть каждые 20,48 мс. Без этих объявлений клиент ждёт маяк или посылает запрос с именем сети на канале PSC, например 5 или 21."
             }
-            Check {id:highEfficiency;objectName:"radioHE";onClicked:Qt.callLater(wifi.forecast);width:parent.width;text:wifi.six?"Wi-Fi 6E · 802.11ax":"Wi-Fi 6 · 802.11ax";enabled:!wifi.six;checked:wifi.six||wifi.setup.wifi6!==false}
+            Check {id:highEfficiency;objectName:"radioHE";onClicked:Qt.callLater(wifi.forecast);width:parent.width;text:wifi.six?"Wi-Fi 6E · 802.11ax":"Wi-Fi 6 · 802.11ax";enabled:!wifi.six;checked:wifi.six||wifi.savedRadio.wifi6!==false}
             RowLayout{
                 width:parent.width;visible:wifi.six||highEfficiency.checked
                 ColumnLayout {
                     Layout.fillWidth:true
                     Caption {text:"Потоки"}
-                    Choice {id:streamCount;Layout.fillWidth:true;Layout.preferredWidth:76;model:["1","2","3","4"];currentIndex:(wifi.setup.streams||1)-1;help:"Сколько независимых потоков поддерживает антенная система. Учитываются возможности обеих сторон."}
+                    Choice {id:streamCount;Layout.fillWidth:true;Layout.preferredWidth:76;model:["1","2","3","4"];currentIndex:(wifi.savedRadio.streams||1)-1;help:"Сколько независимых потоков поддерживает антенная система. Учитываются возможности обеих сторон."}
                 }
                 ColumnLayout {
                     visible:wifi.ap;Layout.fillWidth:true
                     Caption {text:"Интервал, мкс"}
-                    Choice {id:guardTime;Layout.fillWidth:true;Layout.preferredWidth:105;model:["0,8","1,6","3,2"];currentIndex:Math.max(0,[800,1600,3200].indexOf(wifi.setup.guardNs));help:"Защитный интервал между символами. Больший запас по задержке снижает физическую скорость."}
+                    Choice {id:guardTime;Layout.fillWidth:true;Layout.preferredWidth:105;model:["0,8","1,6","3,2"];currentIndex:Math.max(0,[800,1600,3200].indexOf(wifi.savedRadio.guardNs));help:"Защитный интервал между символами. Больший запас по задержке снижает физическую скорость."}
                 }
             }
             Check {
                 id:priority;objectName:"radioPriority";visible:wifi.ap;width:parent.width
-                text:"Учитывать приоритет трафика";checked:wifi.setup.trustDscp!==false
+                text:"Учитывать приоритет трафика";checked:wifi.savedRadio.trustDscp!==false
                 help:"В очередях WMM звонки и видео с меткой DSCP обычно ждут меньше. Снимите флажок для сравнения с общей очередью."
             }
             Check {
                 id:rtsEnabled;objectName:"radioRts";width:parent.width
-                text:"Резервировать эфир RTS/CTS";checked:(wifi.setup.rtsThreshold??2347)<2347
+                text:"Резервировать эфир RTS/CTS";checked:(wifi.savedRadio.rtsThreshold??2347)<2347
                 help:"Перед длинным кадром передатчик просит разрешение RTS. Получатель отвечает CTS. Соседи, услышавшие ответ, ждут. В свободном эфире этот обмен замедляет передачу."
             }
             RowLayout {
@@ -281,7 +300,7 @@ Column {
                 Caption {text:"Кадр больше, Б";Layout.fillWidth:true}
                 Field {
                     id:rtsBytes;objectName:"radioRtsBytes";Layout.preferredWidth:78;maximumLength:4
-                    text:(wifi.setup.rtsThreshold??2347)<2347?String(wifi.setup.rtsThreshold):"512"
+                    text:(wifi.savedRadio.rtsThreshold??2347)<2347?String(wifi.savedRadio.rtsThreshold):"512"
                     help:"Размер с заголовками Wi-Fi. 0 включает запрос перед каждым адресным кадром данных, 2347 отключает его для обычных кадров."
                 }
             }
@@ -289,19 +308,19 @@ Column {
                 visible:rtsEnabled.checked;small:true
                 text:wifi.ap?"Действует при отправке с точки. Для передачи от ноутбука включите RTS/CTS на самом ноутбуке.":"Применяется к исходящим кадрам этого устройства. На других устройствах порог задаётся отдельно."
             }
-            Check {id:reflect;onClicked:wifi.forecast();objectName:"enableReflections";text:"Учитывать отражения";width:parent.width;visible:wifi.ap;checked:wifi.setup.reflections!==false;help:"Сравните уровень у стены с отражёнными лучами и без них."}
+            Check {id:reflect;onClicked:wifi.forecast();objectName:"enableReflections";text:"Учитывать отражения";width:parent.width;visible:wifi.ap;checked:wifi.savedRadio.reflections!==false;help:"Сравните уровень у стены с отражёнными лучами и без них."}
         }
         Caption {id:keyTitle;visible:!wifi.guided;text:"Защита"}
         Choice {
             id:security;visible:!wifi.guided;objectName:"wifiSecurity";width:parent.width
             help:"Для парольной сети клиенту нужны тот же режим и учебный ключ, что и у точки."
             model:wifi.securityKeys.map(k=>({"open":"Открытая сеть","wpa2":"WPA2 Personal","wpa3":"WPA3 Personal · SAE","owe":"Enhanced Open · OWE"})[k])
-            currentIndex:Math.max(0,wifi.securityKeys.indexOf(wifi.setup.auth))
+            currentIndex:Math.max(0,wifi.securityKeys.indexOf(wifi.savedRadio.auth))
         }
         Para {visible:wifi.protection==="owe";small:true;text:"Подключение без пароля. Стороны согласуют ключ, но личность точки не подтверждается."}
         RowLayout {
             visible:wifi.needsKey;width:parent.width
-            Field {id:key;objectName:"wirelessPassword";help:"Придумайте учебный ключ. Он сохраняется в файле схемы открытым текстом.";Layout.fillWidth:true;placeholderText:"Учебный ключ";echoMode:wifi.shown?TextInput.Normal:TextInput.Password;text:wifi.setup.key||"";maximumLength:63}
+            Field {id:key;objectName:"wirelessPassword";help:"Придумайте учебный ключ. Он сохраняется в файле схемы открытым текстом.";Layout.fillWidth:true;placeholderText:"Учебный ключ";echoMode:wifi.shown?TextInput.Normal:TextInput.Password;text:wifi.savedRadio.key||"";maximumLength:63}
             Btn {symbol:wifi.shown?"eye-slash":"eye";help:wifi.shown?"Скрыть ключ":"Показать ключ";onClicked:wifi.shown=!wifi.shown}
         }
         Para {visible:wifi.needsKey&&!wifi.guided;text:"Ключ сохраняется в файле схемы. Используйте учебное значение длиной 8–63 байта.";font.pixelSize:12}
@@ -341,7 +360,7 @@ Column {
                 text:{
                     let t=app.heartbeat
                     if(!visible)return ""
-                    const r=sim.info(wifi.uid).radio||{}
+                    const r=wifi.backend.info(wifi.uid).radio||{}
                     return "На этой точке за всё время\nПередач с наложением от скрытых станций "+(r.overlaps||0)+
                         "\nЗапросов RTS "+(r.rtsSent||0)+"  ·  Ответов CTS "+(r.ctsSent||0)
                 }
@@ -365,7 +384,7 @@ Column {
         onFirstChanged:results=null
         onSecondChanged:results=null
         onBytesChanged:results=null
-        Connections {target:sim;function onChanged(){trial.results=null}}
+        Connections {target:wifi.backend;function onChanged(){trial.results=null}}
         Btn {
             id:showTrials;objectName:"radioTrials";checkable:true;compact:true
             text:"Сравнить RTS/CTS";symbol:checked?"caret-down":"caret-right"
@@ -395,7 +414,7 @@ Column {
                 Btn {
                     objectName:"runRadioTrials";Layout.fillWidth:true;compact:true;outline:true;symbol:"play";text:"Сравнить"
                     enabled:!!trial.first&&!!trial.second&&trial.first!==trial.second
-                    onClicked:trial.results=sim.compareUplinks(wifi.uid,trial.first,trial.second,trial.bytes)
+                    onClicked:trial.results=wifi.backend.compareUplinks(wifi.uid,trial.first,trial.second,trial.bytes)
                 }
             }
             Para {visible:!trial.first||!trial.second||trial.first===trial.second;small:true;text:"Выберите двух разных клиентов."}
@@ -492,7 +511,10 @@ Column {
                     HoverHandler {
                         id:joinHover
                         readonly property string title:step.frame.frame||""
-                        readonly property string detail:title.includes("Probe Request")?"Клиент ищет точку с выбранным именем.":
+                        readonly property string detail:title.includes("Probe Request")?
+                            (step.frame.probe?.ssidBytes===0?
+                                "Клиент спрашивает, какие сети доступны на этом канале. Затем выбирает нужное имя.":
+                                "Клиент ищет точку с выбранным именем."):
                             title.includes("Probe Response")||title==="Beacon"?"Точка сообщает имя сети, возможности и режим защиты.":
                             title.includes("Open System")?"Начало обмена. При WPA2 проверка ключа идёт отдельным шагом.":
                             title.includes("association")||title.includes("Association")?"Точка выделяет клиенту номер AID. IP-адрес назначается отдельно.":

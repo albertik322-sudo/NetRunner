@@ -98,14 +98,17 @@
     c.add({"default-information","originate"},"объявить путь по умолчанию",gateway,true,onlyOspf|onlyRip);
     c.add({"default-information","originate","always"},"объявлять 0.0.0.0/0 даже при отсутствии выхода",gateway,true,onlyOspf);
     auto paths=[&r](Args& a,Cli& cli)->std::string{
-        int n=a.front()=="no"?4:integer(a.back(),1,16);if(n<1)return invalid;
-        if(cli.mode==Mode::Eigrp){r.eigrpPaths=unsigned(n);r.updateIgp('D');}
+        const int initial=cli.mode==Mode::Bgp?1:4;
+        int n=a.front()=="no"?initial:integer(a.back(),1,16);if(n<1)return invalid;
+        if(cli.mode==Mode::Bgp){r.bgpEbgpPaths=uint8_t(n);r.bgpChanged();}
+        else if(cli.mode==Mode::Eigrp){r.eigrpPaths=unsigned(n);r.updateIgp('D');}
         else if(cli.mode==Mode::Rip){auto next=r.ripPolicy;next.paths=n;r.setRipPolicy(next);}
         else{r.ospfPaths=n;r.updateIgp('O');}
         return {};
     };
-    c.add({"maximum-paths","<1–16>"},"предел числа путей",paths,true,onlyOspf|onlyEigrp|onlyRip);
-    c.add({"maximum-paths"},"no возвращает 4 пути",paths,true,onlyOspf|onlyEigrp|onlyRip);
+    constexpr int pathModes=onlyOspf|onlyEigrp|onlyRip|(1<<int(Mode::Bgp));
+    c.add({"maximum-paths","<1–16>"},"предел числа путей",paths,true,pathModes);
+    c.add({"maximum-paths"},"no возвращает один путь для eBGP и четыре для IGP",paths,true,pathModes);
     auto metric=[&r](Args& a,Cli&)->std::string{
         bool clear=a.front()=="no";if(!clear&&a.size()<2)return invalid;
         int n=clear?20:integer(a[1],1,16777214),kind=clear||a.size()<4?2:integer(a.back(),1,2);

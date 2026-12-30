@@ -51,6 +51,43 @@ static void alternativeSolutions(){
     EXPECT(!b.progress().contains("1"));EXPECT(!b.checkpointLesson());
     EXPECT(b.load(original));EXPECT(b.bestResult().isEmpty());
 }
+static void ospfDrafts(){
+    // The original OSPF paragraph shipped both before and after the edition field.
+    for(bool withEdition:{false,true}){
+        QTemporaryDir directory;EXPECT(directory.isValid());
+        Bridge b(nullptr,false,directory.path());
+        EXPECT(b.example(11));
+        auto doc=b.snapshot();
+        const auto current=b.lesson();
+        auto legacy=doc["lesson"].toMap();
+        if(!withEdition)legacy.remove("edition");
+        legacy["theory"]="Область 0 объединяет соседей. Обмен LSA описывает связи, затем каждый роутер рассчитывает кратчайшие пути.";
+        legacy["used"]=List{0};
+        doc["lesson"]=legacy;
+        EXPECT(b.load(doc));
+        EXPECT(b.practiceId()==11);
+        EXPECT(b.lesson()["theory"]==current["theory"]);
+        EXPECT(b.lesson()["used"].toList()==List{0});
+        EXPECT(b.annotate("Проверить маршрут R4",230,130,0,0)>0);
+        const auto notes=b.notes();
+        EXPECT(b.checkpointLesson());
+        Bridge next(nullptr,false,directory.path());
+        EXPECT(next.resumeLesson(11));
+        EXPECT(next.practiceId()==11&&next.notes()==notes);
+        EXPECT(next.lesson()["theory"]==current["theory"]);
+        EXPECT(next.lesson()["used"].toList()==List{0});
+        EXPECT(next.snapshot()["lesson"].toMap()["theory"]==legacy["theory"]);
+        // A teacher's version with the same code and historical text stays separate.
+        legacy["goal"]="Проверьте маршрут до филиала";
+        doc["lesson"]=legacy;
+        EXPECT(next.load(doc));
+        EXPECT(next.practiceId()==0);
+        EXPECT(next.lesson()["theory"]==legacy["theory"]);
+        EXPECT(!next.checkpointLesson());
+        EXPECT(next.resumeLesson(11)&&next.notes()==notes);
+        next.discardRecovery();b.discardRecovery();
+    }
+}
 static void partialProgress(){
     Bridge b(nullptr,true);
     auto catalogue=b.library();
@@ -307,6 +344,6 @@ static void waveDrafts(){
 }
 int main(int argc,char** argv){
     QCoreApplication app(argc,argv);
-    alternativeSolutions();partialProgress();persist();independentDrafts();revertDraft();waveDrafts();
+    alternativeSolutions();ospfDrafts();partialProgress();persist();independentDrafts();revertDraft();waveDrafts();
     std::cout<<checks<<" checks, "<<failed<<" failures\n";return failed?1:0;
 }

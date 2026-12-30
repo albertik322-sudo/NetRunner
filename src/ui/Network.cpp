@@ -3,6 +3,7 @@
 #include "Transport6.h"
 #include <QUrl>
 #include <cmath>
+#include <string_view>
 
 namespace {
 Mac localMac(int id,int index){
@@ -488,6 +489,15 @@ Map Device::data(bool detail)const{
         m["ip"]=hide?QString(""):ipText(h->ip);m["prefix"]=hide?24:h->prefixLen;
         m["gateway"]=hide?QString(""):ipText(h->gateway);m["dns"]=hide?QString(""):ipText(h->dnsServerAddr);
         m["dhcp"]=h->dhcpClientOn;m["services"]=service;
+        if(detail||h->defaultTtl()!=h->profileTtl())m["ipv4Ttl"]=int(h->defaultTtl());
+        if(h->kind==Node::Kind::Server){
+            Map options;
+            for(const auto& key:{"ecn","sack","timestamps","window_scaling"}){
+                int value=h->tcpSetting(key);
+                if(detail||value!=(std::string_view(key)=="ecn"?2:1))options[key]=value;
+            }
+            if(!options.isEmpty())m["tcpOptions"]=options;
+        }
         if(detail&&h->dnsServerOn&&h->dnsServer.mode!=DnsServer::Flat){
             auto& counters=h->dnsServer.stats;
             QStringList path;for(auto& row:counters.trace)path<<qs(row);
@@ -698,6 +708,11 @@ QString Device::services(const Map& v){
                 return QString("Строка %1. Имя должно относиться к зоне %2.").arg(n).arg(qs(dns.origin));
             auto type=dnsType(parts[0].toStdString());
             uint32_t ttl=3600;uint16_t preference=10;
+            if(type==RT_SRV){
+                if(parts.size()!=6&&parts.size()!=7)
+                    return QString("Строка %1. Пример SRV _sip._tcp.office.test 10 5 5060 phone.office.test 300").arg(n);
+                parts=parts.mid(0,2)+QStringList{parts.mid(2,4).join(' ')}+parts.mid(6);
+            }
             if(type==RT_MX){
                 bool ok=false;preference=parts.takeAt(2).toUShort(&ok);
                 if(!ok||parts.size()<3)return QString("Строка %1. Пример MX school.test 10 mail.school.test").arg(n);
@@ -712,8 +727,11 @@ QString Device::services(const Map& v){
             if(parts.size()==4){
                 bool ok=false;ttl=parts[3].toUInt(&ok);if(!ok||ttl>2147483647u)return err;
             }else if(parts.size()!=3)return err;
-            if(!dns.add(parts[1].toStdString(),type,parts[2].toStdString(),ttl,preference))
+            if(!dns.add(parts[1].toStdString(),type,parts[2].toStdString(),ttl,preference)){
+                if(type==RT_SRV)
+                    return QString("Строка %1. Для SRV нужны приоритет, вес и порт от 0 до 65535 и имя узла без псевдонима CNAME.").arg(n);
                 return QString("Строка %1. Проверьте тип, имя и значение. У псевдонима CNAME не может быть других записей.").arg(n);
+            }
         }
     }
     h->wireStacks();
@@ -889,7 +907,8 @@ void Device::power(bool on){
         // Keep the port selection state over a power cycle. A peer can
         // still hold the previous tuple in TIME_WAIT for several minutes.
         auto nextPort=h->tcp.clientPorts;
-        h->tcp=TcpStack();h->tcp.clientPorts=nextPort;h->browser=http::Browser{};
+        auto tcpConfig=h->tcp.cfg;
+        h->tcp=TcpStack();h->tcp.clientPorts=nextPort;h->tcp.cfg=tcpConfig;h->browser=http::Browser{};
         h->webProxy.apply(h->tcp,h->webProxy.profile);
         h->udp=UdpStack();h->stacksWired=false;h->dns=DnsResolver();
         h->dnsServerOn=false;h->dnsServer=DnsServer();
@@ -950,6 +969,34 @@ bool validService(const Map& service){
     return service.size()<=64;
 }
 }
+// File load and clipboard insertion each create a fresh device. Restore
+// host policy once per device, independently of its interface addresses.
+bool Device::restoreHostOptions(const Map& m){
+    auto h=host();
+    if(!h)return false;
+    if(m.contains("ipv4Ttl")){
+        const auto ttl=m.value("ipv4Ttl");
+        const double hops=ttl.toDouble();
+        if(!scalarNumber(ttl)||hops<1||hops>255||std::floor(hops)!=hops||
+           !h->setDefaultTtl(int(hops)))return false;
+    }
+    if(m.contains("tcpOptions")){
+        if(h->kind!=Node::Kind::Server||!typed(m,{"tcpOptions"},QMetaType::QVariantMap))return false;
+        const auto options=m.value("tcpOptions").toMap();
+        for(auto it=options.cbegin();it!=options.cend();++it){
+            const double mode=it.value().toDouble();
+            if(!scalarNumber(it.value())||mode<0||mode>2||std::floor(mode)!=mode||
+               !h->setTcpSetting(it.key().toStdString(),int(mode)))return false;
+        }
+    }
+    if(m.contains("ntpPeer")){
+        const auto peer=str(m,"ntpPeer");
+        if(!typed(m,{"ntpPeer"},QMetaType::QString)||flag(service,"ntp")||!ipv4FieldError(peer,32).isEmpty())return false;
+        h->wireStacks();
+        h->services.configureTime(0,address(peer));
+    }
+    return true;
+}
 bool Network::accepted(const Map& m){
     return m.value("format")=="nettracer"&&scalarNumber(m.value("version"))&&num(m,"version")==1&&
         typed(m,{"title"},QMetaType::QString)&&typed(m,{"devices","cables"},QMetaType::QVariantList)&&
@@ -992,6 +1039,7 @@ bool Network::restore(const Map& doc){
             if(d.radioClient()&&d.radio.enabled){d.host()->nic().name="wlan0";d.host()->nic().radio=true;}
         }
         if(m.contains("proxy")&&(!d.host()||!typed(m,{"proxy"},QMetaType::QVariantMap)))return false;
+        if(!d.host()&&(m.contains("ipv4Ttl")||m.contains("tcpOptions")||m.contains("ntpPeer")))return false;
         if(d.host()){
             auto extras=m.value("adapters").toList();
             if((d.radioClient()&&count)||extras.size()!=count||
@@ -1012,11 +1060,7 @@ bool Network::restore(const Map& doc){
             }
             auto svc=m["services"].toMap();
             if(err.isEmpty()&&!svc.isEmpty())err=d.services(svc);
-            if(err.isEmpty()&&m.contains("ntpPeer")){
-                auto peer=str(m,"ntpPeer");
-                if(!typed(m,{"ntpPeer"},QMetaType::QString)||flag(svc,"ntp")||!ipv4FieldError(peer,32).isEmpty())return false;
-                d.host()->wireStacks();d.host()->services.configureTime(0,address(peer));
-            }
+            if(err.isEmpty()&&!d.restoreHostOptions(m))return false;
             if(err.isEmpty()&&m.contains("proxy")){
                 auto p=m["proxy"].toMap();
                 if(!typed(p,{"enabled"},QMetaType::Bool)||!typed(p,{"mode","uuid","relay"},QMetaType::QString)||

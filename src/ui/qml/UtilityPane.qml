@@ -95,7 +95,7 @@ Column {
     }
     Column {
         visible:advanced.checked&&util.kind==="dns";spacing:7;width:parent.width
-        Choice {id:rrType;objectName:"resolveType";width:parent.width;model:["A","AAAA","CNAME","MX","TXT","PTR","NS","SOA"];help:"A возвращает IPv4, AAAA — IPv6, PTR ищет имя по адресу."}
+        Choice {id:rrType;objectName:"resolveType";width:parent.width;model:["A","AAAA","CNAME","MX","TXT","PTR","NS","SOA","SRV"];help:"A возвращает IPv4, AAAA — IPv6, PTR ищет имя по адресу. SRV показывает узел и порт службы, например _sip._tcp.office.test."}
         Check {id:askTcp;objectName:"resolveTcp";text:"Сразу по TCP"}
         Para {small:true;text:"Обычно запрос идёт по UDP. Если ответ слишком велик, клиент сам откроет TCP 53."}
     }

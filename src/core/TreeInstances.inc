@@ -47,6 +47,20 @@ void flushTree(uint16_t vlan){
     auto i=macTable.lower_bound(uint64_t(vlan)<<48);
     while(i!=macTable.end()&&(i->first>>48)==vlan)i=macTable.erase(i);
 }
+void flushTreePort(const TreeInstance& s,Port* p){
+    for(auto i=macTable.begin();i!=macTable.end();)
+        if(i->second.port==p&&(!s.vid||s.vid==uint16_t(i->first>>48)))i=macTable.erase(i);else ++i;
+}
+void flushRapid(const TreeInstance& s,Port* source=nullptr){
+    for(auto i=macTable.begin();i!=macTable.end();)
+        if((!s.vid||s.vid==uint16_t(i->first>>48))&&i->second.port!=source&&!treeEdge(s,i->second.port))
+            i=macTable.erase(i);
+        else ++i;
+}
+Ns fdbAgeLimit(uint16_t vlan,Ns now)const{
+    const auto* s=stpEnabled&&!rapid?instance(vlan):nullptr;
+    return s&&s->changedUntil>now?std::min(agingTime,timer256(activeDelay(*s))):agingTime;
+}
 void forgetAll(Port* p){
     eachTree([&](TreeInstance& s){s.forget(p);});
     for(auto it=inconsistencies.begin();it!=inconsistencies.end();)
@@ -100,6 +114,7 @@ void scheduleHello(){
     Ns due=0,now=eng->now();
     eachTree([&](TreeInstance& s){
         auto when=now+timer256(activeHello(s));
+        if(s.tcnPending&&s.nextTcn>now)when=std::min(when,s.nextTcn);
         if(!s.helloDue||s.helloDue>when)s.helloDue=when;
         if(!due||s.helloDue<due)due=s.helloDue;
     });
@@ -119,8 +134,7 @@ void stpTick(){
     controlTick();
     auto now=eng->now();
     for(auto i=macTable.begin();i!=macTable.end();){
-        auto s=instance(uint16_t(i->first>>48));
-        Ns age=s&&!rapid&&s->changedUntil>now?std::min(agingTime,timer256(activeDelay(*s))):agingTime;
+        Ns age=fdbAgeLimit(uint16_t(i->first>>48),now);
         if(now-i->second.learnedAt>=age)i=macTable.erase(i);else ++i;
     }
     if(!requests.empty()||!bindings.empty())expireBindings();

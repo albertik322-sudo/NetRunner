@@ -4,6 +4,29 @@ namespace net {
 namespace {
 using Bytes=std::vector<uint8_t>;
 using Options=std::map<std::string,unsigned>;
+// The virtual disk uses LF. Encode once, before segmenting: retransmitting
+// a window must reproduce the same bytes, even if a CR pair was split.
+std::string wireFile(const std::string& file,bool netascii){
+    if(!netascii)return file;
+    std::string out;out.reserve(file.size());
+    for(char c:file){
+        if(c=='\n')out.append("\r\n");
+        else if(c=='\r')out.append("\r\0",2);
+        else out.push_back(c);
+    }
+    return out;
+}
+size_t wireLimit(bool netascii){return VirtualFiles::maxSize*(netascii?2:1);}
+void appendNetascii(std::string& file,bool& pendingCr,const Bytes& packet){
+    // RFC 764. Preserve a lone CR like tftp-hpa. Interpret the next byte
+    // once, only on acceptance of the next in-order DATA block.
+    for(size_t i=4;i<packet.size();++i){
+        char c=char(packet[i]);
+        if(pendingCr&&c=='\n')file.back()='\n';
+        else if(!pendingCr||c!='\0')file.push_back(c);
+        pendingCr=c=='\r';
+    }
+}
 void appendOption(Bytes& out,const std::string& name,unsigned number){
     auto s=std::to_string(number);
     out.insert(out.end(),name.begin(),name.end());out.push_back(0);
@@ -59,6 +82,12 @@ void NetworkServices::armTransfer(Transfer& t){
             if(!current.done&&current.client)print("TFTP: время ожидания истекло.");
             closeTransfer(port);return;
         }
+        // RFC 1123 §4.2.3.1. Once DATA has been acknowledged, let the
+        // sender retry. Repeat that ACK only in response to duplicate DATA.
+        // Keep the idle expiry, initial handshake and partial-window ACKs.
+        if(!current.sending&&current.block&&current.block==current.acknowledged){
+            armTransfer(current);return;
+        }
         ++tftpRetries;
         if(current.sending&&current.highest)data(current);
         else if(!current.sending&&current.block>current.acknowledged)ack(current);
@@ -97,7 +126,7 @@ bool NetworkServices::negotiate(Transfer& t,const Options& options){
             if((key=="timeout"&&v!=it->second)||(key!="tsize"&&v>it->second))return false;
         }
         if(key=="tsize"){
-            if(v>VirtualFiles::maxSize||(t.sending&&v!=t.data.size()))return false;
+            if(v>wireLimit(t.netascii)||(t.sending&&v!=t.data.size()))return false;
             if(!t.sending)t.expected=v;
         }
     }
@@ -144,7 +173,8 @@ void NetworkServices::process(uint16_t port,const Datagram& d){
         if(!t.remote)t.remote=d.srcPort;
         t.optionsPending=false;t.block=block;t.retries=0;
         if(t.lastBlock()){
-            if(t.client)print("TFTP: отправлено "+std::to_string(t.data.size())+" байт · "+t.name);
+            if(t.client)print("TFTP: отправлено "+std::to_string(t.data.size())+
+                              (t.netascii?" байт в сети · ":" байт · ")+t.name);
             closeTransfer(port);return;
         }
         data(t);
@@ -157,13 +187,17 @@ void NetworkServices::process(uint16_t port,const Datagram& d){
         }
         if(!t.remote)t.remote=d.srcPort;
         t.optionsPending=false;t.retries=0;
-        t.data.append(d.data.begin()+4,d.data.end());
+        // Every preceding DATA block is full. Count transfer octets before
+        // converting text; the disk quota applies to the decoded file.
+        size_t wireBytes=size_t(t.block)*t.blockSize+d.data.size()-4;
         bool last=d.data.size()<t.blockSize+4;
-        if(t.expected&&(t.data.size()>*t.expected||(last&&t.data.size()!=*t.expected))){
+        if(t.expected&&(wireBytes>*t.expected||(last&&wireBytes!=*t.expected))){
             tftpError(port,t.peer,t.remote,0,"Transfer size mismatch");
             if(t.client)print("TFTP: размер не совпал с согласованным.");
             closeTransfer(port);return;
         }
+        if(t.netascii)appendNetascii(t.data,t.pendingCr,d.data);
+        else t.data.append(d.data.begin()+4,d.data.end());
         if(t.data.size()>VirtualFiles::maxSize||(last&&!disk.write(t.name,t.data))){
             tftpError(port,t.peer,t.remote,3,"Disk full");
             if(t.client)print("TFTP: нет места на диске.");
@@ -193,11 +227,12 @@ void NetworkServices::request(const Datagram& d){
     auto second=request.find('\0',sep+1);if(second==std::string::npos)return;
     auto name=request.substr(0,sep),mode=request.substr(sep+1,second-sep-1);
     for(auto& c:mode)c=char(std::tolower(static_cast<unsigned char>(c)));
-    if(mode!="octet"){tftpError(69,d.srcIp,d.srcPort,4,"Use octet mode");return;}
+    bool netascii=mode=="netascii";
+    if(!netascii&&mode!="octet"){tftpError(69,d.srcIp,d.srcPort,4,"Use octet or netascii mode");return;}
     if(!VirtualFiles::valid(name)||(op==2&&!writable)){tftpError(69,d.srcIp,d.srcPort,2,"Access violation");return;}
     if(op==1&&!disk.files.count(name)){tftpError(69,d.srcIp,d.srcPort,1,"File not found");return;}
     for(auto& [port,t]:sessions)if(!t.client&&t.peer==d.srcIp&&t.remote==d.srcPort&&t.local==d.dstIp){
-        if(t.name!=name||t.sending!=(op==1)||t.block)return;
+        if(t.name!=name||t.sending!=(op==1)||t.netascii!=netascii||t.block)return;
         if(t.sending&&t.highest)data(t);else send(port,t.peer,t.remote,t.last,t.local);
         return;
     }
@@ -205,16 +240,20 @@ void NetworkServices::request(const Datagram& d){
     if(!options){tftpError(69,d.srcIp,d.srcPort,8,"Invalid option");return;}
     if(!acceptFileOptions)options->clear();
     if(options->count("tsize")){
-        auto& value=options->at("tsize");
+        auto value=options->at("tsize");
         if(op==1){
             if(value){tftpError(69,d.srcIp,d.srcPort,8,"Use tsize 0");return;}
-            value=unsigned(disk.files.at(name).size());
-        }else if(value>VirtualFiles::maxSize){tftpError(69,d.srcIp,d.srcPort,3,"Disk full");return;}
+            // A text file's disk size is not its wire length. Omit tsize
+            // for netascii RRQ per RFC 2347, keeping other accepted options.
+            if(netascii)options->erase("tsize");
+            else options->at("tsize")=unsigned(disk.files.at(name).size());
+        }else if(value>wireLimit(netascii)){tftpError(69,d.srcIp,d.srcPort,3,"Disk full");return;}
     }
     if(options->count("windowsize"))options->at("windowsize")=std::min(32u,options->at("windowsize"));
     auto t=openSession(d.dstIp,d.srcIp,d.srcPort,name,op==1,false);
     if(!t){tftpError(69,d.srcIp,d.srcPort,0,"Server busy");return;}
-    if(op==1)t->data=disk.files.at(name);
+    t->netascii=netascii;
+    if(op==1)t->data=wireFile(disk.files.at(name),netascii);
     if(!options->empty()){
         if(!negotiate(*t,*options)){
             tftpError(t->port,d.srcIp,d.srcPort,8,"Invalid option");closeTransfer(t->port);return;
@@ -236,7 +275,7 @@ void NetworkServices::serveFiles(bool enabled,bool allowWrites){
     }
 }
 std::string NetworkServices::transfer(Ipv4 host,const std::string& name,bool upload,unsigned blockSize,unsigned window,
-                                      unsigned seconds,bool askSize,uint16_t localPort){
+                                      unsigned seconds,bool askSize,uint16_t localPort,bool netascii){
     if(!udp||!host.v||host.octet(0)>=224||!VirtualFiles::valid(name))return "TFTP: проверьте адрес и имя файла.";
     if(!validOptions(blockSize,window,seconds))return "TFTP: блок 8–65464 байт, окно 1–65535 блоков, ожидание 1–255 с.";
     if(upload&&!disk.files.count(name))return "TFTP: локальный файл не найден.";
@@ -244,10 +283,12 @@ std::string NetworkServices::transfer(Ipv4 host,const std::string& name,bool upl
     if(localPort&&udp->socks.count(localPort))return "TFTP: порт "+std::to_string(localPort)+" занят. Подождите или укажите другой.";
     auto t=openSession(source(host),host,0,name,upload,true,localPort);
     if(!t)return "TFTP: проверьте IPv4, маршрут или число открытых передач.";
-    if(upload)t->data=disk.files.at(name);
+    t->netascii=netascii;
+    if(upload)t->data=wireFile(disk.files.at(name),netascii);
     t->last={0,uint8_t(upload?2:1)};
     t->last.insert(t->last.end(),name.begin(),name.end());
-    t->last.insert(t->last.end(),{0,'o','c','t','e','t',0});
+    if(netascii)t->last.insert(t->last.end(),{0,'n','e','t','a','s','c','i','i',0});
+    else t->last.insert(t->last.end(),{0,'o','c','t','e','t',0});
     if(blockSize)t->options["blksize"]=blockSize;
     if(window)t->options["windowsize"]=window;
     if(seconds)t->options["timeout"]=seconds;

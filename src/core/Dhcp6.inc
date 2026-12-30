@@ -89,8 +89,19 @@ std::optional<Dhcp> Stack::makeLease(int i,const Dhcp& d,Bindings& p,const Confi
         for(auto& [id,lease]:pool)if(id!=key&&lease.ip==a&&lease.expires>now())return false;
         return true;
     };
-    if(d.type==5&&(offered.empty()||d.ip!=offered))reply.status=3;
-    else if(d.type!=1&&!d.ip.empty()&&!available(d.ip))reply.status=d.type==6?3:4;
+    // RFC 9915 §§18.3.2, 18.3.4–5. We allow a new binding on Rebind,
+    // but Renew requires an existing lease, not merely an Advertise.
+    bool bound=existing!=pool.end()&&!existing->second.offered;
+    bool offLink=!d.ip.empty()&&!cfg.ip.contains(d.ip,64);
+    if(d.type==5&&!bound)reply.status=3; // NoBinding
+    else if(offLink&&(d.type==5||d.type==6)){
+        if(bound&&offered==d.ip)pool.erase(existing);
+        reply.ip=d.ip; // IAADDR with both lifetimes zero
+        node.decision="DHCPv6 · адрес "+d.ip.str()+" не подходит для этой сети. Аренда отозвана.";
+        return reply;
+    }
+    else if(d.type==3&&offLink)reply.status=4; // NotOnLink
+    else if(d.type!=1&&!d.ip.empty()&&!available(d.ip))reply.status=2; // NoAddrsAvail
     else{
         if(offered.empty()&&!d.ip.empty()&&available(d.ip))offered=d.ip;
         if(offered.empty()){
@@ -208,7 +219,12 @@ void Stack::clientResponse(int i,const Dhcp& d){
         if(restart)start(i,1);
         return;
     }
-    if(d.status){
+    // dnsmasq can report NoAddrsAvail for the exchange while also
+    // invalidating a specific IAADDR. The old address is still withdrawn
+    // (RFC 9915 §§18.2.10, 18.3.5). The message status alone is not enough.
+    bool revoked=d.messageStatus==2&&(c.operation==5||c.operation==6)&&
+                 d.ia&&!d.ip.empty()&&d.ip==c.ip&&!d.valid;
+    if(d.status&&!revoked){
         p.note="DHCPv6 · сервер не подтвердил адрес, код "+std::to_string(d.status)+".";
         if(d.status==3&&(c.operation==5||c.operation==6)){
             // NoBinding in Renew or Rebind: recover with a Request to
@@ -227,8 +243,18 @@ void Stack::clientResponse(int i,const Dhcp& d){
         if(d.infoMax)c.infoMax=d.infoMax;
         c.infoRefresh=until(now(),d.refresh?d.refresh:86400);
     }else{
-        if(!d.ia||!d.valid||d.ip.empty()||d.ip.local()||!d.ip.usable())return;
+        if(!d.ia||d.ip.empty()||d.ip.local()||!d.ip.usable())return;
         auto& list=p.addresses;
+        // RFC 9915 §18.2.10.1: only an explicit zero for this IAADDR
+        // revokes it. An omitted or unrelated address keeps its lifetime.
+        if(!d.valid){
+            if(d.ip!=c.ip)return;
+            list.erase(std::remove_if(list.begin(),list.end(),[&](auto& a){return a.origin==Lease&&a.ip==d.ip;}),list.end());
+            c.ip={};c.server.clear();c.expires=c.t1=c.t2=0;c.dns=d.dns;
+            p.note="Сервер отозвал адрес "+d.ip.str()+". Идёт поиск DHCPv6.";
+            node.decision="DHCPv6 · "+p.note;
+            start(i,1);return;
+        }
         list.erase(std::remove_if(list.begin(),list.end(),[&](auto& a){return a.origin==Lease&&a.ip!=d.ip;}),list.end());
         c.ip=d.ip;c.server=d.server;
         auto pref=d.preferred?d.preferred:d.valid;

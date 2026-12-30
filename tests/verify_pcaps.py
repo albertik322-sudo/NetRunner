@@ -537,7 +537,10 @@ class Audit:
                     ident, sequence = struct.unpack_from('!HH', raw, 38)
                     self.check(len(raw) == 74 and sequence == 1, '32-byte ping data')
                     reply = raw[34] == 0
-                    self.check(raw[22] == 128 - (9 - wire if reply else wire - 6), 'BGP route hop')
+                    client, server = bytes((10, 37, 1, 10)), bytes((10, 37, 2, 10))
+                    self.check(raw[26:34] == (server + client if reply else client + server), 'intercity endpoints')
+                    initial, hops = (64, 9 - wire) if reply else (128, wire - 6)
+                    self.check(raw[22] == initial - hops, 'BGP route hop and sender TTL profile')
                     visits = frames.setdefault(ident, {})
                     self.check((wire, reply) not in visits, 'unexpected duplicate')
                     visits[wire, reply] = int(stamp * 1_000_000_000)
@@ -1903,8 +1906,14 @@ class Audit:
                 if ip.p == 6:
                     opts = dict(x for x in dpkt.tcp.parse_opts(seg.opts) if x and x[0] > 1)
                     if seg.flags & dpkt.tcp.TH_SYN:
-                        self.check(opts.get(2) == struct.pack('!H', 1460) and opts.get(3) == b'\x01'
-                                   and seg.win == 65535 and 4 in opts, 'SYN MSS, scale, raw window and SACK')
+                        # The PC opens through PAT. The server rounds its SYN-ACK
+                        # window down to whole payloads, accounting for timestamps.
+                        window = (65536 // 1448) * 1448 if down else 65535
+                        self.check(bool(seg.flags & dpkt.tcp.TH_ACK) == down, 'SYN direction')
+                        self.check(ip.ttl == (64 if down else 127), 'iPerf3 sender TTL after PAT')
+                        self.check(opts.get(2) == struct.pack('!H', 1460)
+                                   and opts.get(3) == (b'\x07' if down else b'\x01')
+                                   and seg.win == window and opts.get(4) == b'', 'SYN MSS, scale, raw window and SACK')
                         self.check(seg.off == 10, 'SYN TCP options length')
                     else:
                         self.check(3 not in opts and 2 not in opts and 4 not in opts, 'no SYN options after handshake')

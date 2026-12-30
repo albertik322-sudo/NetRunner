@@ -7,6 +7,13 @@ void Stack::duplicate(int i,Unicast& a){
     if(log)log(node.decision);
     if(a.origin==Lease&&a.ip==p.client.ip)start(i,9);
 }
+void Stack::confirmNeighbor(int i,Neighbor& n){
+    auto random=phy::mix((uint64_t(rd32(n.mac.b.data()+2))<<32)^rd32(node.ports[i]->mac.b.data()+2)^(now()/(3*3600*SEC)));
+    auto reachable=Ns(ports.at(i).reachableMs)*MS;
+    n.state=Reachable;n.tries=0;
+    n.deadline=now()+reachable/2+random%(reachable+1);
+    delayUntil(n.deadline);
+}
 void Stack::learn(int i,Address a,Mac mac,bool reply,bool isRouter,bool replace,bool advertisement){
     auto& p=ports.at(i);
     if(!a.usable()||mac.isZero()||mac.isMulticast()||p.owns(a)||
@@ -21,10 +28,13 @@ void Stack::learn(int i,Address a,Mac mac,bool reply,bool isRouter,bool replace,
         if(isRouter)c.router=true;
         return;
     }
-    c.mac=mac;c.state=reply?Reachable:Stale;c.tries=0;c.router=isRouter||(!advertisement&&c.router);
-    auto random=phy::mix((uint64_t(rd32(mac.b.data()+2))<<32)^rd32(node.ports[i]->mac.b.data()+2)^(now()/(3*3600*SEC)));
-    auto reachable=Ns(p.reachableMs)*MS;
-    c.deadline=now()+(reply?reachable/2+random%(reachable+1):1200*SEC);
+    if(c.state==Incomplete||c.mac!=mac){
+        if(!++nextBinding)++nextBinding;
+        c.binding=nextBinding;
+    }
+    c.mac=mac;c.tries=0;c.router=isRouter||(!advertisement&&c.router);
+    if(reply)confirmNeighbor(i,c);
+    else{c.state=Stale;c.deadline=now()+1200*SEC;delayUntil(c.deadline);}
     while(!c.held.empty()){
         const auto& held=c.held.front();
         const auto& packet=held.packet;
@@ -45,7 +55,6 @@ void Stack::learn(int i,Address a,Mac mac,bool reply,bool isRouter,bool replace,
         send(i,mac,packet);
         c.held.pop_front();
     }
-    delayUntil(c.deadline);
 }
 void Stack::resolve(int i,Address target,Neighbor& n){
     solicit(i,target,n.state==Probe?n.mac:Mac{});
@@ -58,6 +67,19 @@ static void linkOption(Bytes& b,Mac mac,bool target=false){
 void Stack::solicit(int i,Address target,Mac dest,bool dad){
     auto& p=ports.at(i);
     auto src=dad?Address{}:p.source(target);
+    if(!dad&&dest.isZero()){
+        // RFC 4861 §7.2.2. The selected next hop may be link-local even
+        // for a global packet. Never borrow a forwarded sender's address.
+        auto it=p.cache.find(target);
+        if(it!=p.cache.end()&&!it->second.held.empty()){
+            const auto& queued=it->second.held.front().packet;
+            const auto h=Header::parse(queued.data(),queued.size());
+            if(h&&p.owns(h->src))src=h->src;
+        }
+    }else if(!dad&&node.kind==Node::Kind::Server&&!p.link().empty()){
+        // Linux uses the interface's link-local address on a timer-driven probe.
+        src=p.link();
+    }
     if(src.empty()&&!dad)src=p.link();
     Address dst=dest.isZero()?target.solicited():target;
     Bytes b(24);b[0]=135;target.write(b.data()+8);
@@ -161,11 +183,14 @@ void Stack::discovery(int i,const Header& h,const uint8_t* b,size_t n,Mac src){
             }
             if(mac&&!h.src.empty())learn(i,h.src,*mac,false,false);
             Bytes reply(24);reply[0]=136;
-            reply[4]=(forwarding?0x80:0)|(h.src.empty()?0:0x40)|0x20;
-            target.write(reply.data()+8);if(!tunnel(i))linkOption(reply,node.ports[i]->mac,true);
+            // RFC 4861 §7.2.4. A unicast request already reached the right
+            // MAC. As on Linux, only advertise an address for group requests.
+            const bool includeMac=h.dst.multicast()&&!tunnel(i);
+            reply[4]=(forwarding?0x80:0)|(h.src.empty()?0:0x40)|(includeMac?0x20:0);
+            target.write(reply.data()+8);if(includeMac)linkOption(reply,node.ports[i]->mac,true);
             auto dst=h.src.empty()?all:h.src;
             send(i,h.src.empty()?all.groupMac():src,Header{target,dst,ICMP,255}.packet(reply));
-            node.decision=h.src.empty()?"NDP · сообщаем, что адрес уже занят.":tunnel(i)?"NDP · сосед подтвердил адрес.":"NDP · отправлен MAC владельца адреса.";
+            node.decision=h.src.empty()?"NDP · сообщаем, что адрес уже занят.":includeMac?"NDP · отправлен MAC владельца адреса.":"NDP · подтверждена доступность соседа.";
         }else{
             bool solicited=b[4]&0x40;
             if(h.src.empty()||(solicited&&h.dst.multicast()))return;

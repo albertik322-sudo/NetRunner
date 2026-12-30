@@ -321,6 +321,92 @@ static void extensions(){
     put(9,std::nullopt,TCP_RST);
     EXPECT(r.state==TcpState::Closed&&b.missingTimestamp==1);
 }
+static void initialReceiveWindows(){
+    // SYN and SYN-ACK values captured from the unmodified Linux 6.12 guest
+    // at multiple interface MTUs and with timestamps both enabled and disabled.
+    struct Profile{unsigned mtu;bool timestamps,scale;int syn,synack;};
+    for(auto profile:{Profile{1500,true,true,64240,65160},Profile{1500,false,false,64240,64240},
+                      Profile{1280,false,false,64480,64480},Profile{900,true,true,65360,65296},
+                      Profile{1064,false,false,65535,65535},Profile{1076,true,false,65268,65535},
+                      Profile{552,false,false,65535,65535},Profile{564,true,false,65500,65535},
+                      Profile{1064,false,true,65535,65535},Profile{1076,true,true,65268,65535},
+                      Profile{552,false,true,65535,65535},Profile{564,true,true,65500,65535}}){
+        Lab lab;auto& a=lab.a.tcp;auto& b=lab.b.tcp;
+        // The server first opens a connection. Its peer has the desktop profile.
+        a.cfg.timestamps=b.cfg.timestamps=profile.timestamps;
+        a.cfg.scaling=b.cfg.scaling=profile.scale;
+        a.routeMtu=b.routeMtu=[profile](Ipv4,Ipv4){return profile.mtu;};
+        std::vector<TcpHdr> frames;
+        auto out=b.output;
+        b.output=[&](auto dst,auto src,const auto& bytes,auto code,uint8_t dscp){
+            auto h=TcpHdr::parse(bytes.data(),bytes.size());
+            if(h)frames.push_back(*h);
+            out(dst,src,bytes,code,dscp);
+        };
+        EXPECT(a.listen(4555)&&b.listen(4666));
+        auto tx=b.connect(lab.b.ip,lab.a.ip,4555);lab.run(20*MS);
+        auto first=a.accept(4555);EXPECT(first&&frames.size()==2);
+        if(!first||frames.size()!=2)continue;
+        auto shift=profile.scale?std::optional<uint8_t>(7):std::nullopt;
+        EXPECT(frames.front().window==profile.syn&&frames.front().windowScale()==shift);
+        EXPECT(frames[1].window==((profile.syn+(profile.scale?127:0))>>(profile.scale?7:0)));
+        EXPECT(a.conns.at(*first).sndWnd==b.conns.at(tx).rcvWnd);
+        frames.clear();
+        a.connect(lab.a.ip,lab.b.ip,4666);lab.run(20*MS);
+        auto rx=b.accept(4666);EXPECT(rx&&frames.size()==1);
+        if(rx&&frames.size()==1){
+            EXPECT(frames.front().window==profile.synack&&frames.front().windowScale()==shift);
+            EXPECT(b.conns.at(*rx).rcvCapacity>=b.conns.at(*rx).rcvWnd);
+        }
+    }
+}
+static void receiveWindowGrowth(){
+    // Let the sender fill the advertised window. A blocked application
+    // cannot increase it. A fast reader can, within the server's budget.
+    struct Profile{bool scale,fixed,loss,timestamps;};
+    for(auto profile:{Profile{true,false,false,true},Profile{false,false,false,true},
+                      Profile{true,true,false,true},Profile{true,false,true,false},
+                      Profile{true,false,true,true}}){
+        Lab lab;auto& a=lab.a.tcp;auto& b=lab.b.tcp;
+        bool grow=profile.scale&&!profile.fixed;
+        a.cfg.scaling=profile.scale;
+        a.cfg.timestamps=profile.timestamps;
+        if(profile.fixed)b.cfg.rxWindow=96*1024;
+        // A retransmitted SYN-ACK cannot be used to time the sender.
+        // Without any reverse data, the receiver needs its own RTT estimate.
+        auto out=b.output;bool dropped=false;
+        b.output=[&](auto dst,auto src,const auto& bytes,auto code,uint8_t dscp){
+            auto h=TcpHdr::parse(bytes.data(),bytes.size());
+            if(profile.loss&&!dropped&&h&&(h->flags&TCP_SYN)){dropped=true;return;}
+            out(dst,src,bytes,code,dscp);
+        };
+        EXPECT(b.listen(4667));
+        auto tx=a.connect(lab.a.ip,lab.b.ip,4667);lab.run(2500*MS);
+        EXPECT(dropped==profile.loss);
+        auto rx=b.accept(4667);EXPECT(rx);if(!rx)continue;
+        auto& receiver=b.conns.at(*rx);
+        auto initial=receiver.rcvCapacity;
+        EXPECT(initial==(grow?65536u:profile.fixed?96u*1024:65535u));
+        std::vector<uint8_t> data(grow?1024*1024:256*1024),delivered;
+        for(size_t i=0;i<data.size();++i)data[i]=uint8_t(i*7+(i>>9));
+        EXPECT(a.send(tx,data.data(),data.size()));lab.run(300*MS);
+        // A scaled ACK advertises zero when less than one unit remains.
+        EXPECT(receiver.rcvCapacity==initial&&receiver.rcvWnd<(1u<<receiver.rcvShift));
+        EXPECT(a.conns.at(tx).sndWnd==0&&receiver.recvBuf.size()<=initial);
+        for(unsigned i=0;i<12&&delivered.size()<data.size();++i){
+            auto bytes=b.recv(*rx,data.size());
+            delivered.insert(delivered.end(),bytes.begin(),bytes.end());
+            EXPECT(grow?receiver.rcvCapacity>initial:receiver.rcvCapacity==initial);
+            EXPECT(receiver.rcvCapacity<=TcpCfg::rmemMax/2);
+            lab.run(300*MS);
+        }
+        EXPECT(delivered==data);
+        if(grow)EXPECT(receiver.rcvCapacity==TcpCfg::rmemMax/2);
+        if(profile.loss)EXPECT(receiver.srtt<0);
+        EXPECT(a.conns.at(tx).sendBuf.empty()&&receiver.recvBuf.empty());
+    }
+}
+
 static void optionsMatrix(){
     for(int modes=0;modes<16;++modes){
         Lab lab;auto& a=lab.a.tcp;auto& b=lab.b.tcp;
@@ -472,6 +558,27 @@ static void webProfile(){
     };
     auto full=get();auto first=http::inspect(full);
     EXPECT(first.code==200&&first.bytes==10&&first.keep&&!first.tag.empty()&&full.substr(first.body)==pages["/"]);
+    // RFC 9110 §§13.1–13.2, 14.2. Check representation identity before slicing it.
+    const std::string start="GET / HTTP/1.1\r\nHost: demo.test\r\n";
+    auto select=[&](std::string fields){return reply(start+fields);};
+    auto part=select("Range: Bytes=2-4");
+    EXPECT(http::inspect(part).code==206&&part.substr(http::inspect(part).body)=="234");
+    EXPECT(http::inspect(select("Range: records=2-4")).code==200);
+    EXPECT(http::inspect(select("If-Match: *")).code==200);
+    EXPECT(http::inspect(select("If-Match: \"old,tag\", "+first.tag+"\r\nRange: bytes=2-4")).code==206);
+    EXPECT(http::inspect(select("If-Match: W/"+first.tag)).code==412);
+    EXPECT(http::inspect(select("If-Match: \"earlier\"\r\nRange: bytes=2-4")).code==412);
+    EXPECT(http::inspect(select("If-Match: \"earlier\"\r\nIf-None-Match: "+first.tag)).code==412);
+    EXPECT(http::inspect(select("If-None-Match: \"old,tag\", W/"+first.tag+"\r\nRange: bytes=2-4")).code==304);
+    EXPECT(http::inspect(reply("GET /missing HTTP/1.1\r\nHost: demo.test\r\nIf-Match: *")).code==404);
+    auto precondition=reply("HEAD / HTTP/1.1\r\nHost: demo.test\r\nIf-Match: \"earlier\"");
+    EXPECT(http::inspect(precondition,true).code==412&&http::inspect(precondition,true).ready);
+    auto rangedHead=http::request("demo.test","/",{true,"2-4",{}},false);
+    EXPECT(rangedHead.find("\r\nRange: bytes=2-4\r\n")!=std::string::npos);
+    bool keep=false;
+    auto headers=http::reply(rangedHead,pages,0,keep);
+    EXPECT(http::inspect(headers,true).code==200&&http::inspect(headers,true).ready);
+    EXPECT(headers.find("Content-Length: 10\r\n")!=std::string::npos&&headers.find("Content-Range:")==std::string::npos);
     EXPECT(full.find("Thu, 01 Jan 2026 00:00:00 GMT")!=std::string::npos);
     auto validate=http::inspect(get({false,"","W/"+first.tag}));
     EXPECT(validate.code==304&&validate.ready&&validate.bytes==0&&validate.tag==first.tag);
@@ -486,6 +593,9 @@ static void webProfile(){
     EXPECT(http::inspect(get({},"/missing")).code==404);
     EXPECT(http::inspect(get({},"/a?lang=ru")).code==200);
     pages["/"]="abcdefghij";
+    auto resumed=select("If-Range: "+first.tag+"\r\nRange: bytes=2-4");
+    EXPECT(http::inspect(resumed).code==200&&resumed.substr(http::inspect(resumed).body)=="abcdefghij");
+    EXPECT(http::inspect(select("If-Match: "+first.tag+"\r\nRange: bytes=2-4")).code==412);
     auto changed=http::inspect(get({false,{},first.tag}));
     EXPECT(changed.code==200&&changed.tag!=first.tag);
     EXPECT(l.b.httpServer.connections==1&&l.a.browser.reused==12&&l.b.httpServer.requests==13);
@@ -497,6 +607,9 @@ static void webProfile(){
     l.b.dnsServerOn=true;l.b.dnsServer.addA("site.local",l.b.ip);l.a.dnsServerAddr=l.b.ip;
     EXPECT(hostCommand(l.a,"curl -I http://site.local/").empty());l.run(SEC);
     EXPECT(logged.find("ETag: ")!=std::string::npos&&logged.find("abcdefghij")==std::string::npos);
+    logged.clear();EXPECT(hostCommand(l.a,"curl -I -r 4-6 site.local").empty());l.run(SEC);
+    EXPECT(logged.find("HTTP/1.1 200")!=std::string::npos&&logged.find("Content-Length: 10")!=std::string::npos);
+    EXPECT(logged.find("Content-Range:")==std::string::npos&&logged.find("abcdefghij")==std::string::npos);
     logged.clear();EXPECT(hostCommand(l.a,"curl -r 4-6 site.local").empty());l.run(SEC);
     EXPECT(logged=="efg");
     auto id=l.a.tcp.connect(l.a.ip,l.b.ip,80);l.run(5*MS);
@@ -508,7 +621,7 @@ static void webProfile(){
 int main(){
     webProfile();for(bool cubic:{false,true}){recovery(true,cubic);recovery(false,cubic);}
     for(bool sack:{false,true})for(bool timeout:{false,true})clusteredLoss(sack,timeout);
-    slowReader();extensions();optionsMatrix();mixedSequences();timers();datagrams();
+    slowReader();extensions();optionsMatrix();initialReceiveWindows();receiveWindowGrowth();mixedSequences();timers();datagrams();
     idleAndDhcp();largeHttp();webSessions();closeInFlight();
     {
         Lab l;l.b.httpServerOn=true;

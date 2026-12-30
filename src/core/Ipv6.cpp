@@ -445,8 +445,9 @@ std::optional<Route> Stack::lookup(Address dst,int i,bool includeBgp)const{
     eachRoute([&](const Route& r){
         if((i>=0&&r.port!=i)||(best&&r.bits<best->bits)||!r.network.contains(dst,r.bits))return;
         if(!best||r.bits>best->bits||std::tie(r.distance,r.metric)<std::tie(best->distance,best->metric)||
-           (r.distance==110&&best->distance==110&&r.metric==best->metric&&r.origin==best->origin&&
-            (r.origin=='O'||r.origin=='I'||r.origin=='1'||r.origin=='2')&&score(r)>score(*best)))best=r;
+           (r.distance==best->distance&&r.metric==best->metric&&r.origin==best->origin&&
+            (r.origin=='B'||(r.distance==110&&(r.origin=='O'||r.origin=='I'||r.origin=='1'||r.origin=='2')))&&
+            score(r)>score(*best)))best=r;
     },includeBgp);
     // RFC 7084 WPD-5. Do not bounce an unassigned part of an
     // aggregate back up the default route, even while a LAN is down.

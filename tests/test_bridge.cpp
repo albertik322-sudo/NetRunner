@@ -134,6 +134,211 @@ static void classic(){
     EXPECT(mixed.c.stpState.at(mixed.port(mixed.c,1))!=StpPortState::Forwarding);
     mixed.advance(30*SEC);mixed.stable(0);mixed.broadcast();
 }
+static void tableChanges(){
+    // Two parallel uplinks. Swap their costs without dropping carrier.
+    // Both local edge MACs and the old path to the peer are fresh at t=0.
+    Topology t(false,false);
+    auto other=t.wire(t.port(t.a,2),t.port(t.b,2));
+    Endpoint extra{4};auto edge=t.wire(t.port(t.a,4),extra.nic());
+    for(auto sw:{&t.a,&t.b,&t.c}){
+        sw->maxAgeS=6;sw->helloTimeS=1;sw->forwardDelayS=4;sw->agingTime=12*SEC;
+        sw->treeCosts[t.port(*sw,0)][0]=10;
+        sw->treeCosts[t.port(*sw,2)][0]=20;
+        sw->linksChanged();
+    }
+    t.advance(21*SEC);
+    auto send=[&](Endpoint& src){
+        src.sendFrame(t.e,*src.nic(),makeFrame(Mac::broadcast(),src.nic()->mac,0x88b5,{5,3}));t.advance(MS);
+    };
+    auto a=t.a.macKey(1,t.x.nic()->mac),b=t.b.macKey(1,t.y.nic()->mac);
+    auto z=t.a.macKey(1,extra.nic()->mac);
+    send(t.x);send(t.y);
+    EXPECT(t.b.rootPort==t.port(t.b,0)&&t.b.stpState.at(t.port(t.b,2))==StpPortState::Blocking);
+    EXPECT(t.a.macTable.count(a)&&t.a.macTable.count(b)&&t.b.macTable.count(b));
+    unsigned notification=0,ack=0;
+    other->observe=[&](const FrameSight& s){
+        if(EthHdr::parse(*s.frame)->dst!=stpMulticast())return;
+        auto p=s.frame->data()+17;
+        if(s.dir==1&&p[3]==0x80)++notification;
+        if(s.dir==0&&p[3]==0&&(p[4]&0x81)==0x81)++ack;
+    };
+    t.b.treeCosts[t.port(t.b,2)][0]=1;t.b.recompute();t.b.announceTree();
+    t.advance(1450*MS);
+    EXPECT(t.b.rootPort==t.port(t.b,2)&&t.b.stpState.at(t.port(t.b,0))==StpPortState::Blocking);
+    EXPECT(notification==1&&ack==1&&!t.b.tcnPending);
+    EXPECT(t.a.changedUntil>t.e.now()&&t.b.changedUntil>t.e.now());
+    EXPECT(t.a.macTable.count(a)&&t.a.macTable.count(b)&&t.b.macTable.count(b));
+    // A blocked port still has carrier and its learned destination is known.
+    // While fresh, unicast to it must not leak onto unrelated segments.
+    EXPECT(t.b.macTable.count(a)&&t.b.macTable.at(a).port==t.port(t.b,0));
+    unsigned stray=0,control=0;
+    auto watch=t.cables[1]->observe;
+    t.cables[1]->observe=[&,watch](const FrameSight& s){
+        watch(s);
+        auto h=EthHdr::parse(*s.frame);
+        if(!h||s.dir||h->src!=t.y.nic()->mac)return;
+        if(h->dst==t.x.nic()->mac)++stray;
+        if(h->dst==t.z.nic()->mac)++control;
+    };
+    auto sendTo=[&](Endpoint& dst){
+        t.y.sendFrame(t.e,*t.y.nic(),makeFrame(dst.nic()->mac,t.y.nic()->mac,0x88b5,{5,3}));t.advance(MS);
+    };
+    sendTo(t.x);sendTo(t.z);
+    EXPECT(!stray&&control==1&&t.b.macTable.count(a));
+    // The FDB lookup between two housekeeping ticks also uses Forward Delay.
+    t.advance(2698*MS);sendTo(t.x);
+    EXPECT(stray==1&&!t.b.macTable.count(a));
+    extra.sendFrame(t.e,*extra.nic(),makeFrame(t.y.nic()->mac,extra.nic()->mac,0x88b5,{5,3}));t.advance(MS);
+    EXPECT(!t.a.macTable.count(b));
+    t.advance(1299*MS);
+    EXPECT(!t.a.macTable.count(b));
+    t.advance(1800*MS);send(t.x);send(extra);
+    // Learning admits source addresses but cannot deliver known unicast yet.
+    EXPECT(t.b.portState(t.port(t.b,2),1)==StpPortState::Learning);
+    EXPECT(t.b.macTable.count(a)&&t.b.macTable.at(a).port==t.port(t.b,2));
+    auto before=stray;sendTo(t.x);
+    EXPECT(stray==before&&t.b.macTable.count(a));
+    t.advance(2149*MS);
+    EXPECT(notification==2&&ack==2);
+    EXPECT(t.a.macTable.count(a)&&t.a.macTable.count(z));
+    t.advance(11600*MS);
+    EXPECT(t.a.changedUntil<=t.e.now()&&t.b.changedUntil<=t.e.now());
+    send(t.x);send(t.y);send(extra);
+    t.advance(5500*MS);
+    EXPECT(t.b.macTable.count(a)&&t.b.macTable.count(b));
+    EXPECT(t.a.macTable.count(b)&&t.a.macTable.at(b).port==t.port(t.a,2));
+    edge->signal=false;edge->flush();t.a.linksChanged();
+    EXPECT(!t.a.macTable.count(z)&&t.a.macTable.count(a)&&t.a.macTable.count(b));
+}
+static void lostBranch(bool callback){
+    // A(root)---B---C. There is no alternate port to start forwarding.
+    Topology t(false,false);t.advance(70*SEC);
+    t.z.sendFrame(t.e,*t.z.nic(),makeFrame(Mac::broadcast(),t.z.nic()->mac,0x88b5,{5,3}));t.advance(MS);
+    auto z=t.a.macKey(1,t.z.nic()->mac);
+    EXPECT(t.b.rootPort==t.port(t.b,0)&&t.a.changedUntil<=t.e.now());
+    EXPECT(t.a.macTable.count(z)&&t.b.macTable.count(z));
+    unsigned notifications=0,acks=0;
+    t.cables[0]->observe=[&](const FrameSight& s){
+        if(EthHdr::parse(*s.frame)->dst!=stpMulticast())return;
+        auto p=s.frame->data()+17;
+        if(s.dir==1&&p[3]==0x80)++notifications;
+        if(s.dir==0&&p[3]==0&&(p[4]&0x81)==0x81)++acks;
+    };
+    auto lost=t.cables[1].get();
+    if(callback)t.linkState(lost,false);
+    else{lost->signal=false;lost->flush();t.advance(SEC);}
+    EXPECT(!t.b.macTable.count(z));
+    t.advance(100*MS);
+    EXPECT(notifications==1&&acks==1&&!t.b.tcnPending);
+    EXPECT(t.a.changedUntil>t.e.now()&&t.b.changedUntil>t.e.now());
+    // z was learned just after t=70 s. It survives the t=85 s sweep
+    // and expires on the next one (Forward Delay 15 s, normal age 300 s).
+    t.advance(85*SEC-t.e.now());EXPECT(t.a.macTable.count(z));
+    t.advance(SEC);EXPECT(!t.a.macTable.count(z));
+    EXPECT(notifications==1&&acks==1);
+}
+static void rootLoss(){
+    Topology t(false,false);t.advance(70*SEC);
+    auto old=t.b.topologyCount;
+    t.linkState(t.cables[0].get(),false);t.advance(100*MS);
+    EXPECT(t.b.rootId==t.b.bridgeId()&&!t.b.rootPort&&!t.b.tcnPending);
+    EXPECT(t.b.topologyCount==old+1&&t.b.changedUntil>t.e.now());
+    EXPECT(t.c.rootId==t.b.bridgeId()&&t.c.changedUntil>t.e.now());
+}
+static void lossControls(){
+    Topology t(false);t.advance(70*SEC);
+    auto old=t.a.topologyCount;
+    t.x.nic()->up=false;t.a.linksChanged();t.advance(2*SEC);
+    EXPECT(t.a.topologyCount==old&&t.a.changedUntil<=t.e.now());
+    EXPECT(t.c.portState(t.port(t.c,1),1)==StpPortState::Blocking);
+    old=t.c.topologyCount;t.linkState(t.cables[1].get(),false);t.advance(2*SEC);
+    EXPECT(t.c.topologyCount==old);
+    Topology r(true,false);r.advance(8*SEC);
+    old=r.b.topologyCount;r.linkState(r.cables[1].get(),false);r.advance(SEC);
+    EXPECT(r.b.topologyCount==old&&r.b.changedUntil<=r.e.now());
+}
+static void bundleLoss(bool primary){
+    Topology t(false,false);
+    auto other=t.wire(t.port(t.b,2),t.port(t.c,2));
+    for(auto sw:{&t.b,&t.c})for(auto id:{1,2}){
+        auto p=t.port(*sw,id);auto cfg=sw->portCfg.at(p);
+        cfg.group=1;cfg.channelMode="on";sw->setPortConfig(p,cfg);
+    }
+    t.advance(70*SEC);
+    auto old=t.b.topologyCount,peer=t.c.topologyCount;
+    EXPECT(t.b.logical(t.port(t.b,2))==t.port(t.b,1));
+    auto first=t.cables[1].get();
+    if(!primary)std::swap(first,other);
+    t.linkState(first,false);t.advance(3*SEC);
+    auto survivor=t.port(t.b,primary?2:1);
+    EXPECT(t.b.logical(survivor)==survivor);
+    EXPECT(t.b.topologyCount==old&&t.c.topologyCount==peer&&t.a.changedUntil<=t.e.now());
+    t.broadcast();
+    t.linkState(other,false);t.advance(SEC);
+    EXPECT(t.b.topologyCount==old+1&&t.a.changedUntil>t.e.now());
+}
+static void vlanLoss(){
+    // Both VLANs traverse A-B. Only VLAN 10 extends over the failed B-C link.
+    Topology t(false,false);
+    for(auto sw:{&t.a,&t.b,&t.c}){
+        sw->vlanCreate(10);sw->vlanCreate(20);
+        sw->setTrunk(t.port(*sw,0));sw->setAccess(t.port(*sw,1),10);
+        sw->setAccess(t.port(*sw,3),10);sw->setTreeMode(false,true);
+    }
+    t.advance(70*SEC);
+    auto ten=t.a.instance(10),twenty=t.a.instance(20);
+    EXPECT(ten&&twenty&&t.b.instance(10)&&t.b.instance(10)->rootPort==t.port(t.b,0));
+    if(!ten||!twenty)return;
+    auto old=ten->topologyCount,other=twenty->topologyCount;
+    unsigned notifications=0,acks=0;
+    t.cables[0]->observe=[&](const FrameSight& s){
+        auto h=EthHdr::parse(*s.frame);if(!h||h->dst!=l2::pvst)return;
+        auto v=l2::parsePvst(*h,*s.frame);if(!v||v->origin!=10)return;
+        if(s.dir==1&&v->size==4&&v->bpdu[3]==0x80)++notifications;
+        if(s.dir==0&&v->size>=5&&v->bpdu[3]==0&&(v->bpdu[4]&0x81)==0x81)++acks;
+    };
+    t.port(t.b,1)->up=false;t.b.linksChanged();t.advance(SEC);
+    EXPECT(notifications==1&&acks==1);
+    EXPECT(ten->topologyCount==old+1&&ten->changedUntil>t.e.now());
+    EXPECT(twenty->topologyCount==other&&twenty->changedUntil<=t.e.now());
+}
+static void edgeChanges(){
+    Topology t(true);t.advance(10*SEC);
+    auto learn=[&](Endpoint& src){
+        src.sendFrame(t.e,*src.nic(),makeFrame(Mac::broadcast(),src.nic()->mac,0x88b5,{5,3}));t.advance(MS);
+    };
+    learn(t.x);learn(t.y);learn(t.z);
+    auto x=t.a.macKey(1,t.x.nic()->mac),y=t.b.macKey(1,t.y.nic()->mac),z=t.c.macKey(1,t.z.nic()->mac);
+    EXPECT(t.a.macTable.count(x)&&t.a.macTable.count(z)&&t.c.macTable.count(x));
+    t.linkState(t.cables.at(2).get(),false);
+    t.advance(100*MS);
+    EXPECT(t.a.macTable.count(x)&&t.b.macTable.count(y)&&t.c.macTable.count(z));
+    EXPECT(!t.a.macTable.count(z)&&!t.c.macTable.count(x));
+    learn(t.z);learn(t.x);
+    EXPECT(t.a.macTable.count(z)&&t.a.macTable.at(z).port==t.port(t.a,0));
+    EXPECT(t.c.macTable.count(x)&&t.c.macTable.at(x).port==t.port(t.c,1));
+    auto tc=t.a.topologyCount;
+    t.x.nic()->up=false;t.a.linksChanged();
+    EXPECT(!t.a.macTable.count(x)&&t.a.macTable.count(z));
+    EXPECT(tc==t.a.topologyCount);
+}
+static void tcnRetry(){
+    Topology t(false,false);t.advance(66*SEC+250*MS);
+    std::vector<Ns> messages;
+    t.cables[0]->observe=[&](const FrameSight& s){
+        if(s.dir==1&&s.frame->size()>=21&&EthHdr::parse(*s.frame)->dst==stpMulticast()&&s.frame->data()[20]==0x80)
+            messages.push_back(s.time);
+    };
+    // Drop the first notification. A regular configuration BPDU can cross
+    // the retry timer, but cannot acknowledge a change without TCA.
+    t.a.stpEnabled=false;t.b.topologyChanged(t.b);t.advance(100*MS);
+    t.a.stpEnabled=true;t.b.announceTree();t.advance(1600*MS);
+    EXPECT(t.b.tcnPending&&messages.size()==1);
+    t.advance(400*MS);
+    EXPECT(!t.b.tcnPending&&messages.size()==2);
+    EXPECT(messages.size()==2&&messages[1]-messages[0]==2*SEC);
+    t.advance(4*SEC);EXPECT(messages.size()==2);
+}
 static void expiry(){
     Engine e;SwitchL2 s;s.rapid=true;
     SwitchL2 remote;
@@ -183,6 +388,7 @@ static void filtering(){
     EXPECT(!in->up&&secure.violations==2);
 }
 int main(){
-    rapid();indirect();classic();expiry();filtering();
+    lostBranch(true);lostBranch(false);rootLoss();lossControls();bundleLoss(true);bundleLoss(false);vlanLoss();
+    rapid();indirect();classic();tableChanges();edgeChanges();tcnRetry();expiry();filtering();
     std::cout<<"Bridge: "<<checks<<" checks, "<<failures<<" failures\n";return failures?1:0;
 }

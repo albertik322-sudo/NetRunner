@@ -14,8 +14,8 @@ Ns AirFormat::preamble()const{
 }
 Ns AirFormat::duration(size_t octets,uint64_t bps,bool group,bool management)const{
     const auto psdu=psduBytes(octets,management);
+    if(group||management)return service(psdu);
     const Ns extension=band==24?6*US:0;
-    if(group||management)return basic(psdu,6)+extension;
     const Ns symbol=symbolNs(he,guardNs);
     uint64_t payload6=bits6;
     if(!payload6){
@@ -23,9 +23,14 @@ Ns AirFormat::duration(size_t octets,uint64_t bps,bool group,bool management)con
         const uint64_t rate=phyMbps?uint64_t(phyMbps)*1'000'000:bps;
         payload6=std::max<uint64_t>(6,(6*rate*symbol+500'000'000)/1'000'000'000);
     }
-    // 16-bit SERVICE and one equivalent 6-bit tail. The model rounds
-    // to whole symbols and does not simulate LDPC codeword padding.
-    const auto count=((16+psdu*8+6)*6+payload6-1)/payload6;
+    // At 5 GHz the negotiated VHT SU profile has one stream and long GI.
+    // Above 540 Mb/s (2160 bits per 4 us symbol), VHT160 MCS 7-9 use
+    // two BCC encoders, each with a six-bit tail. Compare the exact N_DBPS,
+    // never a rounded display rate or the bit rate of a synthetic link.
+    // HE retains an equivalent tail without LDPC codeword padding.
+    constexpr uint32_t vhtSingleEncoderLimit6=6u*2160u;
+    const unsigned tail=(!he&&band==50&&streams==1&&bits6>vhtSingleEncoderLimit6)?12u:6u;
+    const auto count=((16+psdu*8+tail)*6+payload6-1)/payload6;
     return preamble()+symbol*count+extension;
 }
 

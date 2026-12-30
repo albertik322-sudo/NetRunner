@@ -233,6 +233,35 @@ List Network::issues(){
             else if(p.cfg.mode==v6::Automatic&&p.solicitations>=3&&p.onlink.empty()&&p.routers.empty())
                 add(id,nic+" · нет объявлений IPv6","Проверьте, что порт маршрутизатора объявляет сеть, затем нажмите «Запросить».","ipv6",nic,1,"status");
         }
+        if(auto h=d.host();h&&h->dnsServerOn&&h->dnsServer.mode!=DnsServer::Recursive){
+            // Warn about incomplete zones without making previously saved
+            // exercises unreadable. A target may belong to another authority.
+            const auto& ns=h->dnsServer;
+            std::set<std::string> aliases,addresses;
+            for(const auto& rr:ns.zone){
+                if(rr.type==RT_CNAME)aliases.insert(rr.name);
+                if(rr.type==RT_A||rr.type==RT_AAAA)addresses.insert(rr.name);
+            }
+            for(const auto& rr:ns.zone){
+                if(list.size()>=150)break;
+                if(rr.type!=RT_NS&&rr.type!=RT_MX&&rr.type!=RT_SRV)continue;
+                size_t pos=rr.type==RT_SRV?6:rr.type==RT_MX?2:0;
+                auto name=dnsReadName(rr.rdata.data(),rr.rdata.size(),pos);
+                if(!name||name->empty()||addresses.count(*name)||!ns.inZone(*name))continue;
+                QString label=qs(dnsType(rr.type))+" "+qs(rr.name);
+                if(aliases.count(*name)){
+                    add(id,label+" указывает на псевдоним",
+                        "Вместо CNAME "+qs(*name)+" укажите в записи "+label+" имя узла с адресом A или AAAA.",
+                        "services","",1,"dns");
+                }else if(rr.type==RT_SRV){
+                    DnsMsg referral;
+                    if(ns.sendsReferral(*name,referral))continue;
+                    add(id,label+" без адреса сервера",
+                        "Клиент узнает порт, но не найдёт адрес. Добавьте запись A или AAAA для "+qs(*name)+
+                        " или исправьте имя узла в SRV.","services","",1,"dns");
+                }
+            }
+        }
         bool plugged=false;
         for(auto& p:d.node->ports){
             if(!p->link)continue;

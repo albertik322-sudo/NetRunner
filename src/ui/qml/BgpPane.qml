@@ -65,8 +65,8 @@ Column {
         asn.value=setup.asn||""
         rid.value=setup.id||""
         cluster.value=setup.cluster||""
-        keep.value=String(setup.keep||30)
-        hold.value=String(setup.hold||90)
+        keep.value=String(setup.keep??30)
+        hold.value=String(setup.hold??90)
         enforce.checked=!!setup.requirePolicy
     }
     function peerFields(p){
@@ -133,7 +133,7 @@ Column {
             RowLayout {
                 width:parent.width
                 ConfigField {id:keep;label:"Keepalive, с";hint:"Интервал сообщений, которые поддерживают сеанс.";Layout.fillWidth:true}
-                ConfigField {id:hold;label:"Hold Time, с";hint:"Как долго ждать соседа до удаления его маршрутов.";Layout.fillWidth:true}
+            ConfigField {id:hold;label:"Hold Time, с";hint:"Если сосед замолчит, через это время его маршруты исчезнут. Два нуля отключают оба таймера. Тогда BGP может долго не замечать потерю связи.";Layout.fillWidth:true}
             }
         }
         Para {visible:!!pane.setup.asn;small:true;text:"Изменение параметров перезапустит сеансы. Соседи и список сетей сохранятся."}

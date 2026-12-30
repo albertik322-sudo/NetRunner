@@ -8,12 +8,15 @@ wlan::Frame header(Device& ap,wlan::Kind kind,Device* sta,bool up,Ns now){
     auto peer=sta?sta->host()->nic().mac:Mac::broadcast();
     auto& sender=up?sta->radio:r;
     m.bssid=ap.node->ports.at(1)->mac;m.from=up?peer:m.bssid;m.to=up?m.bssid:peer;
-    if(kind==wlan::Kind::ProbeRequest)m.to=m.bssid=Mac::broadcast();
     m.ssid=sender.ssid.toStdString();m.primary=r.channel;m.band=r.band;m.width=r.width;
+    if(kind==wlan::Kind::ProbeRequest){
+        m.to=m.bssid=Mac::broadcast();
+        if(r.band!=60)m.ssid.clear(); // Visible networks, no hidden-SSID profile.
+    }
     m.he=sender.wifi6;m.streams=sender.streams;
     if(r.band==60)m.center=(r.site(0,0,0).band.frequency()-5950)/5;
     m.sequence=(sender.serial++)&0xfff;m.tsf=now/US;
-    m.duration=60; // SIFS + basic-rate ACK including ERP extension
+    m.mixed24=r.mixed24;
     const auto auth=sender.security();
     m.security=auth=="owe"?wlan::Security::Owe:auth=="wpa3"?wlan::Security::Wpa3:
         auth=="wpa2"?wlan::Security::Wpa2:wlan::Security::Open;
@@ -25,7 +28,7 @@ phy::AirMedium::Job serviceJob(Link& link,size_t bytes,bool group,uint64_t seria
     if(!link.stationId)link.stationId=++air->stationIds;
     if(!link.radioLifetime)link.radioLifetime=std::make_shared<unsigned>();
     phy::AirMedium::Job j;
-    j.duration=phy::AirFormat::basic(bytes+4,6)+(w.band==24?6*US:0);
+    j.duration=w.service(bytes+4);
     j.access=phy::Access::Management;
     j.group=group;j.ack=w.response(group,true,link.propDelay());j.difs=w.difs();
     j.share=w.share;
@@ -67,12 +70,16 @@ struct WifiJoin:std::enable_shared_from_this<WifiJoin> {
             if(auto self=weak.lock();self&&captured==self->token)action();
         });
     }
-    void log(QString name,int dir=-1,int bytes=0,const phy::AirResult& result={},Ns queued=0){
+    void log(QString name,int dir=-1,int bytes=0,const phy::AirResult& result={},Ns queued=0,
+             const Map& fields={}){
         if(r.joinTrace.size()==40)r.joinTrace.removeFirst();
-        r.joinTrace<<Map{{"frame",name},{"dir",dir},{"bytes",bytes},{"at",qs(durationRu(clock.now()-started))},
+        Map row = {{"frame",name},{"dir",dir},{"bytes",bytes},{"at",qs(durationRu(clock.now()-started))},
             {"elapsedUs",qulonglong((clock.now()-started)/US)},
             {"retry",int(result.attempt?result.attempt-1:0)},{"collisions",int(result.collisions)},
             {"queue",qs(durationRu(queued))},{"lost",result.lost}};
+        if(result.duration)row["airUs"]=qulonglong(result.duration/US);
+        row.insert(fields);
+        r.joinTrace<<std::move(row);
     }
     void failed(QString why,bool retry){
         ++token;scanning=false;exchange.reset();r.aid=0;
@@ -99,7 +106,8 @@ struct WifiJoin:std::enable_shared_from_this<WifiJoin> {
         if(result.lost||m.bssid!=ap.node->ports[1]->mac||m.ssid!=r.ssid.toStdString())return;
         if(m.kind==Kind::Beacon){lastBeacon=clock.now();++r.beacons;r.missed=0;}
         if(!scanning)return;
-        log(m.kind==Kind::Beacon?"Beacon":"Probe Response · 6 ГГц",0,int(size),result,wait);
+        log(m.kind==Kind::Beacon?"Beacon":"Probe Response · 6 ГГц",0,int(size),result,wait,
+            {{"navUs",m.duration},{"rate500",line.wifi.serviceRate500()}});
         authenticate();
     }
     void checkBeacon(){
@@ -111,22 +119,23 @@ struct WifiJoin:std::enable_shared_from_this<WifiJoin> {
         net.linksChanged(cable.a);net.linksChanged(cable.b);
         start(false);
     }
-    void transfer(QString name,bool up,size_t bytes,bool group,Done done){
+    void transfer(QString name,bool up,size_t bytes,bool group,Done done,Map fields={}){
         const Ns now=clock.now(),prop=line.propDelay();
         auto job=serviceJob(line,bytes,group,++serial,up);
+        fields["rate500"]=line.wifi.serviceRate500();
         const double per=phy::AirFormat::per(bytes+4,up?line.wifiBasicUpMargin:line.wifiBasicMargin);
         job.seed^=phy::mix(line.stationId);
         const auto seed=phy::mix(job.seed);
         auto weak=weak_from_this();
         job.recipients.push_back({line.radioLifetime,seed,per,
-            [weak,id=token,name,up,bytes,now,prop,done=std::move(done)](const phy::AirResult& result){
+            [weak,id=token,name,up,bytes,now,prop,fields,done=std::move(done)](const phy::AirResult& result){
                 auto self=weak.lock();if(!self||id!=self->token)return;
                 const auto queued=result.start-now;
                 const auto due=result.start+result.duration+std::max(result.ack,prop);
                 self->later(due>self->clock.now()?due-self->clock.now():0,
-                    [weak,name,up,bytes,result,queued,done]{
+                    [weak,name,up,bytes,result,queued,fields,done]{
                     auto s=weak.lock();if(!s)return;
-                    s->log(name,up,int(bytes),result,queued);
+                    s->log(name,up,int(bytes),result,queued,fields);
                     if(!result.lost)done();
                 });
             }});
@@ -135,11 +144,13 @@ struct WifiJoin:std::enable_shared_from_this<WifiJoin> {
         if(!line.air->submit(clock,up?line.stationId:0,std::move(job),line.profile.queueLimit)){
             ++line.end[up]->txDrops;
             phy::AirResult drop;drop.lost=true;
-            log(name+" · очередь заполнена",up,int(bytes),drop);
+            log(name+" · очередь заполнена",up,int(bytes),drop,0,fields);
         }
     }
     void send(Kind kind,QString name,bool up,Done done){
         auto m=header(ap,kind,&sta,up,clock.now());
+        // The Duration/ID reserves SIFS + ACK, excluding propagation.
+        m.duration=uint16_t(line.wifi.response(m.to.isMulticast(),true,0)/US);
         if(m.kind==Kind::Authentication)m.transaction=up?1:2;
         if(m.kind==Kind::ReassocRequest)m.previous=Mac::parse(r.previousBssid.toStdString()).value_or(Mac());
         if(m.response())m.aid=uint16_t(slot);
@@ -148,18 +159,34 @@ struct WifiJoin:std::enable_shared_from_this<WifiJoin> {
         // material and the transcript never enter the editor or capture.
         const size_t extra=(m.request()||m.response())&&r.security()=="owe"?lengths[up?0:1]:0;
         const size_t size=raw.size()+extra;
-        transfer(name,up,size,m.to.isMulticast(),[this,raw=std::move(raw),m,done=std::move(done)]{
-            auto received=wlan::Frame::read(raw);
+        wlan::Octets rates;
+        auto received=wlan::Frame::read(raw,m.band,&rates);
+        // Keep only decoded radio fields, never SSIDs or MACs.
+        Map fields;
+        if(received)fields["navUs"]=received->duration;
+        if(!rates.empty()){
+            List values;
+            for(auto rate:rates)values.append(int(rate));
+            fields["rates"]=values;
+        }
+        if(received&&received->kind==Kind::ProbeRequest){
+            fields["probe"]=Map{{"broadcast",received->to.isBroadcast()},{"anyBssid",received->bssid.isBroadcast()},
+                                {"ssidBytes",int(received->ssid.size())},{"dsChannel",received->primary}};
+        }
+        transfer(name,up,size,m.to.isMulticast(),[this,received=std::move(received),m,done=std::move(done)]{
             if(!received||received->bssid!=m.bssid||received->to!=m.to||received->from!=m.from||
                received->kind!=m.kind||received->status)return;
-            if((m.request()||m.discovery())&&(received->security!=m.security||received->ssid!=ap.radio.ssid.toStdString()))return;
+            if(m.kind==Kind::ProbeRequest&&
+               !received->probes(ap.node->ports.at(1)->mac,ap.radio.channel,ap.radio.ssid.toStdString()))return;
+            const auto& expected=m.discovery()?r.ssid:ap.radio.ssid;
+            if((m.request()||m.discovery())&&(received->security!=m.security||received->ssid!=expected.toStdString()))return;
             if(m.response()){
                 if(received->aid!=slot)return;
                 r.aid=received->aid;
             }
             if(m.kind==Kind::Authentication&&received->transaction!=m.transaction)return;
             done();
-        });
+        },std::move(fields));
     }
     void askForSsid(){
         if(!scanning||r.ssid.isEmpty())return;
@@ -170,13 +197,13 @@ struct WifiJoin:std::enable_shared_from_this<WifiJoin> {
     void probe(){
         ++token;scanning=true;
         if(++probes>4){failed("Точка не ответила на поиск",true);return;}
-        const bool six=ap.radio.band==60;
-        later(six?120*MS:wlan::ProbeWait,[this]{probe();});
-        if(!six){askForSsid();return;}
+        const auto mode=wlan::scanMode(ap.radio.band,ap.radio.channel);
+        later(mode==wlan::Scan::Wildcard?wlan::ProbeWait:wlan::ListenWait,[this]{probe();});
+        if(mode==wlan::Scan::Wildcard){askForSsid();return;}
         // 6 GHz PSC channels are 5, 21, ... 229. Listen for at least 20 TU
         // before a probe with the configured SSID. A received Beacon/UPR
         // advances the token, cancelling this action. Never probe blindly.
-        if(ap.radio.channel%16==5)
+        if(mode==wlan::Scan::NamedAfterDelay)
             later(wlan::AdvertPeriod,[this]{askForSsid();});
     }
     void watchdog(Done resend){

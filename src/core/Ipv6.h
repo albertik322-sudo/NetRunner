@@ -53,6 +53,7 @@ struct Neighbor {
     int state=Incomplete,tries=0;
     Ns deadline=0;
     bool router=false;
+    uint32_t binding=0;
     struct Waiting {Bytes packet;int parent=0;Ns since=0;};
     std::deque<Waiting> held;
 };
@@ -133,6 +134,7 @@ struct PortState : Bindings {
 };
 struct Ping {
     Address destination,source;
+    uint8_t traffic=0;
     int port=-1,egress=-1,limit=64,size=32;
     uint16_t seq=0;
     bool trace=false,waiting=false,success=false,destinationOptions=false;
@@ -148,6 +150,7 @@ class Stack {
     Node& node;
     Engine& engine;
     uint32_t serial=0,fragmentId=0;
+    uint32_t nextBinding=0;
     Ns errorBudget=SEC,errorMark=0;
     template<class Visit> void eachRoute(Visit visit,bool includeBgp=true)const;
     // Only keep the transport header and path identity of large echoes.
@@ -171,6 +174,7 @@ class Stack {
     void add(int i,Address a,int prefix,int origin,Ns preferred=0,Ns valid=0);
     void update(int i);
     void duplicate(int i,Unicast& a);
+    void confirmNeighbor(int i,Neighbor& n);
     void learn(int i,Address a,Mac mac,bool reply,bool router,bool replace=true,bool advertisement=false);
     void resolve(int i,Address a,Neighbor& n);
     void routerAdvertisement(int i);
@@ -182,7 +186,7 @@ class Stack {
     void receive(int i,const uint8_t* b,size_t n,Mac src,bool internal=false);
     void error(int input,const Header& old,const uint8_t* b,int type,int code,uint32_t info=0);
     Address sourceFor(int output,Address dst)const;
-    bool originate(Address dst,Bytes icmp,int port=-1,uint8_t hops=64,Address src={},bool destinationOptions=false);
+    bool originate(Address dst,Bytes icmp,int port=-1,uint8_t hops=64,Address src={},bool destinationOptions=false,uint8_t traffic=0);
     void echo(const Header& h,const uint8_t* p,size_t size);
     void probe();
     void answer(uint16_t seq,Address src,const std::string& reason,bool success,bool again=false);
@@ -229,7 +233,7 @@ public:
     std::vector<Route> statics;
     Ping ping;
     std::function<void(Address,const uint8_t*,size_t)> onEchoReply;
-    bool sendEcho(Address dst,uint16_t id,uint16_t sequence,const Bytes& data,int port=-1,uint8_t hops=64,bool destinationOptions=false);
+    bool sendEcho(Address dst,uint16_t id,uint16_t sequence,const Bytes& data,int port=-1,uint8_t hops=64,bool destinationOptions=false,uint8_t traffic=0);
     uint64_t forwarded=0,discards=0,fragmented=0,reassembled=0,timeouts=0,tooBig=0;
     uint64_t extensionPackets=0,parameterProblems=0,limitedErrors=0;
     FragmentQueue fragments;
@@ -253,7 +257,7 @@ public:
     void configure(int i,Config cfg);
     void linksChanged();
     bool renew(int i,bool release=false);
-    bool run(Address dst,int i=-1,bool trace=false,int limit=64,int size=32,bool destinationOptions=false);
+    bool run(Address dst,int i=-1,bool trace=false,int limit=64,int size=32,bool destinationOptions=false,uint8_t traffic=0);
     std::string status(int i)const;
     std::vector<Route> routes()const;
     std::optional<Route> lookup(Address dst,int i=-1,bool includeBgp=true)const;

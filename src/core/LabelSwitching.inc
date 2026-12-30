@@ -126,13 +126,14 @@ bool imposeLabel(int in,const std::string& table,const Ipv4Hdr& h,const uint8_t*
     }else labelOutput(in,path,h,Bytes(p,p+h.totalLen),uint8_t(h.ttl-1));
     return true;
 }
-void isolatedReply(const std::string& table,Ipv4 src,Ipv4 dst,Bytes pl){
+void isolatedReply(const std::string& table,Ipv4 src,Ipv4 dst,Bytes pl,uint8_t traffic=0){
     if(pl.size()<8||pl.size()>65515||!mpls::hostIp(dst))return;
     auto path=tableLookup(table,dst);
     if(path.out<0)return;
     if(!src.v)src=ifaces[path.out].ip;
     wr16(pl.data()+2,0);wr16(pl.data()+2,ipChecksum(pl.data(),pl.size()));
     Bytes pkt(20+pl.size());Ipv4Hdr h;
+    h.tos=traffic;
     h.ttl=255;h.flagsFrag=0;h.totalLen=uint16_t(pkt.size());h.src=src;h.dst=dst;h.id=ipIdCounterLocal++;h.proto=PROTO_ICMP;
     h.write(pkt.data());std::copy(pl.begin(),pl.end(),pkt.begin()+20);
     labelOutput(-1,path,h,std::move(pkt),255);
@@ -144,9 +145,9 @@ void isolatedIp(int in,const std::string& table,const Ipv4Hdr& h,const uint8_t* 
         if(isDirectedBroadcast(h.dst,f.ip,f.prefixLen))return;
         if(f.ip==h.dst){
             decision="Пакет к локальному адресу VRF "+table+".";
-            if(h.proto==PROTO_ICMP&&h.totalLen>=28&&p[20]==ICMP_ECHO&&!ipChecksum(p+20,h.totalLen-20)){
+            if(h.proto==PROTO_ICMP&&h.totalLen>=28&&p[20]==ICMP_ECHO&&!p[21]&&!ipChecksum(p+20,h.totalLen-20)){
                 Bytes reply(p+20,p+h.totalLen);reply[0]=ICMP_ECHOREPLY;
-                isolatedReply(table,h.dst,h.src,std::move(reply));
+                isolatedReply(table,h.dst,h.src,std::move(reply),h.tos);
             }
             return;
         }

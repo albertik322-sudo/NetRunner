@@ -36,6 +36,25 @@ int main(int argc,char** argv){
     for(auto raw:b.info(3)["ports"].toList())EXPECT(num(raw.toMap(),"group")==0);
     EXPECT(b.configure(3,group));group["mode"]="passive";
     EXPECT(b.configure(4,group));b.advance(10*SEC);solved();
+    // Saving a port or losing one member of a live LAG must leave both
+    // dynamic destinations in place, even before the next ping relearns them.
+    EXPECT(b.probe(1,2));b.advance(SEC);EXPECT(num(b.probeStatus(),"received")==1);
+    auto entryOn=[&](int sw,int host){
+        const auto mac=str(b.info(host),"mac");
+        return !mac.isEmpty()&&str(b.info(sw),"table").contains(mac);
+    };
+    EXPECT(entryOn(3,1)&&entryOn(3,2)&&entryOn(4,1)&&entryOn(4,2));
+    Map uplink{{"op","port"},{"port","Gi0/1"},{"channelMode","active"},{"group",1},{"vlan",1},{"up",true}};
+    EXPECT(b.configure(3,uplink));
+    EXPECT(entryOn(3,1)&&entryOn(3,2));
+    uplink["up"]=false;EXPECT(b.configure(3,uplink));
+    EXPECT(entryOn(3,1)&&entryOn(3,2)&&entryOn(4,1)&&entryOn(4,2));
+    uplink["up"]=true;EXPECT(b.configure(3,uplink));b.advance(6*SEC);
+    EXPECT(entryOn(3,1)&&entryOn(3,2));
+    EXPECT(b.configure(3,{{"op","switching"},{"part","vlan"},{"vlan",217},{"name","Other"}}));
+    EXPECT(entryOn(3,1)&&entryOn(3,2));
+    EXPECT(b.configure(3,{{"op","switching"},{"part","vlan"},{"vlan",217},{"remove",true}}));
+    EXPECT(entryOn(3,1)&&entryOn(3,2));
     saveReload(17);solved();
     group["remove"]=true;EXPECT(b.configure(4,group));b.undo(false);b.advance(20*SEC);solved();
     group.remove("remove");group["mode"]="active";group["fast"]=true;group["minLinks"]="1";group["maxBundle"]="1";

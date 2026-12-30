@@ -51,12 +51,12 @@ struct LogEntry{
 // clock starts on 2026-01-01. It is never applied to the user's computer.
 struct NetworkClock {
     static constexpr uint32_t epoch=3976214400u;
-    int64_t correction=0,offset=0,delay=0;
+    int64_t correction=0,offset=0,delay=0,rootDelay=0;
     uint8_t stratum=16,master=0,reach=0;
     Ipv4 peer;
     uint64_t transmit=0;
     Ns sample=0;
-    struct Sample {Ns time;int64_t estimate,delay;uint8_t stratum;int64_t dispersion;};
+    struct Sample {Ns time;int64_t estimate,delay;uint8_t stratum;int64_t dispersion,upstreamDelay=0;};
     std::deque<Sample> samples;
     int driftPpm=0;
     int64_t targetSlew=0;
@@ -66,7 +66,7 @@ struct NetworkClock {
     int64_t now(Ns simulation)const;
     void changeDrift(Ns simulation,int ppm);
     void clearSamples();
-    void observe(Ns at,int64_t deviation,int64_t roundTrip,uint8_t level,int64_t dispersion);
+    void observe(Ns at,int64_t deviation,int64_t roundTrip,uint8_t level,int64_t dispersion,int64_t upstreamDelay=0);
     void miss();
     std::string status(Ns simulation)const;
     std::string association(Ns simulation)const;
@@ -113,7 +113,12 @@ class NetworkServices {
         if(!udp->socks.count(port))udp->bind(port);
         udp->socks[port].onReceive=receiver;
     }
-    void ntpSocket();
+    uint16_t ntpClientPort=0;
+    void ntpSocket(uint16_t port);
+    void closeNtpClient(){
+        if(ntpClientPort){udp->close(ntpClientPort);ntpClientPort=0;}
+        clock.transmit=0;
+    }
     void poll(uint64_t revision);
 public:
     NetworkClock clock;
@@ -130,23 +135,24 @@ public:
     }
     void configureTime(uint8_t master,Ipv4 peer){
         if(!eng)return;
-        ++polling;
+        ++polling;closeNtpClient();
         clock.master=master<16?master:0;
         clock.clearSamples();clock.peer=peer;
         if(!clock.master&&!peer.v){udp->close(123);return;}
-        ntpSocket();if(peer.v)eng->scheduleFor(owner,0,[this,revision=polling](){poll(revision);});
+        ntpSocket(123);if(peer.v)eng->scheduleFor(owner,0,[this,revision=polling](){poll(revision);});
     }
     void collect(bool enabled);
     void syslog(Ipv4 to,const std::string& message,int severity=5,int facility=16);
     std::string logText()const;
 
 private:
-    // RFC 1350 octet transfers. The server selects a unique transfer ID
+    // RFC 1350 octet and netascii. The server selects a unique transfer ID
     // and may negotiate options. Block 0 is used only during setup.
     struct Transfer {
         Ipv4 local,peer;
         uint16_t port=0,remote=0,block=0,highest=0,acknowledged=0;
         bool sending=false,client=false,done=false,optionsPending=false;
+        bool netascii=false,pendingCr=false;
         unsigned blockSize=512,window=1,timeout=1;
         std::optional<unsigned> expected;
         std::string name,data;
@@ -172,9 +178,9 @@ public:
     bool acceptFileOptions=true;
     void serveFiles(bool enabled,bool allowWrites=false);
     std::string transfer(Ipv4 host,const std::string& name,bool upload,unsigned blockSize=0,unsigned window=0,
-                         unsigned seconds=0,bool askSize=false,uint16_t localPort=0);
+                         unsigned seconds=0,bool askSize=false,uint16_t localPort=0,bool netascii=false);
     void reset(){
-        ++polling;++nonce;sessions.clear();messages.clear();
+        ++polling;++nonce;closeNtpClient();sessions.clear();messages.clear();
         clock.clearSamples();clock.correction=0;clock.targetSlew=0;clock.anchor=eng?eng->now():0;
         clock.missed=clock.accepted=clock.rejected=0;logCounts={};invalidLogs=0;
         tftpRetries=tftpOacks=tftpBlocks=tftpAcks=0;

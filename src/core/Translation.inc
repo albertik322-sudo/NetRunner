@@ -157,8 +157,8 @@ std::optional<Binding> mapping(bool out,Ipv4 address,uint8_t proto,uint16_t port
     if(!createdBinding)table.pop_back();else ++created;
     return createdBinding;
 }
-static void ipSum(uint8_t* p){
-    wr16(p+10,0);wr16(p+10,ipChecksum(p,20));
+static void ipSum(uint8_t* p,size_t headerLength=Ipv4Hdr::LEN){
+    wr16(p+10,0);wr16(p+10,ipChecksum(p,headerLength));
 }
 static uint16_t adjust(uint16_t sum,uint16_t oldWord,uint16_t newWord){
     uint32_t v=uint16_t(~sum)+uint16_t(~oldWord)+uint32_t(newWord);
@@ -168,25 +168,29 @@ static uint16_t adjust(uint16_t sum,uint16_t oldWord,uint16_t newWord){
 // ICMP errors quote the sender's IP header and at least eight bytes. Restore
 // the tuple in that quote so the receiving host can identify its socket.
 bool quoted(uint8_t* quote,size_t size,Ns now,bool out,Ipv4 outer,Ipv4& mapped){
-    if(size<28)return false;
-    auto h=Ipv4Hdr::parse(quote,size);
-    if(!h||h->totalLen<28||(h->flagsFrag&0x1fff)||h->src!=outer)return false;
-    size=std::min<size_t>(size,h->totalLen);
-    uint8_t proto=h->proto;
+    // Unlike the outer IPv4 packet, a quote can include options and end
+    // before Total Length. Skip the options without altering them (RFC 5508 §4.1).
+    if(size<Ipv4Hdr::LEN||(quote[0]>>4)!=4)return false;
+    const size_t ihl=(quote[0]&15)*4;
+    size=std::min<size_t>(size,rd16(quote+2));
+    if(ihl<Ipv4Hdr::LEN||size<ihl+8||(rd16(quote+6)&0x1fff)||ipChecksum(quote,ihl))return false;
+    const auto src=Ipv4(rd32(quote+12)),dst=Ipv4(rd32(quote+16));
+    if(src!=outer)return false;
+    uint8_t proto=quote[9];
     size_t field=out?2:0;
-    auto body=quote+20;
+    auto body=quote+ihl;
     if(proto==PROTO_ICMP&&(body[0]==ICMP_ECHO||body[0]==ICMP_ECHOREPLY))field=4;
     else if(proto!=PROTO_TCP&&proto!=PROTO_UDP)return false;
-    auto old=out?h->dst:h->src;
+    auto old=out?dst:src;
     auto oldPort=rd16(body+field);
-    auto peer=out?h->src:h->dst;
+    auto peer=out?src:dst;
     auto service=proto==PROTO_ICMP?0:rd16(body+(out?0:2));
     auto t=mapping(out,old,proto,oldPort,now,false,false,peer,service);
     if(!t)return false;
     mapped=out?t->insideGlobal:t->insideLocal;
     auto port=t->proto?(out?t->igPort:t->ilPort):oldPort;
     size_t offset=proto==PROTO_UDP?6:proto==PROTO_TCP?16:2;
-    if(size>=22+offset){
+    if(size>=ihl+offset+2){
         auto value=rd16(body+offset);
         if(value||proto!=PROTO_UDP){
             if(proto!=PROTO_ICMP){
@@ -197,7 +201,7 @@ bool quoted(uint8_t* quote,size_t size,Ns now,bool out,Ipv4 outer,Ipv4& mapped){
             wr16(body+offset,!value&&proto==PROTO_UDP?65535:value);
         }
     }
-    wr32(quote+(out?16:12),mapped.v);wr16(body+field,port);ipSum(quote);
+    wr32(quote+(out?16:12),mapped.v);wr16(body+field,port);ipSum(quote,ihl);
     return true;
 }
 bool translate(std::vector<uint8_t>& pkt,Ns now,bool out,bool enabled){

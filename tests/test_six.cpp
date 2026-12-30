@@ -78,8 +78,13 @@ int main(int argc,char** argv){
             bool waited=false;
             for(const auto& item:station()["management"].toList()){
                 auto rec=item.toMap();
-                if(str(rec,"frame")=="Probe Request")
+                if(str(rec,"frame")=="Probe Request"){
                     waited=rec["elapsedUs"].toLongLong()>=20480;
+                    const auto probe=rec["probe"].toMap();
+                    EXPECT(flag(probe,"broadcast")&&flag(probe,"anyBssid"));
+                    EXPECT(num(probe,"ssidBytes")==str(cfg,"ssid").toUtf8().size());
+                    EXPECT(num(probe,"dsChannel",-1)==0);
+                }
             }
             EXPECT(waited);
         }else ++passive;
@@ -91,8 +96,96 @@ int main(int argc,char** argv){
     EXPECT(!flag(b.info(ap)["radio"].toMap(),"unsolicited"));
     auto document=b.snapshot();EXPECT(b.load(document));b.advance(SEC);
     EXPECT(b.snapshot()==document&&!flag(b.info(ap)["radio"].toMap(),"unsolicited"));
+    // The first Beacon has passed, but the next 20 TU slot is still ahead.
+    // On a non-PSC primary a station hears only the AP's own announcements.
+    for(bool enable:{false,true}){
+        Bridge check(nullptr,true);
+        EXPECT(check.example(-1));
+        int point=check.add("ap",0,40),laptop=check.add("laptop",50,40);
+        auto settings=listen;settings["unsolicited"]=!enable;
+        EXPECT(check.configure(point,settings)&&check.configure(laptop,settings));
+        check.advance(25*MS);
+        settings["unsolicited"]=enable;
+        EXPECT(check.configure(point,settings));
+        check.advance(150*MS);
+        auto radio=check.info(laptop)["radio"].toMap();
+        auto trace=radio["management"].toList();
+        EXPECT(str(radio,"state")=="Подключено");
+        EXPECT(str(trace.value(0).toMap(),"frame")==(enable?"Probe Response · 6 ГГц":"Beacon"));
+    }
     listen["unsolicited"]=42;EXPECT(!b.configure(ap,listen));
 #endif
+    // Visible networks use a wildcard SSID in ordinary scans. On a
+    // DFS primary the client must first hear the operating access point.
+    cfg["auth"]="open";cfg["secure"]=false;cfg["key"]="";cfg["width"]=20;
+    cfg["band"]=0;
+    EXPECT(b.configure(client,cfg));
+    for(int channel:{6,36,48,52,64,100,144,149}){
+        auto point=cfg;
+        point["band"]=channel==6?24:50;
+        point["channel"]=channel;
+        EXPECT(b.configure(ap,point));b.advance(320*MS);
+        const auto info=b.info(client)["radio"].toMap();
+        const auto trace=info["management"].toList();
+        EXPECT(str(info,"state")=="Подключено"&&!trace.empty());
+        const auto first=trace.value(0).toMap();
+        if(channel>=52&&channel<=144){
+            EXPECT(str(first,"frame")=="Beacon");
+            for(const auto& item:trace)EXPECT(str(item.toMap(),"frame")!="Probe Request");
+        }else{
+            const auto probe=first["probe"].toMap();
+            EXPECT(str(first,"frame")=="Probe Request");
+            EXPECT(flag(probe,"broadcast")&&flag(probe,"anyBssid"));
+            EXPECT(num(probe,"ssidBytes",-1)==0);
+            EXPECT(num(probe,"dsChannel",-1)==(channel==6?6:0));
+            EXPECT(str(trace.value(1).toMap(),"frame")=="Probe Response");
+        }
+    }
+    // The compatibility profile belongs to the BSS. A client on automatic
+    // band selection does not have to store another copy of the setting.
+    auto mixed=cfg;
+    mixed["band"]=24;mixed["channel"]=6;mixed["wifi6"]=false;
+    EXPECT(b.configure(ap,mixed));b.advance(SEC);
+    auto saved=b.snapshot();
+    auto checkJoin=[&](bool compatibility){
+        const auto info=b.info(client)["radio"].toMap();
+        EXPECT(str(info,"state")=="Подключено");
+        EXPECT(flag(b.info(ap)["radio"].toMap(),"mixed24")==compatibility);
+        EXPECT(!flag(info,"mixed24"));
+        for(const auto& item:b.snapshot()["devices"].toList()){
+            const auto device=item.toMap();
+            const auto settings=device["radio"].toMap();
+            EXPECT(settings.contains("mixed24")== (compatibility&&num(device,"id")==ap));
+            EXPECT(!settings.contains("management"));
+        }
+        int frames=0;
+        for(const auto& item:info["management"].toList()){
+            const auto rec=item.toMap();
+            if(!num(rec,"bytes"))continue;
+            const bool request=str(rec,"frame")=="Probe Request";
+            if(str(rec,"frame")=="Beacon")continue;
+            ++frames;
+            EXPECT(num(rec,"rate500")== (compatibility?2:12));
+            const int psdu=num(rec,"bytes")+4;
+            const int usec=compatibility?192+8*psdu:26+4*((16+psdu*8+6+23)/24);
+            EXPECT(num(rec,"airUs")==usec);
+            EXPECT(num(rec,"navUs",-1)==(request?0:compatibility?314:60));
+        }
+        EXPECT(frames>=4);
+        EXPECT(b.probe(client,server));b.advance(SEC);EXPECT(b.probeStatus()["received"]==1);
+    };
+    checkJoin(false);
+    mixed["mixed24"]="false";EXPECT(!b.configure(ap,mixed));
+    mixed["mixed24"]=true;EXPECT(b.configure(ap,mixed));b.advance(SEC);
+    auto changed=b.snapshot();EXPECT(changed!=saved);
+    checkJoin(true);
+    b.undo(false);b.advance(SEC);EXPECT(b.snapshot()==saved);checkJoin(false);
+    b.undo(true);b.advance(SEC);EXPECT(b.snapshot()==changed);checkJoin(true);
+    EXPECT(b.load(changed));b.advance(SEC);EXPECT(b.snapshot()==changed);checkJoin(true);
+    mixed["band"]=50;mixed["channel"]=36;
+    EXPECT(b.configure(ap,mixed));b.advance(SEC);
+    EXPECT(!flag(b.info(ap)["radio"].toMap(),"mixed24"));
+    EXPECT(b.load(saved));b.advance(SEC);EXPECT(b.snapshot()==saved);checkJoin(false);
     std::cout<<checks<<" Wi-Fi 6E checks, "<<failures<<" failures\n";
     return failures?1:0;
 }

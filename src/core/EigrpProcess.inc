@@ -115,6 +115,9 @@ void eigrpReliable(){
         if(!eigrpLink(key.first)||direct(key.second)!=key.first||now-peer.seen>=peer.hold*SEC){
             departed.push_back(key);continue;
         }
+        // RFC 7868 §5.3.1. Hold runs from the last packet, even if the
+        // retransmission queue is empty. A stale wake-up rechecks peer.seen.
+        eigrpSchedule(peer.seen+peer.hold*SEC);
         if(peer.pending.empty())continue;
         auto& current=peer.pending.front();
         if(current.transmissions>=17&&current.due<=now){

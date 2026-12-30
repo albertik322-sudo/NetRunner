@@ -107,7 +107,7 @@ QString configureBgp(Router& r,const Map& v){
         int keep=num(v,"keep",v.contains("keep")?-1:30),hold=num(v,"hold",v.contains("hold")?-1:90);
         if(!bgp::validAs(asn))return "Укажите номер автономной системы. Для учебной сети подойдёт 65001.";
         if(!str(v,"id").isEmpty()&&!id.v)return "Укажите Router ID в виде четырёх чисел через точку. Например, 192.0.2.1. У каждого узла своей AS должен быть свой номер.";
-        if(keep<1||hold<=keep||hold>65535||hold<3)return "Введите интервалы от 1 до 65535 с. Hold должен быть не меньше 3 с и больше Keepalive.";
+        if(!bgp::validTimers(keep,hold))return "Укажите Keepalive от 1 с и Hold от 3 до 65535 с, больше Keepalive. Два нуля отключают оба таймера.";
         for(auto& [addr,p]:r.bgpPeers){
             if(p.client&&asn!=p.asn)return "Сначала уберите роль клиента отражателя для "+ipText(addr)+".";
             if((p.multihop||p.gtsm||p.skipConnected)&&asn==p.asn)return "Сначала уберите настройки переходов eBGP для "+ipText(addr)+".";

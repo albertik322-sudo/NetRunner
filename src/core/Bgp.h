@@ -25,6 +25,9 @@ inline const char* stageName(Stage s){
     return names[s];
 }
 inline bool validAs(uint32_t n){return n && n!=65535 && n!=0xffffffff && n!=asTrans;}
+inline bool validTimers(int keep,int hold){
+    return (!keep&&!hold)||(keep>0&&keep<hold&&hold>=3&&hold<=65535);
+}
 inline bool unicast(Ipv4 ip){return (ip.v>>24)>0 && ip.v<0xe0000000 && (ip.v>>24)!=127;}
 // The transport family (TCP to the neighbor) and the negotiated
 // reachability families (OPEN capabilities) are independent. Retain the
@@ -128,7 +131,7 @@ struct Session {
     Stage state=Idle;
     bool as4=false,refresh=false,initiated=false,vpnv4=false,ipv6=false;
     uint16_t hold=0;
-    Ns lastRead=0,lastSent=0,since=0,retry=0;
+    Ns lastRead=0,lastSent=0,since=0,retry=0,timerAt=0;
     uint64_t in=0,out=0,rejected=0;
     uint64_t refreshIn=0,refreshOut=0;
     std::string reason,lastReject;

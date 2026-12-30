@@ -10,7 +10,7 @@ Ipv4 origin(const Best& b){return b.path.originator.v?b.path.originator:b.router
 
 // Use the same comparison for the routing decision and the UI explanation.
 struct Choice {bool preferred;const char* reason;};
-Choice compare(const Best& a,const Best& b){
+Choice compare(const Best& a,const Best& b,const Best* selected=nullptr){
     if(!b.from.present()||!a.from.present())return {bool(b.from.present()),"Локальное объявление"};
     if(a.path.localPref!=b.path.localPref)return {a.path.localPref>b.path.localPref,"Выше LOCAL_PREF"};
     if(a.path.as.size()!=b.path.as.size())return {a.path.as.size()<b.path.as.size(),"Короче AS_PATH"};
@@ -19,6 +19,13 @@ Choice compare(const Best& a,const Best& b){
         return {a.path.med<b.path.med,"Меньше MED у той же AS"};
     if(a.internal!=b.internal)return {!a.internal,"Внешний путь eBGP"};
     if(a.cost!=b.cost)return {a.cost<b.cost,"Ближе NEXT_HOP по внутреннему маршруту"};
+    // FRR 10.3, bgp_route.c: prefer the installed external path at a tie.
+    // The TCP session age is irrelevant: a peer may reannounce one prefix.
+    if(selected&&!a.internal&&!selected->internal){
+        const bool keepA=a.from==selected->from&&a.router==selected->router;
+        const bool keepB=b.from==selected->from&&b.router==selected->router;
+        if(keepA!=keepB)return {keepA,"При равных условиях eBGP приоритет остаётся"};
+    }
     if(origin(a)!=origin(b))return {origin(a)<origin(b),"Меньше идентификатор источника"};
     if(a.path.clusters.size()!=b.path.clusters.size())return {a.path.clusters.size()<b.path.clusters.size(),"Короче CLUSTER_LIST"};
     return {a.from<b.from,"Меньше адрес соседа"};
@@ -30,6 +37,49 @@ Best imported(Router& r,const bgp::Peer& peer,bgp::Endpoint address,const bgp::P
     if(peer.tag)b.path.communities.insert(*peer.tag);
     return b;
 }
+
+// FRR 10.3 bgp_route.c, maximum-path check. ECMP eligibility ends before
+// the previous winner, router ID and peer address break ties. No AS-path
+// relaxation: iBGP requires the same sequence, eBGP the same remote AS.
+bool equalPath(const Router& r,const Best& best,const bgp::Peer& peer,const bgp::Path& raw,int cost){
+    const auto& path=best.path;
+    if((peer.asn==r.bgpAs)!=best.internal||best.cost!=cost||
+       path.localPref!=(peer.preference?peer.preference:raw.localPref)||
+       path.as.size()!=raw.as.size()||path.origin!=raw.origin||path.med!=raw.med)return false;
+    if(best.internal)return path.as==raw.as;
+    auto from=r.bgpPeers.find(best.from);
+    return from!=r.bgpPeers.end()&&from->second.asn==peer.asn;
+}
+
+// Only retain references to permitted, resolved Adj-RIB-In paths during
+// this decision pass. With the default one-path policy nothing is stored.
+template<class Key,class Hop>
+struct Multipath {
+    struct Option {const bgp::Peer* peer;const bgp::Path* raw;int cost;Hop hop;};
+    std::map<Key,std::vector<Option>> options;
+    void remember(const Router& r,const Key& key,const bgp::Peer& peer,const bgp::Path& path,
+                  const Best& candidate,Hop hop){
+        if(r.bgpPathLimit(candidate.internal)>1)
+            options[key].push_back({&peer,&path,candidate.cost,hop});
+    }
+    template<class Add>
+    void install(const Router& r,const Key& key,const Best& best,Hop first,Add add)const{
+        // Keep the advertised best first for control-plane lookups. Multiple
+        // peers can resolve through one gateway, which must get only one share.
+        add(first);
+        const auto limit=r.bgpPathLimit(best.internal);
+        if(limit<=1)return;
+        auto found=options.find(key);if(found==options.end())return;
+        std::set<Hop> extras;
+        for(const auto& item:found->second)
+            if(item.hop!=first&&equalPath(r,best,*item.peer,*item.raw,item.cost))extras.insert(item.hop);
+        unsigned count=1;
+        for(const auto& hop:extras){
+            if(count>=limit)break;
+            add(hop);++count;
+        }
+    }
+};
 }
 bool Router::bgpBetter(const BgpBest& a,const BgpBest& b){return compare(a,b).preferred;}
 
@@ -38,6 +88,12 @@ void Router::bgpChoose(){
     // all peers with a conditional MED comparison can depend on input order.
     std::map<Prefix,BgpBest> best;
     std::map<std::pair<Prefix,uint32_t>,BgpBest> group;
+    Multipath<Prefix,Ipv4> paths;
+    auto preferred=[&](Prefix key,const Best& a,const Best& b){
+        auto old=bgpTable.find(key);
+        auto selected=bgpCompareRouterId||old==bgpTable.end()?nullptr:&old->second;
+        return compare(a,b,selected).preferred;
+    };
     for(auto key:bgpNetworks)if(bgpOriginates(key))best.emplace(key,BgpBest{});
     for(auto& [addr,p]:bgpPeers){
         auto& s=p.session;if(s.state!=bgp::Established)continue;
@@ -46,20 +102,27 @@ void Router::bgpChoose(){
             if(!bgpPermits(p,key,true))continue;
             auto candidate=imported(*this,p,addr,info);
             if(!candidate.next.v)continue;
+            paths.remember(*this,key,p,info,candidate,candidate.next);
             auto k=std::make_pair(key,neighborAs(info));
             auto prev=group.find(k);
-            if(prev==group.end()||bgpBetter(candidate,prev->second))group[k]=std::move(candidate);
+            if(prev==group.end()||preferred(key,candidate,prev->second))group[k]=std::move(candidate);
         }
     }
     for(auto& [k,candidate]:group){
         auto prev=best.find(k.first);
-        if(prev==best.end()||bgpBetter(candidate,prev->second))best[k.first]=std::move(candidate);
+        if(prev==best.end()||preferred(k.first,candidate,prev->second))best[k.first]=std::move(candidate);
     }
     bgpTable=std::move(best);
     learned.erase(std::remove_if(learned.begin(),learned.end(),[](auto& r){return r.origin=='B';}),learned.end());
-    for(auto& [key,b]:bgpTable)if(b.from.present())
-        learned.push_back({Ipv4(key.first),Ipv4(key.second),b.next,direct(b.next),false,
-                           b.internal?200:20,int(std::min<uint32_t>(2147483647,b.path.med)),'B'});
+    for(const auto& entry:bgpTable){
+        const auto& key=entry.first;
+        const auto& b=entry.second;
+        if(!b.from.present())continue;
+        paths.install(*this,key,b,b.next,[&](Ipv4 hop){
+            learned.push_back({Ipv4(key.first),Ipv4(key.second),hop,direct(hop),false,
+                               b.internal?200:20,int(std::min<uint32_t>(2147483647,b.path.med)),'B'});
+        });
+    }
     vpnChoose();
     bgp6Choose();
     if(changedRib6)changedRib6();
@@ -91,18 +154,25 @@ std::string Router::bgpWhy(Prefix key,bgp::Endpoint address){
         return choice.path.originator.v?"Путь получен через отражатель маршрутов.":"Путь выбран BGP.";
     }
     if(!choice.from.present())return "Выбрано локальное объявление этой сети.";
+    if(bgpPathLimit(choice.internal)>1&&equalPath(*this,choice,p,raw->second,b.cost)){
+        if(b.next==choice.next)return "Оба объявления ведут через "+b.next.str()+". Этот шлюз учитывается один раз.";
+        for(const auto& route:learned)
+            if(route.origin=='B'&&route.net.v==key.first&&route.mask.v==key.second&&route.nextHop==b.next)
+                return "ECMP. Часть потоков идёт через "+b.next.str()+". Основной путь через "+choice.next.str()+".";
+    }
     // The global winner may have been compared to another member of this
     // route's MED group. In that case explain the *first* elimination.
+    const auto selected=bgpCompareRouterId?nullptr:&choice;
     Best groupBest=b;
     for(const auto& [addr,candidate]:bgpPeers){
         if(addr==address||candidate.session.state!=bgp::Established)continue;
         auto found=candidate.session.received.find(key);
         if(found==candidate.session.received.end()||neighborAs(found->second)!=neighborAs(b.path)||!bgpPermits(candidate,key,true))continue;
         auto alt=imported(*this,candidate,addr,found->second);
-        if(alt.next.v&&bgpBetter(alt,groupBest))groupBest=std::move(alt);
+        if(alt.next.v&&compare(alt,groupBest,selected).preferred)groupBest=std::move(alt);
     }
     const auto& other=groupBest.from!=address?groupBest:choice;
-    return std::string(compare(other,b).reason)+" у пути через "+other.from.str()+".";
+    return std::string(compare(other,b,selected).reason)+" у пути через "+other.from.str()+".";
 }
 
 namespace {
@@ -158,8 +228,9 @@ void Router::bgpExport(Ipv4 address,bgp::Peer& peer,bool force){
         if(!peer.interval||now-it->second>=peer.interval*SEC)it=s.lastUpdate.erase(it);else ++it;
     }
     auto ready=[&](Prefix key){
-        if(force||!s.lastUpdate.count(key))return true;
-        ++s.deferred;return false;
+        auto it=s.lastUpdate.find(key);
+        if(force||it==s.lastUpdate.end())return true;
+        bgpDefer(s,it->second+peer.interval*SEC);return false;
     };
     using List=std::vector<Prefix>;
     List removed;
@@ -236,6 +307,7 @@ bool Router::bgpRefresh(bgp::Endpoint address,bool inbound,bool only6){
 
 void Router::bgpLimit(bgp::Peer& peer){
     decision="Лимит "+std::to_string(peer.maxPrefixes)+" префиксов превышен. Проверьте объявления и перезапустите сеанс.";
+    if(peer.alternate.connection)bgpClose(peer.alternate,decision,6,1);
     bgpClose(peer.session,decision,6,1);
     peer.session.state=bgp::Idle;
     peer.limitReached=true;

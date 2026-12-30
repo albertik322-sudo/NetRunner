@@ -161,7 +161,10 @@ void Router::vpnExport(Ipv4 address,bgp::Peer& peer,bool force){
         if(!peer.interval||now-it->second>=peer.interval*SEC)it=s.vpnLast.erase(it);else ++it;
     }
     auto send=[&](const bgp::VpnKey& key,const bgp::VpnPath* route){
-        if(!force&&s.vpnLast.count(key)){++s.deferred;return 0;}
+        auto it=s.vpnLast.find(key);
+        if(!force&&it!=s.vpnLast.end()){
+            bgpDefer(s,it->second+peer.interval*SEC);return 0;
+        }
         auto msg=bgp::vpnUpdate(key,route,s.as4);
         if(!bgpSend(s,msg))return -1;
         if(peer.interval)s.vpnLast[key]=now;

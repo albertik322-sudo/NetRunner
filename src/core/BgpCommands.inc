@@ -17,6 +17,17 @@
     c.add({"bgp","ebgp-requires-policy"},"отдельно разрешать импорт и экспорт eBGP списками префиксов",[&r](Args& a,Cli&)->std::string{
         r.bgpRequirePolicy=a.front()!="no";r.bgpChanged();return {};
     },true,only);
+    c.add({"bgp","bestpath","compare-routerid"},"при равных внешних путях выбирать меньший Router ID",[&r](Args& a,Cli&)->std::string{
+        r.bgpCompareRouterId=a.front()!="no";r.bgpChanged();return {};
+    },true,only);
+    auto internalPaths=[&r](Args& a,Cli&)->std::string{
+        const int paths=a.front()=="no"?1:integer(a.back(),1,16);
+        if(paths<1)return "% Укажите число равных путей от 1 до 16.\n";
+        r.bgpIbgpPaths=uint8_t(paths);
+        r.bgpChanged();return {};
+    };
+    c.add({"maximum-paths","ibgp","<1–16>"},"равные пути iBGP для IPv4 и IPv6",internalPaths,true,only);
+    c.add({"maximum-paths","ibgp"},"no возвращает один путь iBGP",internalPaths,true,only);
     c.add({"bgp","router-id","<IPv4>"},"уникальный идентификатор маршрутизатора",[&r](Args& a,Cli&)->std::string{
         auto id=Ipv4::parse(a.back());if(!id||!id->v)return invalid;
         r.bgpRouterId=a.front()=="no"?Ipv4{}:*id;r.bgpStop(true);r.refreshRoutingLinks();return {};
@@ -25,9 +36,9 @@
         auto id=Ipv4::parse(a.back());if(!id||!id->v)return invalid;
         r.bgpClusterId=a.front()=="no"?Ipv4{}:*id;r.bgpStop(true);r.refreshRoutingLinks();return {};
     },true,only);
-    c.add({"timers","bgp","<Keepalive>","<Hold>"},"интервалы KEEPALIVE и Hold Time в секундах",[&r](Args& a,Cli&)->std::string{
-        int keep=integer(a[a.size()-2],1,65535),hold=integer(a.back(),3,65535);
-        if(keep<1||hold<=keep)return invalid;
+    c.add({"timers","bgp","<Keepalive>","<Hold>"},"интервалы в секундах, 0 0 отключает оба таймера BGP",[&r](Args& a,Cli&)->std::string{
+        int keep=integer(a[a.size()-2],0,65535),hold=integer(a.back(),0,65535);
+        if(!bgp::validTimers(keep,hold))return invalid;
         r.bgpKeep=a.front()=="no"?30:keep;r.bgpHold=a.front()=="no"?90:hold;
         r.bgpStop(true);r.refreshRoutingLinks();return {};
     },true,only);

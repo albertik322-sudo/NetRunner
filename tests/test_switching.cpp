@@ -1,4 +1,5 @@
 #include "Cli.h"
+#include "Management.h"
 #include <iostream>
 
 using namespace net;
@@ -67,6 +68,11 @@ static void bundle(std::string l,std::string r,bool up){
     EXPECT(x.ping()==up);
     if(!up)return;
     EXPECT(x.a.logical(q)==p);
+    auto remote=SwitchL2::macKey(1,x.right.nic().mac);
+    auto local=SwitchL2::macKey(1,x.left.nic().mac);
+    EXPECT(x.a.macTable.count(remote)&&x.a.macTable.at(remote).port==p);
+    auto stamp=x.a.macTable.count(remote)?x.a.macTable.at(remote).learnedAt:0;
+    EXPECT(stamp&&x.a.macTableStr().find("Po1")!=std::string::npos);
     EXPECT(x.a.stpState.at(p)==StpPortState::Forwarding);
     EXPECT(x.a.stpState.at(q)==StpPortState::Forwarding);
     EXPECT(x.ac.execute("do show etherchannel summary").find("Fa0/2(P)")!=std::string::npos);
@@ -81,9 +87,12 @@ static void bundle(std::string l,std::string r,bool up){
     EXPECT(!x.a.vlans.count(777));
     x.cfg(x.ac,"shutdown");
     EXPECT(!x.a.selected(p));EXPECT(x.a.logical(q)==q);
+    EXPECT(x.a.macTable.count(local));
+    EXPECT(x.a.macTable.count(remote)&&x.a.macTable.at(remote).port==q&&x.a.macTable.at(remote).learnedAt==stamp);
     EXPECT(x.a.stpState.at(q)==StpPortState::Forwarding);
     EXPECT(x.ping());
     x.cfg(x.ac,"no shutdown");x.advance(3*SEC);
+    EXPECT(x.a.macTable.count(remote)&&x.a.macTable.at(remote).port==p);
     EXPECT(x.a.logical(q)==p);EXPECT(x.ping());
     x.cfg(x.ac,"interface port-channel 1\nswitchport mode trunk\nswitchport trunk allowed vlan 1,20-30");
     EXPECT(x.a.portCfg.at(p).trunkAllowed.size()==12);EXPECT(x.a.portCfg.at(q).trunkAllowed.count(30)==1);
@@ -96,6 +105,65 @@ static void bundle(std::string l,std::string r,bool up){
         x.advance(5*SEC);EXPECT(x.b.selected(x.b.ports[1].get()));
         x.advance((SwitchL2::ieee(l)?90:105)*SEC);EXPECT(!x.b.selected(x.b.ports[1].get()));
     }
+}
+static void learningBoundaries(){
+    Lab x(1);x.advance(8*SEC);
+    EXPECT(x.ping());
+    auto a=SwitchL2::macKey(1,x.left.nic().mac),b=SwitchL2::macKey(1,x.right.nic().mac);
+    auto unused=x.a.ports[2].get(),client=x.a.ports[0].get();
+    auto known=[&](){return x.a.macTable.count(a)&&x.a.macTable.count(b);};
+    EXPECT(known());
+    x.a.setPortConfig(client,x.a.portCfg.at(client));EXPECT(known());
+    auto quiet=x.a.portCfg.at(unused);quiet.stormPps=40;
+    x.a.setPortConfig(unused,quiet);EXPECT(known());
+    x.cfg(x.ac,"vlan 15\nname Voice");EXPECT(known());
+    x.cfg(x.ac,"int Fa0/3\nswitchport access vlan 15");EXPECT(known());
+    x.cfg(x.ac,"int Fa0/1\nswitchport access vlan 15");
+    EXPECT(!x.a.macTable.count(a)&&x.a.macTable.count(b));
+    x.cfg(x.ac,"int Fa0/1\nswitchport access vlan 1");
+    EXPECT(!x.a.macTable.count(a)&&x.a.macTable.count(b));
+    EXPECT(x.ping());
+    auto voice=SwitchL2::macKey(15,x.left.nic().mac);
+    x.a.macTable[voice]={unused,x.e.now()};
+    x.cfg(x.ac,"exit\nno vlan 15");
+    EXPECT(known()&&!x.a.macTable.count(voice));
+    x.cfg(x.ac,"int Fa0/1\nshutdown");
+    EXPECT(!x.a.macTable.count(a)&&x.a.macTable.count(b));
+}
+static void learnedOnLogicalPorts(){
+    Lab x;
+    for(auto c:{&x.ac,&x.bc})x.cfg(*c,"interface range Fa0/2-3\nchannel-group 1 mode on");
+    x.advance(8*SEC);
+    EXPECT(x.ping());
+    auto peer=SwitchL2::macKey(1,x.right.nic().mac),local=SwitchL2::macKey(1,x.left.nic().mac);
+    EXPECT(x.a.macTable.count(peer));
+    x.cfg(x.ac,"interface Fa0/2\nno channel-group 1");
+    EXPECT(x.a.macTable.count(peer)&&x.a.macTable.at(peer).port==x.a.ports[2].get());
+    x.cfg(x.ac,"interface Fa0/3\nno channel-group 1");
+    EXPECT(!x.a.macTable.count(peer)&&x.a.macTable.count(local));
+    Lab y(1);
+    for(auto c:{&y.ac,&y.bc})y.cfg(*c,"interface Fa0/2\nswitchport mode trunk");
+    y.advance(8*SEC);EXPECT(y.ping());
+    y.cfg(y.ac,"switchport trunk allowed vlan 1,42");
+    EXPECT(y.a.macTable.count(peer)&&y.a.macTable.count(local));
+    y.cfg(y.ac,"switchport trunk allowed vlan 42");
+    EXPECT(!y.a.macTable.count(peer)&&y.a.macTable.count(local));
+}
+static void cpuAgeLimit(){
+    Lab x(1);
+    for(auto s:{&x.a,&x.b})s->setTreeMode(false,false);
+    x.advance(70*SEC);
+    Management cpu(x.a,Mac{{2,0,0,1,1,10}});
+    cpu.configure(1,Ipv4::bytes(10,4,0,254),24,Ipv4{});
+    const auto peer=x.right.nic().mac;
+    auto frame=makeFrame(peer,cpu.host.nic().mac,0x88b5,{1});
+    x.a.macTable[SwitchL2::macKey(1,peer)]={x.a.ports[1].get(),x.e.now()-16*SEC};
+    auto stamp=x.a.floodStamp;
+    cpu.onFrame(*cpu.ports.front(),frame);
+    EXPECT(x.a.floodStamp==stamp);
+    x.a.changedUntil=x.e.now()+20*SEC;
+    cpu.onFrame(*cpu.ports.front(),frame);
+    EXPECT(x.a.floodStamp==stamp+1);
 }
 static void trunk(std::string l,std::string r,bool up){
     Lab x(1);
@@ -117,7 +185,11 @@ static void vtp(){
     x.advance(3*SEC);
     EXPECT(x.counters[l2::vtp]>4);EXPECT(x.b.vlans.size()==x.a.vlans.size());
     EXPECT(x.b.vlans[32].name=="group32");EXPECT(x.b.vtpRevision==x.a.vtpRevision);
+    EXPECT(x.ping());
+    auto old=SwitchL2::macKey(32,x.left.nic().mac);
+    x.b.macTable[old]={x.b.ports[1].get(),x.e.now()};
     x.cfg(x.ac,"no vlan 32");x.advance(2*SEC);EXPECT(!x.b.vlans.count(32));
+    EXPECT(!x.b.macTable.count(old)&&x.b.macTable.count(SwitchL2::macKey(1,x.left.nic().mac)));
     x.roundtrip(x.bc);
     x.cfg(x.bc,"vtp mode transparent\nvlan 333");
     x.cfg(x.ac,"vlan 444");x.advance(2*SEC);EXPECT(!x.b.vlans.count(444));EXPECT(x.b.vlans.count(333));
@@ -227,6 +299,8 @@ static void lacpMinimum(){
     x.cfg(x.ac,"interface Fa0/2\nshutdown");x.b.linksChanged();x.advance(4*SEC);
     EXPECT(!has(x.a,1)&&has(x.a,2)&&has(x.a,3)&&x.ping());
     x.cfg(x.ac,"interface Fa0/3\nshutdown");x.b.linksChanged();x.advance(2*SEC);
+    EXPECT(!x.a.macTable.count(SwitchL2::macKey(1,x.right.nic().mac)));
+    EXPECT(x.a.macTable.count(SwitchL2::macKey(1,x.left.nic().mac)));
     EXPECT(!has(x.a,3)&&x.a.memberStatus(r)=="MinLinks"&&!x.ping());
     x.cfg(x.ac,"interface port-channel 10\nno port-channel min-links");
     x.cfg(x.bc,"interface port-channel 20\nno port-channel min-links");
@@ -302,6 +376,9 @@ static void secureAddresses(){
     x.roundtrip(x.ac);
 }
 int main(){
+    learnedOnLogicalPorts();
+    cpuAgeLimit();
+    learningBoundaries();
     secureAddresses();
     codec();bundle("active","passive",true);bundle("active","active",true);bundle("passive","passive",false);
     bundle("on","on",true);bundle("desirable","auto",true);bundle("auto","auto",false);

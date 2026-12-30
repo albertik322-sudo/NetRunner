@@ -284,12 +284,73 @@ public:
 };
 
 // ---------------- CLI хоста (ПК): ping/ipconfig, как в Windows ----------------
+// iputils ping -Q accepts a whole DS octet, in decimal or hexadecimal.
+inline std::optional<uint8_t> pingTraffic(const std::string& value){
+    const bool hex=value.size()>=2&&value[0]=='0'&&(value[1]=='x'||value[1]=='X');
+    const char* end=value.data()+value.size();
+    unsigned field=0;
+    auto parsed=std::from_chars(value.data()+(hex?2:0),end,field,hex?16:10);
+    if(parsed.ec!=std::errc{}||parsed.ptr!=end||field>255)return {};
+    return uint8_t(field);
+}
+
+// A closed list of settings in the simulated stack. Never call the host OS.
+inline std::string serverSysctl(Host& h,const std::vector<std::string>& words){
+    const std::string usage="sysctl net.ipv4.tcp_ecn\nsysctl -w net.ipv4.tcp_ecn=2\n"
+        "Параметры TCP для новых соединений IPv4 и IPv6\n"
+        "tcp_ecn  0 — выкл., 1 — предлагать и принимать, 2 — только принимать\n"
+        "tcp_sack и tcp_window_scaling  0 — выкл., 1 — вкл.\n"
+        "tcp_timestamps  0 — выкл., 1 — вкл., 2 — без смещения времени\n"
+        "ip_default_ttl  начальный TTL IPv4 от 1 до 255\n";
+    bool write=words.size()==3&&words[1]=="-w";
+    if(!write&&words.size()!=2)return usage;
+    const auto& option=words.back();
+    auto separator=option.find('=');
+    if(write!=(separator!=std::string::npos))return usage;
+    auto name=option.substr(0,separator);
+    bool ttl=name=="net.ipv4.ip_default_ttl";
+    const std::string prefix="net.ipv4.tcp_";
+    if(!ttl&&name.rfind(prefix,0)!=0)return usage;
+    auto key=ttl?std::string():name.substr(prefix.size());
+    if(!ttl&&h.tcpSetting(key)<0)return usage;
+    if(write){
+        int value=0;
+        auto end=option.data()+option.size();
+        auto parsed=std::from_chars(option.data()+separator+1,end,value);
+        if(parsed.ec!=std::errc{}||parsed.ptr!=end||
+           !(ttl?h.setDefaultTtl(value):h.setTcpSetting(key,value)))return usage;
+    }
+    return name+" = "+std::to_string(ttl?int(h.defaultTtl()):h.tcpSetting(key))+"\n";
+}
+
 inline std::string hostCommand(Host& h, const std::string& line) {
     auto words = splitWords(line);
     if (words.empty()) return "";
     std::string cmd = words[0];
     std::transform(cmd.begin(), cmd.end(), cmd.begin(), [](unsigned char ch){return std::tolower(ch);});
-    if(cmd=="?"||cmd=="help")return "ipconfig  адрес и шлюз\nipconfig /renew [порт]  запросить адрес DHCP\nipconfig /release [порт]  освободить адрес DHCP\ncurl -I http://lab.local  заголовки сайта, -r 0-100  часть файла\nnetstat -an  соединения и порты, ss -i  TCP подробно\nnetstat -s  статистика TCP и UDP\nroute print  подключённые сети и шлюзы\nroute get <IPv4>  проверить выбор интерфейса\nping <IP или имя>  проверить связь\nping -n 1 -l 1472 -f <IP>  проверить MTU, -i задаёт TTL\ntracert <IP>  путь до узла\narp -a  соседи\nnslookup <имя>  запрос DNS, -type=AAAA для IPv6, -vc через TCP\nnslookup -norecurse <имя> <IP>  спросить одну зону\ndnsstat  путь запроса на сервере, -flush  очистить его кэш\nipconfig /displaydns  кэш DNS, /flushdns  очистить\nntp <IPv4>  сверить время, time  статус, time drift <ppm>  дрейф часов\nsyslog <IPv4> <текст>  отправить в журнал\ntftp <IPv4> get|put <файл> [blksize 1428 windowsize 4 timeout 1 tsize] [local-port 50000]\ndir  файлы, type <имя>  прочитать\n";
+    if(cmd=="?"||cmd=="help")return std::string("ipconfig  адрес и шлюз\nipconfig /renew [порт]  запросить адрес DHCP\nipconfig /release [порт]  освободить адрес DHCP\ncurl -I http://lab.local  заголовки сайта, -r 0-100  часть файла\nnetstat -an  соединения и порты, ss -i  TCP подробно\nnetstat -s  статистика TCP и UDP\nroute print  подключённые сети и шлюзы\nnetsh interface ipv4 show global  начальный TTL узла\nnetsh interface ipv4 set global defaultcurhoplimit=64  задать TTL от 1 до 255\nroute get <IPv4>  проверить выбор интерфейса\nping <IP или имя>  проверить связь\nping -n 1 -l 1472 -f <IP>  проверить MTU, -i задаёт TTL\nping -Q 0xB8 <IP>  проверить маркировку DSCP 46 в ответе\ntracert <IP>  путь до узла\narp -a  соседи\nnslookup <имя>  запрос DNS, -type=AAAA для IPv6, -vc через TCP\nnslookup -norecurse <имя> <IP>  спросить одну зону\ndnsstat  путь запроса на сервере, -flush  очистить его кэш\nipconfig /displaydns  кэш DNS, /flushdns  очистить\nntp <IPv4>  сверить время, time  статус, time drift <ppm>  дрейф часов\nsyslog <IPv4> <текст>  отправить в журнал\ntftp <IPv4> get|put <файл> [mode octet|netascii] [blksize 1428 windowsize 4 timeout 1 tsize] [local-port 50000]\ndir  файлы, type <имя>  прочитать\n")+
+        (h.kind==Node::Kind::Server?"ip neigh show  состояние соседей IPv4 по каждому интерфейсу\nsysctl  параметры TCP и начальный TTL\n":"");
+    if(cmd=="sysctl"&&h.kind==Node::Kind::Server)return serverSysctl(h,words);
+    if(cmd=="netsh"){
+        for(auto& word:words)
+            std::transform(word.begin(),word.end(),word.begin(),[](unsigned char ch){return std::tolower(ch);});
+        if(words.size()>=5&&words[1]=="interface"&&words[2]=="ipv4"&&words[4]=="global"){
+            if(words.size()==5&&words[3]=="show")
+                return "Начальный TTL IPv4: "+std::to_string(h.defaultTtl())+"\n";
+            if(words.size()==6&&words[3]=="set"){
+                const std::string option="defaultcurhoplimit=";
+                auto value=words[5];
+                if(value.rfind(option,0)==0)value.erase(0,option.size());
+                int hops=0;
+                auto end=value.data()+value.size();
+                auto parsed=std::from_chars(value.data(),end,hops);
+                if(parsed.ec==std::errc{}&&parsed.ptr==end&&h.setDefaultTtl(hops))
+                    return "Начальный TTL IPv4: "+std::to_string(h.defaultTtl())+"\n";
+                return "Введите целое число от 1 до 255. Например, defaultcurhoplimit=64.\n";
+            }
+        }
+        return "netsh interface ipv4 show global\nnetsh interface ipv4 set global defaultcurhoplimit=64\n";
+    }
     if(cmd=="curl"){
         const std::string usage="curl [-I | -i] [-r 0-127] http://<имя или IPv4>[:порт]/путь\n";
         std::string url;http::Options opts;bool include=false;
@@ -316,7 +377,7 @@ inline std::string hostCommand(Host& h, const std::string& line) {
             if(parsed.ec!=std::errc{}||parsed.ptr!=end||!port)return usage;
             name.resize(colon);
         }
-        if(!dnsValid(name)||(opts.head&&!opts.range.empty()))return usage;
+        if(!dnsValid(name))return usage;
         h.wireStacks();
         auto get=[&h,name,port,path,opts,include](Ipv4 ip){
             h.webGet(ip,name,path,[&h,include](bool ok,const std::string& data){
@@ -386,6 +447,11 @@ inline std::string hostCommand(Host& h, const std::string& line) {
     if(cmd=="ntp"||cmd=="syslog"||cmd=="tftp"){
         auto server=words.size()>1?Ipv4::parse(words[1]):std::nullopt;
         if(!server||!server->v||server->octet(0)>=224)return "После команды укажите IPv4 сервера.\n";
+        if(cmd=="ntp"){
+            if(words.size()!=2||!server->octet(0)||server->octet(0)==127)
+                return "Укажите IPv4 источника времени, например ntp 192.168.10.5.\n";
+            if(h.services.clock.master)return "Сервер уже раздаёт время. Сначала выключите NTP в его службах.\n";
+        }
         if(!h.ip.v||!h.eng)return "Сначала настройте IPv4.\n";
         h.wireStacks();
         if(cmd=="ntp"){h.services.configureTime(0,*server);return "NTP: запрос времени.\n";}
@@ -394,13 +460,21 @@ inline std::string hostCommand(Host& h, const std::string& line) {
             std::string text=words[2];for(size_t i=3;i<words.size();++i)text+=" "+words[i];
             h.services.syslog(*server,text);return "Сообщение отправлено без подтверждения.\n";
         }
-        const std::string usage="tftp <IPv4> get|put <файл> [blksize 8..65464] [windowsize 1..65535] [timeout 1..255] [tsize] [local-port 1024..65535]\n";
+        const std::string usage="tftp <IPv4> get|put <файл> [mode octet|netascii] [blksize 8..65464] [windowsize 1..65535] [timeout 1..255] [tsize] [local-port 1024..65535]\n"
+            "По умолчанию octet передаёт файл без изменений. Для текстовых файлов с переводом строк используйте mode netascii.\n";
         if(words.size()<4||(words[2]!="get"&&words[2]!="put"))return usage;
         unsigned block=0,window=0,timeout=0,local=0;bool size=false;
+        bool modeSet=false,netascii=false;
         for(size_t i=4;i<words.size();++i){
             auto& key=words[i];
             if(key=="tsize"&&!size){size=true;continue;}
             if(++i>=words.size())return usage;
+            if(key=="mode"&&!modeSet){
+                auto mode=words[i];
+                for(char& c:mode)c=char(std::tolower(static_cast<unsigned char>(c)));
+                if(mode!="octet"&&mode!="netascii")return usage;
+                modeSet=true;netascii=mode=="netascii";continue;
+            }
             unsigned n;auto end=words[i].data()+words[i].size();auto p=std::from_chars(words[i].data(),end,n);
             if(p.ec!=std::errc{}||p.ptr!=end||!n)return usage;
             if(key=="blksize"&&!block&&n>=8&&n<=65464)block=n;
@@ -409,11 +483,12 @@ inline std::string hostCommand(Host& h, const std::string& line) {
             else if(key=="local-port"&&!local&&n>=1024&&n<=65535)local=n;
             else return usage;
         }
-        return h.services.transfer(*server,words[3],words[2]=="put",block,window,timeout,size,uint16_t(local));
+        return h.services.transfer(*server,words[3],words[2]=="put",block,window,timeout,size,uint16_t(local),netascii);
     }
     if(cmd=="ping"){
-        const std::string usage="ping [-n 1..1000] [-l 0..65500] [-f] [-i 1..255] <IPv4 или имя>\n";
-        int count=4,size=32,ttl=128;bool df=false;
+        const std::string usage="ping [-n 1..1000] [-l 0..65500] [-f] [-i 1..255] [-Q 0..255] <IPv4 или имя>\n";
+        int count=4,size=32,ttl=h.defaultTtl();bool df=false;
+        uint8_t traffic=0;
         std::string target;
         for(size_t k=1;k<words.size();++k){
             auto s=words[k];
@@ -422,6 +497,12 @@ inline std::string hostCommand(Host& h, const std::string& line) {
                 char opt=char(std::tolower(static_cast<unsigned char>(s[1])));
                 if(opt=='f'){df=true;continue;}
                 if(++k==words.size())return usage;
+                if(opt=='q'){
+                    auto field=pingTraffic(words[k]);
+                    if(!field)return usage;
+                    traffic=*field;
+                    continue;
+                }
                 auto& arg=words[k];int value=0;
                 auto end=arg.data()+arg.size();auto parsed=std::from_chars(arg.data(),end,value);
                 if(parsed.ec!=std::errc{}||parsed.ptr!=end)return usage;
@@ -432,11 +513,11 @@ inline std::string hostCommand(Host& h, const std::string& line) {
             }else if(target.empty())target=s;else return usage;
         }
         if(target.empty())return usage;
-        if(auto dst=Ipv4::parse(target))h.ping(*dst,count,size,df,ttl);
+        if(auto dst=Ipv4::parse(target))h.ping(*dst,count,size,df,ttl,{},traffic);
         else if(!h.resolverAddress().isZero()){
             h.wireStacks();h.dns.server=h.resolverAddress();
-            h.dns.lookup(target,RT_A,[&h,count,size,df,ttl](const DnsResolver::Result& r){
-                if(auto a=r.address())h.ping(*a,count,size,df,ttl);else if(h.log)h.log(r.message());
+            h.dns.lookup(target,RT_A,[&h,count,size,df,ttl,traffic](const DnsResolver::Result& r){
+                if(auto a=r.address())h.ping(*a,count,size,df,ttl,{},traffic);else if(h.log)h.log(r.message());
             });
         }else return "Неверный адрес: "+target+"\n";
         return "";
@@ -456,7 +537,7 @@ inline std::string hostCommand(Host& h, const std::string& line) {
         return "dnsstat [-flush]\n";
     }
     if(cmd=="nslookup"){
-        const std::string usage="nslookup [-type=A|AAAA|CNAME|NS|MX|TXT|PTR|SOA] [-vc] [-norecurse] <имя или IPv4> [DNS-сервер]\n";
+        const std::string usage="nslookup [-type=A|AAAA|CNAME|NS|MX|SRV|TXT|PTR|SOA] [-vc] [-norecurse] <имя или IPv4> [DNS-сервер]\n";
         if(words.size()<2)return usage;
         auto ns=h.resolverAddress();std::string name;uint16_t type=RT_A;bool direct=false,explicitType=false,manual=false,recurse=true;
         for(size_t i=1;i<words.size();++i){
@@ -557,6 +638,22 @@ inline std::string hostCommand(Host& h, const std::string& line) {
             out+="   DNS-сервер       "+(a.dnsServerAddr.v?a.dnsServerAddr.str():"нет")+"\n";
         }
         return out;
+    }
+    if(cmd=="ip"&&h.kind==Node::Kind::Server&&
+       (words.size()==2||(words.size()==3&&words[2]=="show"))&&words[1]=="neigh"){
+        std::string out;
+        const char* labels[]={"REACHABLE","STALE","DELAY","PROBE"};
+        for(int i=0;i<h.adapterCount();++i){
+            auto& nic=h.adapter(i);
+            for(const auto& [ip,row]:nic.arpCache){
+                if(h.eng&&!row.alive(h.eng->now()))continue;
+                out+=ip.str()+" dev "+h.nic(i).name+" lladdr "+row.mac.str()+" "+
+                     labels[h.neighborState(i,row)]+"\n";
+            }
+            for(const auto& pending:nic.arpPending)
+                out+=pending.first.str()+" dev "+h.nic(i).name+" INCOMPLETE\n";
+        }
+        return out.empty()?"Таблица соседей пуста.\n":out;
     }
     if (cmd == "arp" && words.size() >= 2 && words[1] == "-a") {
         std::string out="\nIPv4            MAC                Интерфейс\n";

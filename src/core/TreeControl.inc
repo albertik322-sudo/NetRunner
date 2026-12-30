@@ -39,16 +39,21 @@ void transmitTree(TreeInstance& s,bool periodic){
         if(p==s.rootPort){
             if(s.tcnPending&&!rapidOn(s,p))sendTcn(s,p);
             else if(rapidOn(s,p)&&s.changedUntil>eng->now())sendBpdu(s,p);
-        }else if(isDesignated(s,p)&&(periodic||!edge(p))){
+        }else if(isDesignated(s,p)&&(periodic||!edge(p)||s.tree[p].ackPending)){
             if(!periodic||!s.rootPort||rapidOn(s,p))sendBpdu(s,p);
         }
     }
 }
 void topologyChanged(TreeInstance& s){
-    flushTree(s.vid);
     if(!eng||!powered||!stpEnabled)return;
+    // Classic STP ages entries at Forward Delay while the root signals TC.
+    // Rapid STP invalidates paths immediately, preserving edge ports.
+    if(rapid)flushRapid(s);
     ++s.topologyCount;s.lastTopology=eng->now();
-    if(s.rootPort&&!rapidOn(s,s.rootPort))s.tcnPending=true;
+    if(s.rootPort&&!rapidOn(s,s.rootPort)){
+        if(!s.tcnPending)s.nextTcn=0;
+        s.tcnPending=true;
+    }
     else s.changedUntil=s.lastTopology+(rapid?timer256(activeHello(s))+SEC:timer256(activeMaxAge(s))+timer256(activeDelay(s)));
     requestTree(s);
 }
@@ -65,8 +70,11 @@ void expireTree(TreeInstance& s){
         auto& b=it->second;
         Ns ttl=timer256(b.maxAge-b.messageAge);
         if(rapidOn(s,p)&&b.version==2)ttl=std::min(ttl,3*timer256(b.helloTime));
-        if(!carrier(*p)||logical(p)!=p||!treeMember(p,s.vid)||inconsistent(p,s.vid)||s.retired.count(b.rootId)||now-s.bpduAge[p]>=ttl){
-            s.tree.erase(p);s.bpduAge.erase(p);it=s.bestBpdu.erase(it);
+        const bool disabled=!carrier(*p)||logical(p)!=p||!treeMember(p,s.vid);
+        if(disabled||inconsistent(p,s.vid)||s.retired.count(b.rootId)||now-s.bpduAge[p]>=ttl){
+            // Disabled ports still need the old role in forget() below.
+            if(!disabled)s.tree.erase(p);
+            s.bpduAge.erase(p);it=s.bestBpdu.erase(it);
         }else ++it;
     }
 }
@@ -130,20 +138,27 @@ void recomputeTree(TreeInstance& s){
     if(changed){
         s.tcnPending=false;
         if(rapid||!winner)requestTree(s);
-        if(previous||oldId)flushTree(s.vid);
     }
     for(auto& pp:ports){
         auto p=pp.get();
         auto& st=s.stpState[p];
         if(!carrier(*p)||logical(p)!=p||!treeMember(p,s.vid)){
+            // A periodic tick can discover link loss without linksChanged().
+            if(st!=StpPortState::Disabled&&!carrier(*p))flushTreePort(s,p);
             s.forget(p);continue;
         }
         if(inconsistent(p,s.vid)){
             st=StpPortState::Blocking;s.tree.erase(p);continue;
         }
+        s.tree[p].classicTransit=!rapidOn(s,p)&&!treeEdge(s,p);
         if(changed){s.tree[p].proposed=false;s.tree[p].agreed=false;}
         if(p!=s.rootPort&&!isDesignated(s,p)){
-            if(st==StpPortState::Forwarding)flushTree(s.vid);
+            if(st==StpPortState::Forwarding||st==StpPortState::Learning){
+                // A classic blocked uplink still has carrier. Keep its known
+                // destinations until the accelerated ageing interval expires.
+                if(rapid)flushTreePort(s,p);
+                if(!rapidOn(s,p)&&!treeEdge(s,p))topologyChanged(s);
+            }
             st=StpPortState::Blocking;s.stateSince[p]=nowTree();
             s.tree[p].proposed=false;continue;
         }
@@ -159,6 +174,9 @@ void recomputeTree(TreeInstance& s){
             if(rapidOn(s,p)&&!treeEdge(s,p))requestTree(s);
         }
     }
+    // A branch can disappear without any alternate entering Forwarding.
+    // Send upstream on the elected path, or signal TC if we became root.
+    if(s.lostForwarding){s.lostForwarding=false;topologyChanged(s);}
     // After a local restart the peer may already be forwarding. A
     // designated neighbour in that state no longer sends proposals.
     // Complete re-rooting only after synchronising our other ports.
@@ -183,12 +201,16 @@ bool canSendTree(TreeInstance& s,Port* p){
     ++t.sent;return true;
 }
 void sendTcn(TreeInstance& s,Port* p){
-    if(canSendTree(s,p))emitTree(s,p,{0,0,0,0x80});
+    // A regular root BPDU can cross our TCN on a full-duplex link.
+    // Retry an unacknowledged TCN only after a complete Hello interval.
+    if(nowTree()<s.nextTcn||!canSendTree(s,p))return;
+    s.nextTcn=eng->now()+timer256(activeHello(s));
+    emitTree(s,p,{0,0,0,0x80});
 }
-void sendBpdu(TreeInstance& s,Port* p,bool agreement=false,bool acknowledge=false){
+void sendBpdu(TreeInstance& s,Port* p,bool agreement=false){
     if(!canSendTree(s,p))return;
     StpBpdu b;
-    b.tc=eng->now()<s.changedUntil;b.tcAck=acknowledge;
+    b.tc=eng->now()<s.changedUntil;b.tcAck=s.tree[p].ackPending;
     b.rootId=s.rootId;b.rootPathCost=s.rootPathCost;b.bridgeId=bridgeId(s.vid);
     b.portId=uint16_t(0x8000|portId(p));
     if(rapidOn(s,p)){
@@ -210,6 +232,7 @@ void sendBpdu(TreeInstance& s,Port* p,bool agreement=false,bool acknowledge=fals
     std::vector<uint8_t> body;
     b.write(body);
     if(b.version==2)body.push_back(0);
+    s.tree[p].ackPending=false;
     emitTree(s,p,body);
 }
 void syncTree(TreeInstance& s,Port* incoming){
@@ -220,6 +243,7 @@ void syncTree(TreeInstance& s,Port* incoming){
         if(p==incoming||!carrier(*p)||logical(p)!=p||!treeMember(p,s.vid)||treeEdge(s,p)||!isDesignated(s,p))continue;
         if(s.stpState[p]!=StpPortState::Forwarding&&s.stpState[p]!=StpPortState::Learning)continue;
         s.tree[p].proposed=s.tree[p].agreed=false;
+        flushTreePort(s,p);
         s.stpState[p]=StpPortState::Listening;s.stateSince[p]=nowTree();
     }
     forwardNow(s,incoming);reflectMembers(s);requestTree(s);
@@ -229,7 +253,7 @@ void receiveTree(TreeInstance& s,Port* p,const uint8_t* body,size_t n){
     // A legacy neighbour receives only 802.1D on this segment.
     if(!body[2]&&body[3]==0x80){
         if(p!=s.rootPort&&isDesignated(s,p)){
-            s.tree[p].legacy=true;topologyChanged(s);sendBpdu(s,p,false,true);
+            s.tree[p].legacy=true;s.tree[p].ackPending=true;topologyChanged(s);
             decision="STP. Получено извещение об изменении топологии, отправлено подтверждение.";
         }
         return;
@@ -242,12 +266,9 @@ void receiveTree(TreeInstance& s,Port* p,const uint8_t* body,size_t n){
     s.tree[p].received=true;
     if(b.version==0)s.tree[p].legacy=true;
     const bool fast=rapidOn(s,p)&&b.version==2;
-    if(b.tc){
-        if(fast){
-            for(auto pos=macTable.begin();pos!=macTable.end();)
-                if((!s.vid||s.vid==uint16_t(pos->first>>48))&&pos->second.port!=p&&!treeEdge(s,pos->second.port))pos=macTable.erase(pos);else ++pos;
-            if(eng->now()>=s.changedUntil){s.changedUntil=eng->now()+timer256(activeHello(s))+SEC;requestTree(s);}
-        }else if(!rapid&&p==s.rootPort)s.changedUntil=eng->now()+timer256(b.maxAge)+timer256(b.forwardDelay);
+    if(b.tc&&fast){
+        flushRapid(s,p);
+        if(eng->now()>=s.changedUntil){s.changedUntil=eng->now()+timer256(activeHello(s))+SEC;requestTree(s);}
     }
     if(b.tcAck&&p==s.rootPort)s.tcnPending=false;
     if(fast&&b.role!=3){
@@ -273,6 +294,10 @@ void receiveTree(TreeInstance& s,Port* p,const uint8_t* body,size_t n){
         s.bestBpdu.at(p).rootPathCost!=b.rootPathCost||s.bestBpdu.at(p).bridgeId!=b.bridgeId||
         s.bestBpdu.at(p).portId!=b.portId;
     s.bestBpdu[p]=b;s.bpduAge[p]=eng->now();recomputeTree(s);
+    // Only the root runs the TC interval. A downstream 802.1D bridge
+    // follows the TC bit on each accepted root-port configuration BPDU.
+    if(!rapid&&p==s.rootPort)
+        s.changedUntil=b.tc?eng->now()+timer256(b.maxAge)+timer256(b.forwardDelay):0;
     if(fast&&!p->halfDuplex()&&b.proposal&&s.rootId==b.rootId){
         if(p==s.rootPort){
             if(s.stpState[p]!=StpPortState::Forwarding||newVector)syncTree(s,p);

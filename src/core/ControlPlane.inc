@@ -20,11 +20,12 @@ static Bytes udpPacket(Ipv4 src,Ipv4 dst,int sport,int dport,const Bytes& data){
 }
 void sendDhcp(int i,const DhcpPkt& msg,Ipv4 relay=Ipv4()){
     Bytes data;msg.write(data);
-    auto dst=relay.isZero()?Ipv4(0xffffffff):relay;
-    if(relay.isZero()&&msg.msgType()==DHCP_ACK&&msg.ciaddr.v&&!(msg.flags&0x8000)){
-        ipSendLocal(msg.ciaddr,PROTO_UDP,udpPacket(ifaces[i].ip,msg.ciaddr,67,68,data),ifaces[i].ip);
+    auto dst=relay.isZero()?msg.clientDestination():relay;
+    if(relay.isZero()&&msg.ciaddr.v&&!dst.isLimitedBroadcast()){
+        ipSendLocal(dst,PROTO_UDP,udpPacket(ifaces[i].ip,dst,67,68,data),ifaces[i].ip);
     }else if(relay.isZero()){
-        sendLocalFrame(i,dst,PROTO_UDP,udpPacket(ifaces[i].ip,dst,67,68,data),Mac::broadcast(),64);
+        auto mac=dst.isLimitedBroadcast()?Mac::broadcast():msg.chaddr;
+        sendLocalFrame(i,dst,PROTO_UDP,udpPacket(ifaces[i].ip,dst,67,68,data),mac,64);
     }else{
         Route rt;if(!lookup(dst,rt))return;
         int out=rt.connected?rt.ifIndex:direct(rt.nextHop);

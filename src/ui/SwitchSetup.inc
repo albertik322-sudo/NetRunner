@@ -49,7 +49,7 @@ QString switchSettings(SwitchL2& sw,const Map& v){
                 if(c.accessVlan==id||c.voice==id||c.nativeVlan==id)
                     return "Сначала измените VLAN на порту "+qs(p->name)+".";
             }
-            sw.vlans.erase(id);sw.vlanChanged();
+            sw.vlans.erase(id);sw.vlanChanged(uint16_t(id));
         }else{
             QString name=str(v,"name");
             if(name.toUtf8().size()>32||(!name.isEmpty()&&!QRegularExpression(R"(^[\p{L}\d._-]+$)").match(name).hasMatch()))

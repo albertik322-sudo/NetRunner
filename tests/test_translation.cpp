@@ -175,6 +175,71 @@ static void quotations(){
     EXPECT(std::equal(inbound.begin(),inbound.end(),err.begin()+28)&&rd32(err.data()+12)==global.v);
     EXPECT(n.table.front().lastUsed==305*SEC);
 }
+// RFC 5508 REQ-3(b): the transport header in an ICMP error comes after
+// the quoted IPv4 options. The quote can end just eight bytes later.
+static void optionQuotations(){
+    auto client=ip("10.0.0.2"),global=ip("198.51.100.1"),dest=ip("203.0.113.11"),hop=ip("198.51.100.10");
+    auto header=[](Bytes& pkt,size_t length){
+        wr16(pkt.data()+10,0);wr16(pkt.data()+10,ipChecksum(pkt.data(),length));
+    };
+    auto options=[&](Bytes pkt,size_t length){
+        pkt.insert(pkt.begin()+20,length-20,1); // IPv4 NOP
+        pkt[0]=uint8_t(0x40+length/4);
+        wr16(pkt.data()+2,uint16_t(pkt.size()));header(pkt,length);return pkt;
+    };
+    auto error=[](Ipv4 src,Ipv4 dst,const Bytes& quote,size_t count,bool mtu){
+        Bytes body(8);body[0]=mtu?ICMP_DEST_UNREACH:ICMP_TIME_EXCEEDED;
+        if(mtu){body[1]=4;wr16(body.data()+6,1280);}
+        body.insert(body.end(),quote.begin(),quote.begin()+count);
+        wr16(body.data()+2,ipChecksum(body.data(),body.size()));
+        return datagram(src,dst,PROTO_ICMP,body);
+    };
+    for(auto proto:{PROTO_UDP,PROTO_ICMP,PROTO_TCP}){
+        Nat n;n.insideGlobal=global;n.nextPort=51000;
+        Bytes body(1341,0x71);
+        if(proto==PROTO_UDP)body=Router::udpPacket(client,dest,41001,5555,Bytes(1333,0x71));
+        if(proto==PROTO_ICMP){
+            body[0]=ICMP_ECHO;body[1]=0;wr16(body.data()+2,0);wr16(body.data()+4,41001);
+            wr16(body.data()+2,ipChecksum(body.data(),body.size()));
+        }
+        if(proto==PROTO_TCP){
+            TcpHdr tcp;tcp.sport=41001;tcp.dport=443;tcp.flags=TCP_ACK;tcp.write(body.data());
+            wr16(body.data()+16,tcpChecksum(client,dest,body.data(),body.size()));
+        }
+        // Establish a regular PAT binding. Only the embedded datagram
+        // has options; the outer IPv4 header remains the normal 20 bytes.
+        auto local=datagram(client,dest,proto,body),wan=local;
+        EXPECT(n.translateOut(wan,SEC));
+        EXPECT(rd16(wan.data()+(proto==PROTO_ICMP?24:20))==51000);
+        for(size_t ihl:{20,24,60}){
+            auto before=options(wan,ihl),after=options(local,ihl);
+            for(size_t count:{ihl+8,ihl+18,size_t(548)}){
+                auto msg=error(hop,global,before,count,count==548);
+                EXPECT(n.translateIn(msg,5*SEC));
+                EXPECT(msg==error(hop,client,after,count,count==548));
+            }
+            auto reject=[&](Bytes bad,size_t count){
+                auto msg=error(hop,global,bad,count,true),copy=msg;
+                EXPECT(!n.translateIn(msg,6*SEC)&&msg==copy);
+            };
+            reject(before,ihl+7);                          // truncated transport
+            reject(before,ihl-1);                          // truncated IP options
+            auto shortIp=before;wr16(shortIp.data()+2,uint16_t(ihl+7));
+            header(shortIp,ihl);reject(shortIp,ihl+8);     // padding is not data
+            auto fragment=before;wr16(fragment.data()+6,1);
+            header(fragment,ihl);reject(fragment,ihl+8);   // non-initial fragment
+            before[ihl-1]^=1;reject(before,ihl+8);         // invalid inner checksum
+        }
+        EXPECT(n.table.size()==1&&n.table.front().lastUsed==SEC);
+        if(proto==PROTO_UDP){
+            auto inbound=datagram(dest,global,proto,Router::udpPacket(dest,global,5555,51000,{1,2,3}));
+            auto received=inbound;EXPECT(n.translateIn(received,7*SEC));
+            auto msg=error(client,dest,options(received,24),32,false);
+            EXPECT(n.translateOut(msg,8*SEC));
+            EXPECT(msg==error(global,dest,options(inbound,24),32,false));
+        }
+    }
+}
 static void lifetimes(){
     Nat n;auto ip1=ip("10.0.0.2"),ip2=ip("203.0.113.8");n.insideGlobal=ip("192.0.2.1");
     auto syn=[&](uint8_t flags,Ns now,bool out){
@@ -465,6 +530,6 @@ static void stateTimer(){
 int main(){
     inspectedTransfers();stateTimer();
     perRemote();allocation();serverTid();
-    published();pools();errors();quotations();lifetimes();hairpin();
+    published();pools();errors();quotations();optionQuotations();lifetimes();hairpin();
     std::cout<<"NAT: "<<checks<<" checks, "<<failures<<" failed\n";return failures?1:0;
 }

@@ -27,7 +27,7 @@ QString reverse6(IP a){
     return out+"ip6.arpa";
 }
 void lookup6(Device& d,const QStringList& words){
-    const QString usage="nslookup -6 [-vc] [-norecurse] [-type=A|AAAA|CNAME|NS|MX|TXT|PTR|SOA] <имя или адрес> [DNS-сервер IPv6]";
+    const QString usage="nslookup -6 [-vc] [-norecurse] [-type=A|AAAA|CNAME|NS|MX|SRV|TXT|PTR|SOA] <имя или адрес> [DNS-сервер IPv6]";
     QString name;
     uint16_t type=0;
     bool stream=false,recurse=true;
@@ -92,7 +92,7 @@ void curl6(Device& d,QString command){
     auto name=u.host().toStdString();auto literal=IP::parse(name);
     if(!u.isValid()||url.size()>2048||!u.userInfo().isEmpty()||(u.scheme()!="http"&&u.scheme()!="https")||
        (literal?!literal->usable():name.empty()||!dnsValid(name)||Ipv4::parse(name).has_value())||
-       u.port(80)<1||u.port(80)>65535||(opts.head&&!opts.range.empty()))return d.append(usage);
+           u.port(80)<1||u.port(80)>65535)return d.append(usage);
     if(d.host()->webProxy.profile.is(proxy::Mode::Client))return d.append("Для этого профиля прокси требуется адрес IPv4.");
     auto get=[&d,u,name,opts,include](IP addr){
         auto path=u.path().isEmpty()?QString("/"):u.path(QUrl::FullyEncoded);

@@ -12,7 +12,7 @@ void Router::sendClient(int i,const DhcpPkt& msg){
     if(!eng||!online(i))return;
     auto& lease=wan.at(i);
     const auto src=msg.ciaddr;
-    const auto dst=src.v&&!(msg.flags&0x8000)?lease.client.serverId:Ipv4(0xffffffffu);
+    const auto dst=lease.client.serverDestination(msg);
     Bytes data;
     msg.write(data);
     auto udp=udpPacket(src,dst,68,67,data);

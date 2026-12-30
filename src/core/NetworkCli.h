@@ -220,7 +220,7 @@ inline void setupSwitchCli(Cli& cli,SwitchL2& sw){
     cli.add({"vlan","<1-4094>"},"создать или выбрать VLAN",[&sw](Args& a,Cli& c)->std::string{
         if(sw.vtpMode=="client")return "% В режиме VTP client измените базу VLAN на сервере.\n";
         int id=integer(a.back(),1,4094);if(id<0)return invalid;
-        if(a[0]=="no"){if(id==1)return invalid;if(sw.vlans.erase(id))sw.vlanChanged();return {};}
+    if(a[0]=="no"){if(id==1)return invalid;if(sw.vlans.erase(id))sw.vlanChanged(uint16_t(id));return {};}
         if(!sw.vlans.count(id))sw.vlanCreate(id);
         c.vlan=id;c.mode=Mode::Vlan;return {};
     },true,configs);
@@ -419,6 +419,9 @@ inline std::string routerConfig(Router& r){
     if(r.bgpAs){
         o<<"router bgp "<<r.bgpAs<<"\n";
         if(r.bgpRequirePolicy)o<<" bgp ebgp-requires-policy\n";
+        if(r.bgpCompareRouterId)o<<" bgp bestpath compare-routerid\n";
+        if(r.bgpEbgpPaths>1)o<<" maximum-paths "<<unsigned(r.bgpEbgpPaths)<<"\n";
+        if(r.bgpIbgpPaths>1)o<<" maximum-paths ibgp "<<unsigned(r.bgpIbgpPaths)<<"\n";
         if(r.bgpRouterId.v)o<<" bgp router-id "<<r.bgpRouterId.str()<<"\n";
         if(r.bgpClusterId.v)o<<" bgp cluster-id "<<r.bgpClusterId.str()<<"\n";
         if(r.bgpKeep!=30||r.bgpHold!=90)o<<" timers bgp "<<r.bgpKeep<<" "<<r.bgpHold<<"\n";

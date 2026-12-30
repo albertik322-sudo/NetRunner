@@ -14,7 +14,7 @@ class UdpStack;
 class TcpStack;
 constexpr uint16_t DNS_PORT=53;
 constexpr uint16_t RT_A=1,RT_NS=2,RT_CNAME=5,RT_SOA=6,RT_PTR=12,RT_MX=15,RT_TXT=16,
-                   RT_AAAA=28,RT_OPT=41,RT_ANY=255;
+                   RT_AAAA=28,RT_SRV=33,RT_OPT=41,RT_ANY=255;
 constexpr uint16_t RC_IN=1;
 using DnsBytes=std::vector<uint8_t>;
 std::string dnsCanonical(std::string text);
@@ -153,6 +153,7 @@ private:
     void sendUdp(uint16_t id);
     void sendTcp(uint16_t id);
     void receive(const DnsMsg& msg,uint16_t port,uint32_t connection,Ipv4 remote,Ipv4 local);
+    void saveResult(const Pending& p,const std::string& qname,const Result& reply,uint32_t ttl);
     void complete(uint16_t id,Result reply,uint32_t ttl=0);
     DnsBytes query(const Pending& p)const;
 };

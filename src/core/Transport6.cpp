@@ -8,11 +8,25 @@ Transport::Transport(Stack& stack)
     :ip(stack),node(ip.node),timer(ip.engine),host(dynamic_cast<Host*>(&node)),
      streams(node,timer,tcp,[this](Ipv4 dst){return source(dst);}){
     tcp.cfg.ipv6=true;tcp.cfg.mssLocal=1440;
+    if(host)tcp.hostOptions=&host->tcp.cfg;
+    if(host&&host->kind==Node::Kind::Server)tcp.cfg.rxWindow.reset();
     if(!node.ports.empty()){
         tcp.clientPorts.seed(node.ports.front()->mac,0x606,timer.now());
         udp.clientPorts.seed(node.ports.front()->mac,0x611,timer.now());
     }
     tcp.now=[this]{return timer.now();};
+    if(host){
+        tcp.identifyPath=[this](Ipv4 from,Ipv4 to){
+            auto n=outgoingNeighbor(from,to).second;
+            return n?n->binding:0u;
+        };
+        tcp.confirmPath=[this](Ipv4 from,Ipv4 to,uint32_t binding){
+            // RFC 4861 §7.3.1. Only a fresh ACK on the original outbound
+            // path can confirm the next hop, including an off-link gateway.
+            auto [i,n]=outgoingNeighbor(from,to);
+            if(n&&binding&&n->binding==binding)ip.confirmNeighbor(i,*n);
+        };
+    }
     tcp.routeMtu=[this](Ipv4,Ipv4 dst){
         auto r=ip.lookup(address(dst),scope(dst));
         return r?ip.pathMtu(r->port,address(dst)):1280u;
@@ -31,6 +45,16 @@ Transport::Transport(Stack& stack)
     services();
 }
 Transport::~Transport(){timer.cancel(this);timer.cancel(&tcp);}
+std::pair<int,Neighbor*> Transport::outgoingNeighbor(Ipv4 from,Ipv4 to){
+    auto src=address(from),dst=address(to);
+    if(!node.powered||!src.usable()||!dst.usable()||!ip.owns(src)||ip.owns(dst))return {-1,nullptr};
+    auto route=ip.lookup(dst,scope(to));
+    if(!route||!ip.online(route->port)||(src.local()&&scope(from)!=route->port))return {-1,nullptr};
+    auto& cache=ip.ports.at(route->port).cache;
+    auto it=cache.find(route->gateway.empty()?dst:route->gateway);
+    if(it==cache.end()||it->second.state==Incomplete)return {-1,nullptr};
+    return {route->port,&it->second};
+}
 Ipv4 Transport::endpoint(Address addr,int port,bool create){
     if(!addr.usable())return {};
     if(!addr.local())port=-1;

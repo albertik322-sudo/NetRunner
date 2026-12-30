@@ -743,6 +743,17 @@ int main(int argc,char** argv){
             }
         }
         if(key=="45-circuit"){
+            // The first client line sees DORA followed by a direct T1 renewal.
+            int flags=0,subnet=0,early=0;
+            for(const auto& row:b.events("DHCP",7)){
+                auto layers=b.details(num(row.toMap(),"serial"))["layers"].toList();
+                auto dhcp=layers.value(layers.size()-1).toMap();
+                auto fields=str(dhcp,"fields");
+                flags+=fields.contains("BROADCAST");
+                subnet+=fields.contains("(28)")&&fields.contains("10.45.37.255");
+                early+=str(dhcp,"why").contains("MAC");
+            }
+            EXPECT(flags==3&&subnet==3&&early==2);
             auto status=[&](){return b.info(3)["protection"].toMap();};
             auto port=[&](int id,int n=0){return b.info(id)["ports"].toList().value(n).toMap();};
             auto rule=[&](Map v){

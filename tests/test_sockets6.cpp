@@ -136,6 +136,71 @@ static void web(bool guard){
     lab.run(610*SEC);
     EXPECT(lab.right.pathMtu(0,lab.origin)==1500);
 }
+static void tcpOptions(){
+    Lab lab;
+    auto& pc=lab.left.sockets();
+    auto& server=lab.right.sockets();
+    EXPECT(pc.tcp.listen(4455));
+    auto first=server.connect(lab.origin,4455);lab.run(SEC);
+    EXPECT(first&&pc.tcp.accept(4455));
+    EXPECT(!server.tcp.conns.at(first).ecnOk&&server.tcp.conns.at(first).scaled);
+    EXPECT(lab.b.setTcpSetting("ecn",1)&&lab.b.setTcpSetting("window_scaling",0));
+    auto second=server.connect(lab.origin,4455);lab.run(SEC);
+    EXPECT(second&&pc.tcp.accept(4455));
+    EXPECT(server.tcp.conns.at(second).ecnOk&&!server.tcp.conns.at(second).scaled);
+    EXPECT(!server.tcp.conns.at(first).ecnOk&&server.tcp.conns.at(first).scaled);
+    // Per-stack capability restrictions continue to apply when the host
+    // policy allows the option. Neither side can enable it unilaterally.
+    pc.tcp.cfg.classicEcn=false;pc.tcp.cfg.sack=false;pc.tcp.cfg.timestamps=false;
+    EXPECT(lab.b.setTcpSetting("window_scaling",1));
+    server.tcp.cfg.scaling=false;
+    auto third=server.connect(lab.origin,4455);lab.run(SEC);
+    auto peer=pc.tcp.accept(4455);
+    EXPECT(third&&peer);
+    if(!third||!peer)return;
+    for(auto* t:{&server.tcp.conns.at(third),&pc.tcp.conns.at(*peer)})
+        EXPECT(!t->ecnOk&&!t->sack&&!t->timestamps&&!t->scaled);
+    EXPECT(server.tcp.conns.at(second).ecnOk&&server.tcp.conns.at(second).sack);
+}
+static void neighborFeedback(){
+    // The TCP peer is remote. Confirmation belongs to the outbound gateway,
+    // even if the request arrived through a different adjacency (RFC 4861 §7.3).
+    Lab lab;
+    auto& client=lab.left.sockets();
+    auto& server=lab.right.sockets();
+    auto& cache=lab.right.ports.at(0).cache;
+    auto gateway=ip("2001:db8:2::1");
+    EXPECT(server.tcp.listen(4455));
+    auto id=client.connect(lab.target,4455);lab.run(100*MS);
+    auto accepted=server.tcp.accept(4455);
+    EXPECT(id&&accepted&&cache.count(gateway)&&!cache.count(lab.origin));
+    if(!accepted||!cache.count(gateway))return;
+    EXPECT(cache.at(gateway).state==v6::Reachable);
+    const uint8_t bytes[]={1,2,3,4};
+    lab.run(46*SEC);
+    EXPECT(cache.at(gateway).state==v6::Stale);
+    auto& n=cache.at(gateway);
+    EXPECT(server.tcp.send(*accepted,bytes,sizeof(bytes)));
+    EXPECT(n.state==v6::Delay);
+    lab.run(100*MS);
+    EXPECT(n.state==v6::Reachable);
+    EXPECT(n.deadline>lab.engine.now()+14*SEC&&n.deadline<=lab.engine.now()+45*SEC);
+    // Drop the binding while another segment is in flight. Its ACK is not
+    // evidence for the replacement, even if the same MAC is learned again.
+    auto prior=n.binding;
+    EXPECT(server.tcp.send(*accepted,bytes,sizeof(bytes)));
+    auto mac=n.mac;
+    cache.erase(gateway);
+    Bytes ns(32);ns[0]=135;lab.target.write(ns.data()+8);
+    ns[24]=1;ns[25]=1;
+    std::copy(mac.b.begin(),mac.b.end(),ns.begin()+26);
+    auto wire=v6::Header{gateway,lab.target.solicited(),v6::ICMP,255}.packet(ns);
+    lab.b.receive6(0,wire.data(),wire.size(),mac);
+    EXPECT(cache.count(gateway)&&cache.at(gateway).binding!=prior);
+    lab.run(100*MS);
+    EXPECT(cache.count(gateway)&&cache.at(gateway).state==v6::Stale);
+    EXPECT(lab.valid);
+}
 static void datagrams(){
     Lab lab(true,false);
     auto& t=lab.left.sockets();
@@ -195,7 +260,7 @@ static void local(){
     EXPECT(!lab.left.activeSockets()&&done==1);
 }
 int main(){
-    names();web(false);web(true);datagrams();local();
+    names();web(false);web(true);tcpOptions();neighborFeedback();datagrams();local();
     std::cout<<checks<<" native IPv6 transport checks, "<<failures<<" failures\n";
     return failures?1:0;
 }

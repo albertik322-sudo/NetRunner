@@ -64,7 +64,7 @@ struct AirFormat {
     unsigned phyMbps=0;
     uint32_t bits6=0; // negotiated payload per symbol, in sixths of a bit
     unsigned rtsThreshold[2]={2347,2347}; // transmitter's MPDU threshold in octets
-    bool he=false,protectedData=false,trustDscp=true;
+    bool he=false,protectedData=false,trustDscp=true,mixed24=false;
     double share=1;
     double margin[2]={100,100}; // effective dB above the selected decoding point
     Ns sifs()const{return (band==24?10:16)*US;}
@@ -73,11 +73,23 @@ struct AirFormat {
         unsigned count=ac==Access::Background?7:ac==Access::Best?3:2;
         return sifs()+count*(9*US);
     }
-    // Group-addressed transmissions to a BSS use an OFDM basic rate. A
-    // broadcast sent TO an AP has an individual receiver and needs an ACK.
+    // A broadcast sent TO an AP has an individual receiver and needs an ACK.
+    // OFDM rates are in Mb/s. DSSS uses 500 kb/s units, as in Supported Rates.
     static Ns basic(size_t octets,unsigned rate){
         const auto bits=16+8*octets+6;
         return (20+4*((bits+4*rate-1)/(4*rate)))*US;
+    }
+    static Ns dsss(size_t psdu,unsigned rate500,bool shortPreamble=false){
+        if(rate500!=2&&rate500!=4&&rate500!=11&&rate500!=22)return 0;
+        // IEEE 802.11-2016 §16.2.2. Include PLCP preamble and header.
+        // Payload duration rounds up once, without an ERP-OFDM extension.
+        const Ns header=shortPreamble&&rate500!=2?72+24:144+48;
+        return (header+(16*psdu+rate500-1)/rate500)*US;
+    }
+    unsigned serviceRate500()const{return band==24&&mixed24?2:12;}
+    Ns service(size_t psdu)const{
+        const auto rate=serviceRate500();
+        return rate==2?dsss(psdu,rate):basic(psdu,rate/2)+(band==24?6*US:0);
     }
     size_t psduBytes(size_t octets,bool management)const{
         return (octets>=14?octets-14:octets)+26+8+4+(protectedData&&!management?16:0);
@@ -86,7 +98,8 @@ struct AirFormat {
     Ns duration(size_t octets,uint64_t bps,bool group,bool management)const;
     Ns response(bool group,bool management,Ns propagation)const{
         if(group)return 0;
-        const unsigned basicRate=management||phyMbps<12?6:phyMbps<24?12:24;
+        if(management)return sifs()+service(14)+2*propagation;
+        const unsigned basicRate=phyMbps<12?6:phyMbps<24?12:24;
         return sifs()+basic(14,basicRate)+(band==24?6*US:0)+2*propagation;
     }
     // A planning approximation, NOT a measured packet-error curve. At the

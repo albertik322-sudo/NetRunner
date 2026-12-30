@@ -79,6 +79,7 @@ bool Router::bgp6Receive(bgp::Endpoint address,bgp::Peer& peer,const bgp::Delta&
 }
 
 void Router::bgp6Choose(){
+    auto previous=std::move(bgp6Table);
     bgp6Installed.clear();bgp6Table.clear();
     if(!bgp6Inventory||(bgp6Networks.empty()&&std::none_of(bgpPeers.begin(),bgpPeers.end(),
        [](const auto& p){return !p.second.session.received6.empty();})))return;
@@ -89,6 +90,14 @@ void Router::bgp6Choose(){
         if(bgp6Networks.count(key)&&key.valid())bgp6Table.emplace(key,Bgp6Best{});
     }
     std::map<std::pair<bgp::Prefix6,uint32_t>,Bgp6Best> groups;
+    // A link-local gateway is only unique in combination with its interface.
+    using Hop=std::pair<v6::Address,int>;
+    Multipath<bgp::Prefix6,Hop> paths;
+    auto preferred=[&](const bgp::Prefix6& key,const Best& a,const Best& b){
+        auto old=previous.find(key);
+        auto selected=bgpCompareRouterId||old==previous.end()?nullptr:&old->second.best;
+        return compare(a,b,selected).preferred;
+    };
     std::map<v6::Address,const v6::Route*> resolved;
     for(auto& [address,peer]:bgpPeers){
         auto& s=peer.session;
@@ -100,17 +109,24 @@ void Router::bgp6Choose(){
             if(first)entry->second=resolve6(rib,raw.global);
             auto candidate=imported6(*this,peer,address,peerPort,raw,entry->second);
             if(candidate.port<0)continue;
+            paths.remember(*this,k,peer,raw.path,candidate.best,{candidate.gateway,candidate.port});
             auto key=std::make_pair(k,neighborAs(raw.path));
             auto prev=groups.find(key);
-            if(prev==groups.end()||bgpBetter(candidate.best,prev->second.best))groups[key]=std::move(candidate);
+            if(prev==groups.end()||preferred(k,candidate.best,prev->second.best))groups[key]=std::move(candidate);
         }
     }
     for(auto& [key,choice]:groups){
         auto prev=bgp6Table.find(key.first);
-        if(prev==bgp6Table.end()||bgpBetter(choice.best,prev->second.best))bgp6Table[key.first]=std::move(choice);
+        if(prev==bgp6Table.end()||preferred(key.first,choice.best,prev->second.best))bgp6Table[key.first]=std::move(choice);
     }
-    for(auto& [k,item]:bgp6Table)if(item.best.from.present())
-        bgp6Installed.push_back({k.network,item.gateway,k.bits,item.port,item.best.internal?200:20,'B',item.best.path.med});
+    for(const auto& entry:bgp6Table){
+        const auto& k=entry.first;
+        const auto& item=entry.second;
+        if(!item.best.from.present())continue;
+        paths.install(*this,k,item.best,{item.gateway,item.port},[&](const Hop& via){
+            bgp6Installed.push_back({k.network,via.first,k.bits,via.second,item.best.internal?200:20,'B',item.best.path.med});
+        });
+    }
 }
 
 void Router::bgp6Export(bgp::Endpoint address,bgp::Peer& peer,bool force){
@@ -149,8 +165,9 @@ void Router::bgp6Export(bgp::Endpoint address,bgp::Peer& peer,bool force){
         if(!peer.interval||now-it->second>=peer.interval*SEC)it=s.last6.erase(it);else ++it;
     }
     auto ready=[&](bgp::Prefix6 k){
-        if(force||!s.last6.count(k))return true;
-        ++s.deferred;return false;
+        auto it=s.last6.find(k);
+        if(force||it==s.last6.end())return true;
+        bgpDefer(s,it->second+peer.interval*SEC);return false;
     };
     using List=std::vector<bgp::Prefix6>;
     List removed;
@@ -210,16 +227,24 @@ std::string Router::bgp6Why(bgp::Prefix6 key,bgp::Endpoint address,bool* resolve
     if(choice==bgp6Table.end())return "Ожидает пересчёта.";
     const auto& best=choice->second.best;
     if(!best.from.present())return "Выбрано локальное объявление этой сети.";
+    if(bgpPathLimit(best.internal)>1&&equalPath(*this,best,p,path.path,b.best.cost)){
+        if(b.gateway==choice->second.gateway&&b.port==choice->second.port)
+            return "Для этого пути уже используется тот же шлюз и порт.";
+        for(const auto& route:bgp6Installed)
+            if(route.network==key.network&&route.bits==key.bits&&route.gateway==b.gateway&&route.port==b.port)
+                return "ECMP. Для части адресов выбран шлюз "+b.gateway.str()+" на "+ports[b.port]->name+".";
+    }
+    const auto selected=bgpCompareRouterId?nullptr:&best;
     Best groupBest=b.best;
     for(const auto& [addr,other]:bgpPeers){
         if(addr==address||other.session.state!=bgp::Established||!other.session.ipv6)continue;
         auto it=other.session.received6.find(key);
         if(it==other.session.received6.end()||neighborAs(it->second.path)!=neighborAs(b.best.path)||!bgp6Permits(other,key,true))continue;
         auto alt=imported6(*this,other,addr,directPeer(*this,rib,addr),it->second,resolve6(rib,it->second.global));
-        if(alt.port>=0&&bgpBetter(alt.best,groupBest))groupBest=std::move(alt.best);
+        if(alt.port>=0&&compare(alt.best,groupBest,selected).preferred)groupBest=std::move(alt.best);
     }
     const auto& other=groupBest.from!=address?groupBest:best;
-    return std::string(compare(other,b.best).reason)+" у пути через "+other.from.str()+".";
+    return std::string(compare(other,b.best,selected).reason)+" у пути через "+other.from.str()+".";
 }
 
 std::string Router::bgp6Show(bool summary){

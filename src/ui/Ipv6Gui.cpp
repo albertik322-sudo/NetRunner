@@ -221,6 +221,7 @@ Map Device::ip6Info(bool detail)const{
         result["tooBig"]=qulonglong(ipv6->tooBig);result["timeouts"]=qulonglong(ipv6->timeouts);
         auto& ping=ipv6->ping;
         result["ping"]=Map{{"target",v6str(ping.destination)},{"trace",ping.trace},{"waiting",ping.waiting},
+            {"traffic",int(ping.traffic)},
                           {"ok",ping.success},{"lines",lines6(ping.lines)},{"ndNs",qulonglong(ping.nd)},
                           {"rttNs",qulonglong(ping.success?ping.elapsed:0)},{"egress",ping.egress}};
     }
@@ -269,7 +270,9 @@ QString Device::configure6(const Map& o){
         if(size<0||size>65527)return "Размер данных ping от 0 до 65 527 байт.";
         bool dest=flag(o,"destinationOptions");
         if(dest&&size>65519)return "С заголовком Destination Options остаётся до 65 519 байт данных.";
-        if(!ipv6->run(*addr,idx,mode=="trace",o.contains("limit")?num(o,"limit",-1):64,size,dest))
+        auto traffic=pingTraffic(o.value("traffic",0).toString().toStdString());
+        if(!traffic)return "Укажите класс трафика от 0 до 255. Например, -Q 0xB8.";
+        if(!ipv6->run(*addr,idx,mode=="trace",o.contains("limit")?num(o,"limit",-1):64,size,dest,*traffic))
             return ipv6->ping.waiting?"Дождитесь предыдущего ответа.":"Укажите включённый интерфейс и лимит от 1 до 255.";
         return {};
     }
@@ -398,10 +401,15 @@ bool Device::terminal6(QString command){
             auto word=words[k];
             if(word=="-6"||word=="ipv6")continue;
             if(!route&&word=="--dstopt"){args["destinationOptions"]=true;continue;}
+            if(!route&&word=="-q"){
+                auto field=pingTraffic(words.value(++k).toStdString());
+                if(!field){append("% ping -6 -Q 0..255 <адрес>");return true;}
+                args["traffic"]=int(*field);continue;
+            }
             if(!route&&(word=="-l"||word=="-i"||word=="size")){
                 args[word=="-i"?"limit":"bytes"]=words.value(++k);continue;
             }
-            if(word.startsWith('-')||!value.isEmpty()){append("% ping -6 [-l байт] [-i лимит] [--dstopt] <адрес>[%порт]");return true;}
+            if(word.startsWith('-')||!value.isEmpty()){append("% ping -6 [-l байт] [-i лимит] [-Q 0..255] [--dstopt] <адрес>[%порт]");return true;}
             value=word;
         }
         auto port=value.section('%',1);
@@ -505,7 +513,7 @@ bool Device::terminal6(QString command){
         append(lines.isEmpty()?"Нет записей IPv6.":lines.join('\n'));return true;
     }
     if(text=="ipv6 ?"||text=="ipv6 help"){
-        append("ping -6 [-l байт] [-i лимит] [--dstopt] <адрес>[%порт]\ntraceroute ipv6 <адрес>\nshow ipv6 mtu\nshow ipv6 traffic\n"+
+        append("ping -6 [-l байт] [-i лимит] [-Q 0..255] [--dstopt] <адрес>[%порт]\ntraceroute ipv6 <адрес>\nshow ipv6 mtu\nshow ipv6 traffic\n"+
                QString(router()?"show ipv6 interface brief\nshow ipv6 neighbors\nshow ipv6 route [ospf|bgp]\nshow bgp ipv6 unicast [summary]\nshow ipv6 prefix-list\nshow ipv6 access-list\nipv6 access-list ?\nshow ipv6 dhcp binding|relay|pool|interface\nshow ipv6 general-prefix\nipv6 dhcp client pd <имя>\nipv6 dhcp client pd hint ::/<длина>\nipv6 address <имя> ::1:0:0:0:1/64\nipv6 dhcp relay destination <адрес сервера>\n"
                        "show ipv6 ospf [neighbor|interface|database]\nipv6 router ospf <процесс>\nipv6 ospf <процесс> area <область>\nipv6 ospf ?\n"
                        "ipv6 unicast-routing\nipv6 mtu <1280..1500>\nipv6 nd router-preference high|medium|low\nipv6 nd ra lifetime <секунды>\nipv6 address <адрес>/<длина>\nipv6 route <сеть>/<длина> <порт> <следующий узел>":

@@ -263,6 +263,60 @@ static void policies(){
     EXPECT(!l.bgp6Table.count(k)); // local next hop never resolves
     EXPECT(l.bgpRefresh(f.M,true));f.run();EXPECT(f.ping6()&&p.session.connection==id);
 }
+static void equalProviders6(){
+    Lab f;
+    f.l.bgpRouterId=ip("10.77.0.2");f.r.bgpRouterId=ip("10.77.0.3");
+    // Both edge routers can originate the same IPv6 service prefix.
+    auto key=f.keyA;
+    f.rs.statics.push_back({key.network,addr("2001:db8:13::5"),64,1,1,'S'});
+    auto via=[&](Ipv4 peer,int port){
+        f.run(4*SEC);
+        auto best=f.m.bgp6Table.find(key);
+        EXPECT(best!=f.m.bgp6Table.end()&&best->second.best.from==peer);
+        auto route=f.ms.lookup(addr("2001:db8:10::5"));
+        EXPECT(route&&route->origin=='B'&&route->port==port);
+    };
+    via(f.L,0);
+    f.r.bgp6Networks.insert(key);via(f.L,0);
+    f.l.bgp6Networks.erase(key);via(f.R,1);
+    f.l.bgp6Networks.insert(key);via(f.R,1);
+    EXPECT(f.m.bgp6Why(key,f.L).find("При равных условиях eBGP")!=std::string::npos);
+    Cli cli;setupRouterCli(cli,f.m);
+    config(cli,"router bgp 65002\nbgp bestpath compare-routerid\nend");via(f.L,0);
+    EXPECT(f.m.bgp6Why(key,f.R).find("идентификатор")!=std::string::npos);
+}
+static void multipath6(bool internal){
+    Lab f(internal,true);
+    auto key=f.keyA;
+    f.rs.statics.push_back({key.network,addr("2001:db8:13::5"),64,1,1,'S'});
+    f.r.bgp6Networks.insert(key);
+    auto ports=[&](size_t expected){
+        f.run(4*SEC);
+        std::set<int> installed,used;
+        for(const auto& route:f.m.bgp6Installed)
+            if(route.network==key.network&&route.bits==key.bits)installed.insert(route.port);
+        EXPECT(installed.size()==expected);
+        for(int i=1;i<=64;++i){
+            auto dst=key.network;dst.b[15]=uint8_t(i);
+            auto a=f.ms.lookup(dst),b=f.ms.lookup(dst);
+            EXPECT(a&&b&&a->origin=='B'&&a->port==b->port);
+            if(a)used.insert(a->port);
+        }
+        EXPECT(installed==used);
+        auto other=f.ms.lookup(f.target);
+        EXPECT(other&&other->port==1);
+    };
+    ports(1);
+    Cli cli;setupRouterCli(cli,f.m);
+    std::string mode="router bgp "+std::to_string(f.m.bgpAs)+"\n";
+    std::string cmd=internal?"maximum-paths ibgp":"maximum-paths";
+    config(cli,mode+cmd+" 2\nend");ports(2);
+    auto winner=f.m.bgp6Table.at(key).best.from;
+    EXPECT(f.m.bgp6Why(key,winner==f.L?f.R:f.L).find("ECMP")!=std::string::npos);
+    f.l.bgp6Networks.erase(key);ports(1);
+    f.l.bgp6Networks.insert(key);ports(2);
+    config(cli,mode+"no "+cmd+"\nend");ports(1);
+}
 static void batches(){
     Lab f;auto& p=f.m.bgpPeers.at(f.L);auto& s=f.l.bgpPeers.at(f.M).session;
     p.interval=8;
@@ -275,12 +329,81 @@ static void batches(){
     f.run(5*SEC);
     EXPECT(s.received6.size()==501&&f.l.bgp6Table.size()==502);
     EXPECT(p.session.updateCount>=4&&p.session.updateCount<=6);
+    // A soft refresh is sent between periodic routing ticks.
+    f.run(283*MS);
+    EXPECT(f.m.bgpRefresh(f.L,false,true));
     auto count=p.session.updateCount;
+    const auto due=p.session.last6.at(*f.m.bgp6Networks.begin())+8*SEC;
     f.m.bgp6Networks.clear();f.run();
     EXPECT(s.received6.size()==501&&p.session.deferred==500&&p.session.updateCount==count);
-    f.run(6*SEC);
+    EXPECT(f.e.runUntil(due-1,200000)&&p.session.updateCount==count);
+    EXPECT(f.e.runUntil(due,200000)&&p.session.updateCount==count+3);
+    EXPECT(f.e.runUntil(due+SEC,200000));
     EXPECT(s.received6.size()==1&&p.session.deferred==0&&p.session.updateCount==count+3);
     EXPECT(f.ping6());
 }
 #include "BgpNative.inc"
-int main(){codec();direct();rr();policies();batches();pure();configuration();multihop6();mixedTransport();requiredFamily();std::cout<<checks<<" MP-BGP checks, "<<failures<<" failures\n";return failures?1:0;}
+static void crossedUpdates(bool limit){
+    using bgp::Bytes;
+    // Both routers initiate TCP. The first SYN from L is lost, so the
+    // peer's incoming connection reaches OpenConfirm while L is in Connect.
+    Native f;f.run(3*SEC);f.pair();
+    auto& p=f.l.bgpPeers.at(f.v);
+    auto& q=f.m.bgpPeers.at(f.u);
+    auto key=*bgp::parsePrefix6("2001:db8:12::/64");
+    f.l.bgp6Networks.clear();f.m.bgp6Networks.insert(key);
+    if(limit){
+        p.maxPrefixes=1;
+        f.m.bgp6Networks.insert(*bgp::parsePrefix6("2001:db8:11::/64"));
+    }
+    auto& l=f.ls.sockets().tcp;auto& m=f.ms.sockets().tcp;
+    auto sendL=l.output,sendM=m.output;
+    unsigned dropped=0,delayed=0,cease=0;
+    l.output=[&](Ipv4 dst,Ipv4 src,const Bytes& data,ecn::Code code,uint8_t dscp){
+        auto h=TcpHdr::parse(data.data(),data.size());
+        if(h&&(h->flags&(TCP_SYN|TCP_ACK))==TCP_SYN&&rd16(data.data()+2)==179&&!dropped){++dropped;return;}
+        if(h&&data.size()==h->headerLen()+21&&data[h->headerLen()+18]==bgp::Notification&&
+           data[h->headerLen()+19]==6&&data[h->headerLen()+20]==1)++cease;
+        sendL(dst,src,data,code,dscp);
+    };
+    // Reorder only the first KEEPALIVE. TCP reassembles it and the
+    // following MP_REACH in a single read without altering either record.
+    m.cfg.nagle=false;
+    m.output=[&](Ipv4 dst,Ipv4 src,const Bytes& data,ecn::Code code,uint8_t dscp){
+        auto h=TcpHdr::parse(data.data(),data.size());
+        if(!delayed&&h&&data.size()==h->headerLen()+19&&data.back()==bgp::Keepalive){
+            ++delayed;
+            f.e.schedule(70*MS,[&,dst,src,data,code,dscp](){
+                EXPECT(p.session.state==bgp::Connect&&p.alternate.state==bgp::OpenConfirm);
+                EXPECT(l.outOfOrder&&q.session.sent6.count(key));
+                sendM(dst,src,data,code,dscp);
+            });
+        }else sendM(dst,src,data,code,dscp);
+    };
+    f.run(500*MS);
+    l.output=sendL;m.output=sendM;
+    EXPECT(dropped==1&&delayed==1&&l.outOfOrder&&!p.alternate.connection);
+    if(limit){
+        EXPECT(cease==1&&p.limitReached&&!p.session.connection&&p.session.state==bgp::Idle);
+        EXPECT(f.l.bgp6Table.empty()&&p.session.received6.empty());
+    }else{
+        EXPECT(!cease&&p.session.state==bgp::Established&&q.session.state==bgp::Established);
+        EXPECT(p.session.received6.count(key)&&f.l.bgp6Table.count(key));
+        auto id=p.session.connection;f.run(11*SEC);
+        EXPECT(p.session.connection==id&&p.session.state==bgp::Established&&p.session.received6.count(key));
+    }
+}
+static void nativeHold(){
+    Native f;f.all();f.run(6456*MS);
+    auto& session=f.l.bgpPeers.at(f.v).session;
+    EXPECT(session.state==bgp::Established&&session.hold==9);
+    EXPECT(session.received6.count(f.keyB)&&f.l.bgp6Table.count(f.keyB));
+    f.cables[1]->profile.berExponent=1;
+    const auto expires=session.lastRead+session.hold*SEC;
+    EXPECT(expires>f.e.now());
+    if(expires<=f.e.now())return;
+    f.run(expires-1-f.e.now());EXPECT(session.state==bgp::Established);
+    f.run(1);EXPECT(!session.connection&&session.state==bgp::Active);
+    f.run(MS*2);EXPECT(!f.l.bgp6Table.count(f.keyB)&&f.l.bgp6Installed.empty());
+}
+int main(){crossedUpdates(false);crossedUpdates(true);nativeHold();codec();direct();rr();policies();equalProviders6();multipath6(false);multipath6(true);batches();pure();configuration();multihop6();mixedTransport();requiredFamily();std::cout<<checks<<" MP-BGP checks, "<<failures<<" failures\n";return failures?1:0;}

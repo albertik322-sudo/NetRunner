@@ -178,8 +178,21 @@ struct Dissection {
             auto arp=ArpPkt::parse(p,n);if(!arp)return;protocol="ARP";
             bool request=arp->op==1;
             bool announcement=request&&arp->spa.v&&arp->spa==arp->tpa;
-            summary=announcement?"Объявление · "+qs(arp->spa.str()):request&&!arp->spa.v?"Проверка · "+qs(arp->tpa.str()):request?"Кто имеет "+qs(arp->tpa.str())+"?":qs(arp->spa.str())+" · "+qs(arp->sha.str());
-            if(full)layer("2 · ARP",QString(request?"Запрос (1)":"Ответ (2)")+"\n"+qs(arp->spa.str())+"   "+qs(arp->sha.str())+"\n"+qs(arp->tpa.str())+"   "+qs(arp->tha.str()),announcement?"Узел сообщает соседям, какой MAC теперь соответствует его IP. Соседи могут обновить устаревшие записи ARP.":request&&!arp->spa.v?"Перед настройкой адреса клиент проверяет, свободен ли он. Если кто-то ответит, клиент сообщит серверу DHCP о конфликте.":request?"Отправитель ищет MAC следующего узла. Для другой подсети обычно нужен MAC шлюза.":"Узел сообщает свой MAC. Теперь отправитель может передать IP-пакет.");
+            const bool validation=request&&arp->spa.v&&!announcement&&!eth->dst.isMulticast();
+            if(announcement)summary="Объявление · "+qs(arp->spa.str());
+            else if(request&&!arp->spa.v)summary="Проверка · "+qs(arp->tpa.str());
+            else if(validation)summary="Проверка соседа · "+qs(arp->tpa.str());
+            else if(request)summary="Кто имеет "+qs(arp->tpa.str())+"?";
+            else summary=qs(arp->spa.str())+" · "+qs(arp->sha.str());
+            if(full){
+                QString why;
+                if(announcement)why="Узел сообщает соседям, какой MAC теперь соответствует его IP. Соседи могут обновить устаревшие записи ARP.";
+                else if(request&&!arp->spa.v)why="Перед настройкой адреса клиент проверяет, свободен ли он. Если кто-то ответит, клиент сообщит серверу DHCP о конфликте.";
+                else if(validation)why="MAC уже есть в таблице. Запрос отправлен только этому соседу, чтобы проверить, доступен ли он по прежнему адресу.";
+                else if(request)why="Отправитель ищет MAC следующего узла. Для другой подсети обычно нужен MAC шлюза.";
+                else why="Узел сообщает свой MAC. Теперь отправитель может передать IP-пакет.";
+                layer("2 · ARP",QString(request?"Запрос (1)":"Ответ (2)")+"\n"+qs(arp->spa.str())+"   "+qs(arp->sha.str())+"\n"+qs(arp->tpa.str())+"   "+qs(arp->tha.str()),why);
+            }
             return;
         }
         if(type==ETH_IPV6){ip6(p,n);return;}
@@ -297,12 +310,15 @@ struct Dissection {
                 QString options;
                 if(code<=2||code==6){
                     auto fields=QString::fromUtf8(reinterpret_cast<const char*>(p+2),n-2).split(QChar(0));
-                    if(code<=2)summary+="  "+fields.value(0);
+                    if(code<=2){
+                        summary+="  "+fields.value(0);
+                        if(full)options+="\nРежим  "+fields.value(1);
+                    }
                     for(int i=code==6?0:2;i+1<fields.size();i+=2)
                         options+="\n"+fields[i]+"   "+fields[i+1];
                 }else summary+="  #"+number(rd16(p+2));
                 if(code==3)summary+=" · "+number(n-4)+" Б";
-                layer("7 · TFTP",summary+options,code<=2?"Запрос идёт на UDP 69. Сервер выделит отдельный порт для этой передачи.":
+                layer("7 · TFTP",summary+options,code<=2?"Запрос идёт на UDP 69. Сервер выделит отдельный порт. В режиме octet байты передаются как есть, а netascii приводит переносы строк к общему формату.":
                       code==5?"Передача прервана. Проверьте имя файла, параметры и разрешение на запись.":
                       code==6?"Сервер подтвердил параметры. При чтении клиент ответит ACK 0, при записи отправит первый блок.":
                       "Номер ACK подтверждает все полученные подряд блоки. Блок короче согласованного размера завершает передачу. Без согласования это 512 байт.");
@@ -474,6 +490,9 @@ struct Dissection {
                 auto type=d->msgType();
                 QString fields=summary+"\nxid   "+hexNum(d->xid);
                 if(d->op==1)fields+="    secs   "+number(d->secs);
+                if(type==DHCP_DISCOVER||type==DHCP_REQUEST)
+                    fields+=(d->flags&0x8000)?"\nBROADCAST   1 · клиент просит ответ всем":
+                                              "\nBROADCAST   0 · клиент может принять адресный ответ";
                 if(d->option(61))fields+="\nИдентификатор клиента (61)   "+qs(d->chaddr.str());
                 if(auto relay=d->option(82)){
                     fields+="\nДанные ретранслятора (82)";
@@ -500,7 +519,7 @@ struct Dissection {
                     if(auto value=d->number(code))fields+="\n"+text+"   "+number(*value)+" с   ("+number(code)+")";
                 };
                 ipOption(54,"Сервер");ipOption(50,"Запрошен");ipOption(1,"Маска");
-                ipOption(3,"Шлюз");ipOption(6,"DNS");
+                ipOption(3,"Шлюз");ipOption(6,"DNS");ipOption(28,"Широковещательный адрес подсети");
                 if(d->asksFor(121))fields+="\nКлиент запрашивает маршруты (121)";
                 if(auto m=d->option(57);m&&m->size()==2)fields+="\nМаксимальный размер (57)   "+number(rd16(m->data()))+" байт";
                 if(d->option(121)){
@@ -519,7 +538,7 @@ struct Dissection {
                     case DHCP_DISCOVER:why="Клиент ищет сервер DHCP. Он ещё не знает своего адреса, поэтому рассылает запрос по всей локальной сети.";break;
                     case DHCP_OFFER:why="Сервер временно зарезервировал адрес. Если есть несколько предложений, клиент выберет одно из них.";break;
                     case DHCP_REQUEST:why=!d->ciaddr.v&&!d->option(54)?"Клиент снова подключился и просит подтвердить прежний адрес. Подтвердить его может любой сервер с записью об аренде.":!d->ciaddr.v?"Клиент выбрал предложение. Опция 54 указывает выбранный сервер, а опция 50 содержит адрес клиента.":
-                        (d->flags&0x8000)?"На T2 клиент обращается ко всем доступным серверам. Старый адрес действует до конца аренды.":
+                        (d->giaddr.v||(ip&&ip->dst.isLimitedBroadcast()))?"На T2 клиент обращается ко всем доступным серверам. Старый адрес действует до конца аренды.":
                         "Клиент продлевает аренду напрямую у сервера, который выдал адрес. Для этого важен обратный маршрут.";break;
                     case DHCP_DECLINE:why="На проверку ARP ответил другой узел. Клиент отказался от адреса, и сервер временно исключит его из выдачи.";break;
                     case DHCP_ACK:why=!d->yiaddr.v?"Сервер сообщает параметры сети клиенту с уже настроенным адресом.":
@@ -530,6 +549,8 @@ struct Dissection {
                     case DHCP_INFORM:why="Адрес уже задан. Клиент запрашивает только параметры сети.";break;
                     default:why="Опция 53 определяет тип сообщения DHCP.";
                 }
+                if(ip&&d->yiaddr.v&&!d->ciaddr.v&&ip->dst==d->yiaddr&&(type==DHCP_OFFER||type==DHCP_ACK))
+                    why+=" IP ещё не настроен, но MAC клиента уже известен из запроса. Поэтому ответ можно доставить только ему.";
                 if(d->giaddr.v)why+=" Поле giaddr указывает сеть за ретранслятором.";
                 layer("7 · DHCP",fields,why);
             }
@@ -555,6 +576,7 @@ struct Dissection {
             summary=QString(referral?"Делегирование · ":d->qr?"Ответ · ":"Запрос · ")+qs(dnsType(q.type))+" "+(q.name.empty()?".":qs(q.name));
             if(d->tc)summary+=" · TC";
             if(tcp)summary+=" · TCP";
+            if(!full)return;
             auto info=summary+"\nID "+number(d->id)+"    Код "+number(d->rcode)+"    Ответов "+number(d->answers.size())+
                 "\nAA "+number(d->aa)+"    TC "+number(d->tc)+"    RD "+number(d->rd)+"    RA "+number(d->ra);
             if(!tcp)info+="\nПредел UDP "+number(d->udpSize())+" байт";
@@ -568,9 +590,10 @@ struct Dissection {
                 if(rr.type==RT_NS&&rows++<8)
                     info+="\nЗона "+qs(rr.name)+"    NS "+qs(rr.text())+"   TTL "+number(rr.ttl)+" с";
             }
-            if(referral)for(auto& rr:d->additionals)
+            for(auto& rr:d->additionals)
                 if((rr.type==RT_A||rr.type==RT_AAAA)&&rows++<12)
-                    info+="\nАдрес NS   "+qs(rr.name)+"   "+qs(rr.text())+"   TTL "+number(rr.ttl)+" с";
+                    info+=QString(referral?"\nАдрес NS   ":"\nДополнительно   ")+qs(rr.name)+"   "+qs(dnsType(rr.type))+
+                          "   "+qs(rr.text())+"   TTL "+number(rr.ttl)+" с";
             layer("7 · DNS",info,d->tc?"Ответ не помещается в одну дейтаграмму. Клиент повторит запрос по TCP 53.":
                 d->rcode==3?"NXDOMAIN. Сервер не нашёл такого имени. Проверьте написание и зону.":
                 d->rcode==2?"SERVFAIL. Проверьте цепочку CNAME и доступность следующих DNS-серверов.":
@@ -579,6 +602,7 @@ struct Dissection {
                 !d->qr&&!d->rd?"Запрос без рекурсии. Сервер может вернуть запись из своей зоны или направить к следующему серверу.":
                 d->qr&&d->ra&&!d->aa&&!d->answers.empty()?"Рекурсивный сервер нашёл ответ или взял его из кэша. На сервере выполните dnsstat, чтобы увидеть шаги поиска.":
                 d->qr&&d->answers.empty()&&!d->rcode?"Имя существует, но записи этого типа нет. Так отличается NODATA от NXDOMAIN.":
+                q.type==RT_SRV?"В записи SRV указаны приоритет, вес, порт и имя узла. Сначала пробуют меньший приоритет. При равном приоритете больший вес повышает шанс выбора. Точка вместо имени означает, что служба недоступна.":
                 "TTL записи задаёт время хранения в кэше. Запрос nslookup позволяет проверить ответ сервера напрямую.");
         }else if(!tcp&&port(hsrp::port)&&(n==20||n==42||n==52)){
             auto hm=hsrp::Packet::parse(p,n);if(!hm)return;
@@ -601,7 +625,15 @@ struct Dissection {
                     auto value=NetworkClock::get(p+16+8*i);
                     if(value)timestamps+="\n"+QString(i==1?"Отправлено клиентом":i==2?"Принято сервером":"Передано")+"  "+QString::number(NetworkClock::read(value)/1e9,'f',9);
                 }
-                layer("7 · NTP",summary+"    Stratum "+number(p[1])+"    LI "+number(p[0]>>6)+"\nPoll 2^"+number(p[2])+" с    Precision 2^"+QString::number(int(int8_t(p[3])))+" с"+timestamps,"Клиент использует четыре отметки времени. Вместе с моментом получения ответа они дают смещение часов и сетевую задержку.");
+                QString fields=summary+"    Stratum "+number(p[1])+"    LI "+number(p[0]>>6)+
+                    "\nPoll 2^"+QString::number(int(int8_t(p[2])))+" с    Precision 2^"+QString::number(int(int8_t(p[3])))+" с";
+                if(mode==4){
+                    fields+="\nRoot Delay  "+QString::number(rd32(p+4)*1000.0/65536,'f',3)+" мс";
+                    if(ip&&p[1]>1&&p[1]<16)fields+="    Reference ID  "+ipText(Ipv4(rd32(p+12)));
+                }
+                layer("7 · NTP",fields+timestamps,mode==3?
+                    "Клиент открывает временный порт и обращается к серверу на UDP 123. Ответ придёт на порт запроса.":
+                    "Четыре отметки времени позволяют оценить смещение часов и задержку. Root Delay показывает путь от сервера до источника времени и обратно. Клиент добавляет к нему задержку своего участка.");
             }
         }else if(!tcp&&dst==514&&n>=4){
             protocol="Syslog";
@@ -634,12 +666,17 @@ struct Dissection {
             layer("7 · VLESS",summary+"\nВерсия 0   ·   TCP   ·   IPv4\nЗаголовок 26 Б   ·   данные "+number(n-proxy::headerSize)+" Б",
                   "Адрес в IPv4 ведёт на прокси. Здесь указан сам сайт. Прокси откроет к нему второе соединение TCP. В учебном профиле шифрование отключено.");
             if(n>=30&&std::equal(p+26,p+30,"GET "))layer("7 · HTTP",QString::fromUtf8(reinterpret_cast<const char*>(p+26),qMin<size_t>(n-26,150)).section("\r\n",0,0),"Запрос передаётся вместе с заголовком VLESS.");
-        }else if(tcp&&n&&(port(80)||(n>=4&&std::equal(p,p+4,"GET "))||(n>=5&&std::equal(p,p+5,"HTTP/")))){
+        }else if(tcp&&n&&(port(80)||(n>=4&&std::equal(p,p+4,"GET "))||
+                         (n>=5&&(std::equal(p,p+5,"HEAD ")||std::equal(p,p+5,"HTTP/"))))){
             protocol="HTTP";auto line=QString::fromUtf8(reinterpret_cast<const char*>(p),qMin<size_t>(n,900));
             bool header=line.startsWith("HTTP/")||line.startsWith("GET ")||line.startsWith("HEAD ");
             summary=header?line.section("\r\n",0,0):"Данные HTTP · "+number(n)+" Б";
             if(full)layer("7 · HTTP",header?line.section("\r\n\r\n",0,0):summary,
+                line.startsWith("HEAD ")&&line.contains("\r\nRange:",Qt::CaseInsensitive)?
+                    "Для HEAD сервер игнорирует Range и возвращает заголовки без тела. Content-Length показывает размер всей страницы.":
+                line.startsWith("HEAD ")?"Клиент запрашивает заголовки. По Content-Length можно узнать размер страницы, не скачивая её.":
                 line.startsWith("HTTP/1.1 304")?"Содержимое сохранилось у клиента. Сервер сверил ETag и подтвердил, что копия актуальна.":
+                line.startsWith("HTTP/1.1 412")?"Условие запроса не выполнено. Например, метка If-Match больше не совпадает с версией файла на сервере.":
                 line.contains("If-None-Match:")?"Браузер просит передать страницу, только если её версия изменилась.":
                 line.startsWith("HTTP/1.1 206")?"Ответ содержит только запрошенный диапазон байтов.":
                 "Запрос и ответ идут через установленное соединение TCP. Content-Length считает байты содержимого.");

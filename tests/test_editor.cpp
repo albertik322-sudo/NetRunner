@@ -14,6 +14,107 @@ int main(int argc,char** argv){
     auto url=[&](QString f){return QUrl::fromLocalFile(tmp.filePath(f));};
     EXPECT(tmp.isValid());
     {
+        Bridge setup(nullptr,true),loaded(nullptr,true);
+        EXPECT(setup.example(-1));
+        int target=setup.add("server",80,90);
+        int source=setup.add("pc",230,90);
+        EXPECT(target>0&&source>0);
+        EXPECT(setup.info(target)["ipv4Ttl"].toInt()==64&&setup.info(source)["ipv4Ttl"].toInt()==128);
+        EXPECT(setup.complete(target,"netsh")=="netsh ");
+        const auto suggestions=setup.commandList(source,"ping -Q");
+        EXPECT(suggestions.size()==1&&suggestions.front().toMap().value("insert")=="ping -Q 0xB8 ");
+        setup.execute(target,"ip neigh show");
+        EXPECT(setup.output(target).contains("Таблица соседей пуста"));
+        const auto initial=setup.snapshot();
+        setup.execute(target,"netsh interface ipv4 set global defaultcurhoplimit=39");
+        EXPECT(setup.info(target)["ipv4Ttl"].toInt()==39);
+        setup.undo(false);
+        EXPECT(setup.snapshot()==initial);
+        setup.undo(true);
+        EXPECT(setup.info(target)["ipv4Ttl"].toInt()==39);
+        const auto file=url("TTL сервера.ntt");
+        EXPECT(setup.save(file)&&loaded.open(file));
+        EXPECT(loaded.info(target)["ipv4Ttl"].toInt()==39&&loaded.info(source)["ipv4Ttl"].toInt()==128);
+        loaded.execute(target,"netsh interface ipv4 set global defaultcurhoplimit=64");
+        EXPECT(loaded.snapshot()==initial);
+        auto ecnMode=[&](){return loaded.info(target).value("tcpOptions").toMap().value("ecn").toInt();};
+        EXPECT(ecnMode()==2&&loaded.complete(target,"sysc")=="sysctl "&&loaded.complete(source,"sysc")=="sysc");
+        loaded.execute(target,"sysctl -w net.ipv4.tcp_ecn=0");
+        EXPECT(ecnMode()==0);
+        loaded.undo(false);EXPECT(ecnMode()==2&&loaded.snapshot()==initial);
+        loaded.undo(true);EXPECT(ecnMode()==0);
+        EXPECT(loaded.configure(target,{{"op","power"}})&&loaded.configure(target,{{"op","power"}}));
+        EXPECT(ecnMode()==0);
+        auto tcpFile=url("TCP у сервера.ntt");
+        EXPECT(loaded.save(tcpFile)&&setup.open(tcpFile));
+        EXPECT(setup.info(target).value("tcpOptions").toMap().value("ecn").toInt()==0);
+        // A copy gets a new identity and no static address, but the
+        // administrator's host policy and time source travel with it.
+        EXPECT(setup.configure(target,{{"op","host"},{"ip","192.0.2.11"},{"prefix",24},{"metric",41}}));
+        EXPECT(setup.configure(target,{{"op","utility"},{"task","ntp"},{"target","192.0.2.20"}}));
+        setup.execute(target,"sysctl -w net.ipv4.ip_default_ttl=39");
+        setup.execute(target,"sysctl -w net.ipv4.tcp_timestamps=2");
+        setup.execute(target,"sysctl -w net.ipv4.tcp_window_scaling=0");
+        setup.execute(target,"sysctl -w net.ipv4.tcp_sack=0");
+        setup.execute(source,"netsh interface ipv4 set global defaultcurhoplimit=55");
+        const auto policies=setup.info(target).value("tcpOptions").toMap();
+        EXPECT((policies==Map{{"ecn",0},{"timestamps",2},{"window_scaling",0},{"sack",0}}));
+        auto checkCopy=[&](const List& ids){
+            EXPECT(ids.size()==2);
+            if(ids.size()!=2)return;
+            auto server=setup.info(ids.front().toInt());
+            EXPECT(str(server,"type")=="server"&&str(server,"ip").isEmpty());
+            EXPECT(num(server,"metric")==41);
+            EXPECT(num(server,"ipv4Ttl")==39);
+            EXPECT(server.value("tcpOptions").toMap()==policies);
+            EXPECT(str(server,"ntpPeer")=="192.0.2.20");
+            auto pc=setup.info(ids.back().toInt());
+            EXPECT(str(pc,"type")=="pc"&&num(pc,"ipv4Ttl")==55&&!pc.contains("tcpOptions"));
+        };
+        auto beforeCopy=setup.snapshot();
+        auto copies=setup.duplicate({target,source});
+        checkCopy(copies);
+        EXPECT(str(setup.info(target),"ip")=="192.0.2.11");
+        setup.undo(false);EXPECT(setup.snapshot()==beforeCopy);
+        setup.undo(true);checkCopy(copies);
+        EXPECT(setup.copySelection({target,source})&&setup.example(-1));
+        checkCopy(setup.pasteSelection());
+        // A terminal command must never make the next save unreadable.
+        EXPECT(setup.configure(source,{{"op","host"},{"ip","192.0.2.12"},{"prefix",24}}));
+        setup.execute(source,"ntp 192.0.2.20");
+        EXPECT(str(setup.info(source),"ntpPeer")=="192.0.2.20");
+        const auto client=setup.snapshot();
+        for(const auto *command:{"ntp 127.0.0.1","ntp 0.1.2.3","ntp 192.0.2.22 extra"}){
+            setup.execute(source,command);
+            Network replay;
+            EXPECT(setup.snapshot()==client);
+            EXPECT(replay.restore(setup.snapshot()));
+        }
+        EXPECT(setup.configure(target,{{"op","host"},{"ip","192.0.2.11"},{"prefix",24}}));
+        EXPECT(setup.configure(target,{{"op","services"},{"ntp",true}}));
+        auto master=setup.snapshot();
+        setup.execute(target,"ntp 192.0.2.20");
+        EXPECT(setup.snapshot()==master&&!setup.info(target).contains("ntpPeer"));
+        Network roundTrip;
+        EXPECT(roundTrip.restore(setup.snapshot()));
+        for(auto bad:{Map{{"ecn",3}},Map{{"sack",2}},Map{{"timestamps",1.5}},Map{{"tcp_autotune",1}},Map{{"ecn","1"}}}){
+            auto doc=initial;
+            auto devices=doc["devices"].toList();
+            auto server=devices.front().toMap();server["tcpOptions"]=bad;
+            devices[0]=server;doc["devices"]=devices;
+            Network invalid;
+            EXPECT(!invalid.restore(doc));
+        }
+        for(QVariant bad:{QVariant(0),QVariant(256),QVariant("64"),QVariant(1.5)}){
+            auto doc=initial;
+            auto devices=doc["devices"].toList();
+            auto server=devices.front().toMap();server["ipv4Ttl"]=bad;
+            devices[0]=server;doc["devices"]=devices;
+            Network invalid;
+            EXPECT(!invalid.restore(doc));
+        }
+    }
+    {
         // The campus demo, gallery walk-through and a saved user copy can
         // contain the exact same network. Only the entry point differs.
         Bridge campus(nullptr,true);
@@ -167,6 +268,23 @@ int main(int argc,char** argv){
             case 35:{
                 Map params{{"op","protocol"},{"kind","nat"},{"mode","tcp"},{"inside","Gi0/0"},{"outside","Gi0/1"},{"local","10.33.0.10"},{"internal",80},{"global","198.51.100.1"},{"external",8080}};
                 EXPECT(b.configure(3,params));b.browse(2,"198.51.100.1:8080");b.advance(SEC);EXPECT(b.webPage(2).contains("Портал бюро"));
+                b.execute(2,"curl -I -r 2-4 http://198.51.100.1:8080/");b.advance(SEC);
+                EXPECT(b.output(2).contains("HTTP/1.1 200 OK")&&!b.output(2).contains("Content-Range:"));
+                bool outsideHead=false,insideHead=false,explained=false;
+                for(const auto& event:b.events("HTTP",0)){
+                    QString tcp;
+                    for(const auto& item:b.details(event.toMap()["serial"].toULongLong())["layers"].toList()){
+                        auto layer=item.toMap();
+                        auto fields=str(layer,"fields");
+                        if(str(layer,"name").contains("TCP"))tcp=fields.section('\n',0,0);
+                        if(fields.startsWith("HEAD / HTTP/")&&fields.contains("Range: bytes=2-4")){
+                            outsideHead|=tcp.endsWith(" → 8080");
+                            insideHead|=tcp.endsWith(" → 80");
+                            explained|=str(layer,"why").contains("Range");
+                        }
+                    }
+                }
+                EXPECT(outsideHead);EXPECT(insideHead);EXPECT(explained);
                 params["external"]=8081;EXPECT(!b.configure(3,params));
                 params["external"]=8080;params["remove"]=true;EXPECT(b.configure(3,params));EXPECT(b.grade().contains(false));
                 b.undo(false);break;
@@ -355,6 +473,18 @@ int main(int argc,char** argv){
     b.advance(5*SEC);EXPECT(b.dirty());EXPECT(str(b.fileData(1,"abc.txt"),"text")=="Привет!");
     EXPECT(b.logText(6).contains("test"));EXPECT(b.clockText(1).contains("stratum 3"));
     for(QString filter:{"Syslog","NTP","TFTP"})EXPECT(!b.events(filter,0).empty());
+    auto packetWith=[&](const QString& protocol,const QString& marker){
+        for(const auto& event:b.events(protocol,0))
+            for(const auto& item:b.details(event.toMap()["serial"].toULongLong())["layers"].toList()){
+                auto layer=item.toMap();
+                if(str(layer,"fields").contains(marker))return layer;
+            }
+        return Map{};
+    };
+    EXPECT(b.clockText(1).contains("Root Delay"));
+    EXPECT(str(packetWith("NTP","Ответ · NTP"),"fields").contains("Root Delay"));
+    EXPECT(str(packetWith("NTP","Запрос · NTP"),"why").contains("временный порт"));
+    EXPECT(str(packetWith("TFTP","RRQ"),"fields").contains("octet"));
     Map requestFile{{"op","utility"},{"task","get"},{"target","192.168.20.10"},{"value","abc.txt"},
                     {"block","8"},{"window","4"},{"wait","1"},{"tsize",true},{"overwrite",true}};
     EXPECT(b.configure(1,requestFile));b.advance(5*SEC);
@@ -365,6 +495,25 @@ int main(int argc,char** argv){
     EXPECT(b.configure(6,{{"op","services"},{"dnsOn",true},{"zone","AAAA box.test 2001:db8:20::10"}}));
     EXPECT(b.configure(1,{{"op","utility"},{"task","dns"},{"value","box.test"},{"record","AAAA"},{"tcp",true}}));
     b.advance(SEC);EXPECT(b.output(1).contains("TCP/53")&&b.output(1).contains("2001:db8:20::10"));
+    Map services{{"op","services"},{"dnsOn",true},
+        {"zone","A voice.test 192.168.20.10\nSRV _sip._tcp.test 10 5 5060 voice.test 300"}};
+    EXPECT(b.configure(6,services));
+    auto phoneZone=b.snapshot();
+    for(QString invalid:{"SRV _sip._tcp.test 0 0 voice.test","SRV _sip._tcp.test 0 0 65600 voice.test",
+                         "SRV _sip._tcp.test -5 0 5060 voice.test","SRV _sip._tcp.test 0 0 5060 voice.test 60 60"}){
+        services["zone"]=invalid;
+        EXPECT(!b.configure(6,services)&&b.snapshot()==phoneZone);
+    }
+    b.execute(1,"nslookup -type=SRV _sip._tcp.test");b.advance(SEC);
+    EXPECT(b.output(1).contains("10 5 5060 voice.test"));
+    auto srv=packetWith("DNS","10 5 5060 voice.test");
+    EXPECT(str(srv,"fields").contains("192.168.20.10")&&str(srv,"why").contains("приоритет"));
+    EXPECT(str(srv,"why").contains("вес")&&str(srv,"why").contains("порт"));
+    const auto previous=b.output(1).size();
+    EXPECT(b.configure(1,{{"op","utility"},{"task","dns"},{"value","_sip._tcp.test"},{"record","SRV"},{"tcp",true}}));
+    b.advance(SEC);
+    auto answer=b.output(1).mid(previous);
+    EXPECT(answer.contains("TCP/53")&&answer.contains("10 5 5060 voice.test"));
     EXPECT(b.example(0));EXPECT(b.complete(4,"en")=="enable ");b.execute(4,"en");
     EXPECT(b.complete(4,"sh ip rou")=="show ip route ");EXPECT(b.complete(4,"conf t")=="configure terminal ");
     b.execute(4,"conf t\nint gi0/2\nip address 192.168.10.13 255.255.255.0");

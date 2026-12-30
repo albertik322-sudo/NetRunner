@@ -143,6 +143,40 @@ struct Dcf {
         ap->submit(e,1,job(3),2);ap.reset();e.runIdle();EXPECT(done.empty());
     }
 };
+static void vhtSymbolBoundaries(){
+    // VHT SU, one stream, 160 MHz. Check the last PSDU that fits and
+    // its next two lengths. A second BCC encoder contributes six tail bits.
+    struct Boundary {int mcs;size_t last;Ns symbols;};
+    constexpr Boundary cases[]={{6,260,1},{7,581,2},{8,347,1},{9,386,1}};
+    constexpr bool group=false,management=false;
+    phy::AirFormat mac;
+    mac.band=50;
+    for(auto c:cases){
+        mac.bits6=phy::dataSixths(false,160,1,c.mcs);
+        for(bool secured:{false,true}){
+            mac.protectedData=secured;
+            const auto eth=c.last-24-(secured?16:0);
+            EXPECT(mac.psduBytes(eth,management)==c.last);
+            const auto last=(40+4*c.symbols)*US;
+            EXPECT(mac.duration(eth,0,group,management)==last);
+            EXPECT(mac.duration(eth+1,0,group,management)==last+4*US);
+            EXPECT(mac.duration(eth+2,0,group,management)==last+4*US);
+        }
+    }
+    // At 80 MHz, MCS 9 still uses one encoder. Crossing the same
+    // bit boundary must not add another symbol to this 192-byte PSDU.
+    mac.protectedData=false;
+    mac.bits6=phy::dataSixths(false,80,1,9);
+    EXPECT(mac.duration(192-24,0,group,management)==44*US);
+    // Independent WLAN Toolbox field offsets for VHT SU at MCS 5.
+    mac.bits6=phy::dataSixths(false,80,1,5);
+    EXPECT(mac.preamble()==40*US);
+    EXPECT(mac.duration(3200-24,0,group,management)==152*US);
+    // HE SU, 4x HE-LTF and 3.2 us GI, one stream at MCS 7.
+    mac.he=true;mac.guardNs=3200;
+    mac.bits6=phy::dataSixths(true,20,1,7);
+    EXPECT(mac.duration(1536-24,0,group,management)==228*US);
+}
 static void priority(){
     using phy::Access;
     using phy::classify;
@@ -292,6 +326,131 @@ static void hiddenStations(){
     EXPECT(clear.first<reserved.first);
     EXPECT(protectedPair.first<hidden.first&&protectedPair.second<hidden.second);
 }
+static void discovery(){
+    using wlan::Frame;
+    const Mac ap{{2,0,0,9,1,1}};
+    Frame q;
+    q.kind=wlan::Kind::ProbeRequest;
+    q.from=Mac{{2,0,0,9,2,1}};
+    q.to=q.bssid=Mac::broadcast();
+    q.band=24;q.primary=6;
+    auto packet=q.bytes();
+    auto read=Frame::read(packet);
+    EXPECT(packet.size()>=26&&packet[24]==0&&packet[25]==0);
+    const std::vector<uint8_t> supported{1,8,12,18,24,36,48,72,96,108};
+    EXPECT(packet.size()>=36&&std::equal(supported.begin(),supported.end(),packet.begin()+26));
+    EXPECT(read&&read->ssid.empty()&&read->band==24&&read->primary==6);
+    EXPECT(read&&read->probes(ap,6,"Cafe")&&!read->probes(ap,1,"Cafe"));
+    EXPECT(!Frame::read(packet,50));
+    packet.insert(packet.end(),{3,1,1}); // Conflicting DS Parameter Set.
+    EXPECT(!Frame::read(packet));
+    q.band=50;q.primary=36;
+    read=Frame::read(q.bytes());
+    EXPECT(read&&read->ssid.empty()&&read->band==50&&!read->primary);
+    EXPECT(!Frame::read(q.bytes(),60));
+    // mac80211 advertises 6 GHz capabilities in lower-band probes as well.
+    q.he=true;
+    packet=q.bytes();packet.insert(packet.end(),{255,3,59,0,0});
+    read=Frame::read(packet,50);
+    EXPECT(read&&read->band==50&&read->probes(ap,36,"Cafe"));
+
+    q.band=60;q.primary=5;q.he=true;
+    EXPECT(q.bytes().empty()); // No wildcard DA + BSSID + SSID on 6 GHz.
+    EXPECT(!q.probes(ap,5,"Cafe"));
+    q.bssid=ap;
+    read=Frame::read(q.bytes());
+    EXPECT(read&&read->ssid.empty()&&read->bssid==ap&&read->band==60);
+    EXPECT(read&&read->probes(ap,5,"Cafe")&&!read->probes(q.from,5,"Cafe"));
+    q.bssid=Mac::broadcast();q.ssid="Cafe";
+    packet=q.bytes();read=Frame::read(packet);
+    EXPECT(read&&read->ssid=="Cafe"&&read->band==60&&read->bssid.isBroadcast());
+    EXPECT(packet.size()>=40&&std::equal(supported.begin(),supported.end(),packet.begin()+30));
+    EXPECT(read&&read->probes(ap,5,"Cafe")&&!read->probes(ap,5,"Else"));
+    q.to=q.from;
+    EXPECT(!q.probes(ap,5,"Cafe"));
+    EXPECT(wlan::scanMode(60,1)==wlan::Scan::Listen&&wlan::scanMode(60,233)==wlan::Scan::Listen);
+    for(int primary=5;primary<=229;primary+=16)
+        EXPECT(wlan::scanMode(60,primary)==wlan::Scan::NamedAfterDelay);
+}
+static void mixedBasicRates(){
+    using phy::AirFormat;
+    // ns-3.43, 14-octet ACK and a non-integral payload duration.
+    EXPECT(AirFormat::dsss(14,2)==304*US);
+    EXPECT(AirFormat::dsss(14,2,true)==304*US);
+    EXPECT(AirFormat::dsss(14,4,true)==152*US);
+    EXPECT(AirFormat::dsss(14,11)==213*US);
+    EXPECT(AirFormat::dsss(137,11,true)==296*US);
+    EXPECT(AirFormat::dsss(137,22)==292*US);
+    EXPECT(AirFormat::dsss(137,22,true)==196*US);
+    EXPECT(!AirFormat::dsss(14,0)&&!AirFormat::dsss(14,12));
+    AirFormat radio;
+    radio.band=24;radio.phyMbps=24;
+    constexpr bool individual=false,group=true,data=false,management=true;
+    const auto unicast=radio.duration(94,24'000'000,individual,data);
+    EXPECT(radio.service(118)==190*US);
+    EXPECT(radio.response(individual,management,0)==60*US);
+    radio.mixed24=true;
+    EXPECT(radio.service(118)==1136*US);
+    EXPECT(radio.duration(94,24'000'000,individual,management)==1136*US);
+    EXPECT(radio.duration(94,24'000'000,group,data)==1136*US);
+    EXPECT(radio.response(group,management,999)==0);
+    EXPECT(radio.response(individual,management,999)==314*US+1998);
+    EXPECT(radio.response(individual,data,999)==44*US+1998);
+    EXPECT(radio.duration(94,24'000'000,individual,data)==unicast);
+    for(int band:{50,60}){
+        radio.band=band;
+        EXPECT(radio.service(118)==184*US);
+        EXPECT(radio.response(individual,management,0)==60*US);
+    }
+
+    // Verify that the medium consumes the longer PPDU, not only the codec.
+    // An AP sends the group frame once. Uplink EAPOL has a unicast ACK.
+    Engine clock;
+    Station point(clock,1),client(clock,2);
+    auto link=connect(point.eth(),client.eth());
+    link->air=std::make_shared<Air>();
+    link->wifi.band=24;link->wifi.mixed24=true;
+    std::vector<FrameSight> seen;
+    link->observe=[&](FrameSight e){e.frame=nullptr;seen.push_back(e);};
+    int messages=0;
+    link->control=[&](int direction,const Frame&){EXPECT(direction==1);++messages;};
+    point.send(94);clock.runIdle();
+    Frame key;key.bytes.resize(113);
+    EthHdr{point.eth()->mac,client.eth()->mac,0x888e}.write(key.data());
+    link->transmit(clock,client.eth(),std::move(key),true);clock.runIdle();
+    EXPECT(seen.size()==2&&messages==1&&client.arrivals.size()==1);
+    if(seen.size()==2){
+        EXPECT(seen[0].group&&!seen[0].ack&&seen[0].serialization==1136*US);
+        EXPECT(!seen[1].group&&seen[1].serialization==1288*US);
+        EXPECT(seen[1].ack==314*US+2*seen[1].propagation);
+    }
+
+    wlan::Frame frame;
+    frame.from=frame.bssid=Mac{{2,0,0,0,1,1}};
+    frame.to=Mac::broadcast();frame.ssid="Cafe";frame.primary=6;
+    frame.mixed24=true;
+    const wlan::Octets ap{130,132,139,150,12,18,24,36,48,72,96,108};
+    const wlan::Octets sta{2,4,11,22,12,18,24,36,48,72,96,108};
+    wlan::Octets rates;
+    auto packet=frame.bytes();
+    EXPECT(wlan::Frame::read(packet,24,&rates)&&rates==ap);
+    const wlan::Octets erp{42,1,4,50,4,48,72,96,108};
+    EXPECT(std::search(packet.begin(),packet.end(),erp.begin(),erp.end())!=packet.end());
+    packet.insert(packet.end(),{50,1,108});
+    EXPECT(!wlan::Frame::read(packet,24));
+    frame.kind=wlan::Kind::ProbeRequest;frame.bssid=Mac::broadcast();frame.ssid.clear();
+    EXPECT(wlan::Frame::read(frame.bytes(),24,&rates)&&rates==sta);
+    frame.primary=0;
+    EXPECT(!wlan::Frame::read(frame.bytes(),50));
+    packet=frame.bytes();
+    if(packet.size()>=42){
+        std::swap(packet[28],packet[38]); // DSSS 1 Mb/s now resides in IE 50.
+        auto reordered=wlan::Frame::read(packet,24);
+        EXPECT(reordered&&reordered->mixed24);
+    }else EXPECT(false);
+    frame.band=50;frame.primary=36;
+    EXPECT(wlan::Frame::read(frame.bytes(),50,&rates)&&rates.size()==8&&rates.front()==12);
+}
 static void management(){
     using wlan::Kind;
     wlan::Frame m;
@@ -333,7 +492,7 @@ static void management(){
     m.kind=Kind::AssocResponse;m.ssid="ok";m.aid=2008;EXPECT(m.bytes().empty());
 }
 int main(){
-    management();copper();priority();hiddenStations();
+    discovery();management();mixedBasicRates();vhtSymbolBoundaries();copper();priority();hiddenStations();
     auto shortFrame=errors(true,60),full=errors(false,1514);
     EXPECT(shortFrame==errors(false,60)&&full==errors(true,1514)&&full>shortFrame);
     Dcf{}.test();broadcast();EXPECT(crowd()==crowd());

@@ -17,6 +17,9 @@ using ospf_wire::maxAge;using ospf_wire::refreshAt;
 // for a large individual LSA. DD and request lists are paged at the link MTU.
 constexpr size_t maxLsas=4096,bodyLimit=65535-20-24;
 Key lsaKey(uint32_t area,const uint8_t* b){return {area,b[3],rd32(b+8),rd32(b+4)};}
+// Type 5 is one AS-wide LSA, despite the separate copies in area databases.
+Key sequenceKey(Key k){if(std::get<1>(k)==5)std::get<0>(k)=0;return k;}
+constexpr uint32_t firstSequence=0x80000001u,maxSequence=0x7fffffffu;
 bool supported(unsigned type){return (type>=1&&type<=5)||type==7;}
 bool validLsa(const uint8_t* p,size_t size){
     if(size<24||size>bodyLimit-4||rd16(p+18)!=size||!supported(p[3])||!rd32(p+8)||rd32(p+12)==0x80000000u)return false;
@@ -95,6 +98,7 @@ std::pair<Ipv4,Ipv4> Router::election(int i)const{
 void Router::ospfReset(bool resetStats){
     ospfOriginDue=ospfTimerDue=0;
     ++ospfEpoch;spfScheduled=false;ospfPorts.clear();neighbors.clear();database.clear();ospfOwned.clear();ospfKinds.clear();
+    ospfSequences.clear();
     ospfIdentity=0;ospfProcess=0;ospfAdvertised.clear();ospfDiscard.clear();translators.clear();
     if(resetStats)ospfStats={};
     learned.erase(std::remove_if(learned.begin(),learned.end(),[](auto& rt){return rt.origin=='O';}),learned.end());
