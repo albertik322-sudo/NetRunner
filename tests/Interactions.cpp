@@ -425,6 +425,36 @@ int runInteractions(QQuickWindow* w,Bridge* b){
         auto waitFor=[&](auto condition){for(int i=0;i<65&&!condition();++i)settle(30);return condition();};
         auto host=[&](int id,QString ip){return b->configure(id,{{"op","host"},{"ip",ip},{"prefix",24}});};
         auto drawn=[&](QString label){auto mark=item(label);return mark?mark->property("drawn").toDouble():-1.;};
+        // After the real sweep ends, sample the same visual clock at fixed
+        // fractions. No grade, course record, timer or simulator tick changes.
+        auto awardFrames=[&](bool trophy){
+            auto badge=item("successCat"),row=item("successStars"),next=item("successNext");
+            if(!badge||!row||!next){expect(false,"award components");return;}
+            const auto full=drawn("successStars");
+            const auto rest=badge->mapRectToScene(badge->boundingRect());
+            const auto area=next->mapRectToScene(next->boundingRect());
+            const auto clip=trophy?QString("trophy"):QString("success");
+            auto sample=[&](double fraction){
+                row->setProperty("drawn",full*fraction);settle(20);
+                return badge->mapRectToScene(badge->boundingRect());
+            };
+            const auto first=sample(.08);
+            expect(item("awardMotion")&&first.center().y()>rest.center().y(),clip+" anticipates the lift");
+            picture(clip+"-launch");
+            const auto peak=sample(.5);
+            expect(peak.center().y()<rest.center().y()-2&&row->mapRectToScene(row->boundingRect()).bottom()<peak.top(),
+                   clip+" rises without touching the stars");
+            expect(item(trophy?"cupReflection":"checkStroke")&&!item(trophy?"checkStroke":"cupReflection"),
+                   clip+" animates the right artwork");
+            expect(next->mapRectToScene(next->boundingRect())==area&&w->activeFocusItem()==next,clip+" keeps the primary action fixed and focused");
+            picture(clip+"-peak");
+            sample(.86);
+            auto sparkle=item("awardSparkle");
+            expect(sparkle&&sparkle->opacity()>.4&&rest.contains(sparkle->mapToScene(sparkle->boundingRect().center())),
+                   clip+" catches the light on the award");
+            picture(clip+"-shine");
+            expect(sample(1)==rest&&!item("awardMotion"),clip+" releases the effects at rest");
+        };
         // Read the result after compositing. A coloured outline alone must
         // never count as a filled star, even at smaller UI scales.
         auto awardColours=[&](const QString& name,bool night=false,bool half=false){
@@ -480,12 +510,14 @@ int runInteractions(QQuickWindow* w,Bridge* b){
         click("Проверить решение");
         expect(prop("modal")=="success"&&item("successNext")&&item("successStay"),"central success actions");
         expect(last()=="solved","completion sound");
+        expect(item("awardMotion")&&artReady("successCat"),"the award moves during the first star sweep");
         expect(waitFor([&](){return drawn("successStars")==3;}),"complete star sweep");
         expect(awardColours("successStars"),"pink and blue ink on completion");
         auto badge=item("successCat"),stars=item("successStars");
         expect(artReady("successCat")&&stars&&qFuzzyCompare(badge->scale(),1.)&&
                stars->mapRectToScene(stars->boundingRect()).bottom()<badge->mapRectToScene(badge->boundingRect()).top(),
                "NetCat settles below the stars without covering them");
+        awardFrames(false);
         picture("success");
         expect(num(b->bestResult(),"stars")==3&&num(b->bestResult(),"attempts")==1,"one result");
         auto mainButton=item("successNext"),more=item("successStay");
@@ -500,6 +532,9 @@ int runInteractions(QQuickWindow* w,Bridge* b){
         expect(item("continueAfterTest")&&drawn("earnedStars")==3&&num(b->bestResult(),"stars")==3,"keep best and next action");
         click("continueAfterTest");expect(b->practiceId()==26,"go to next unfinished after edit");
         expect(b->resumeLesson(2,true)&&b->info(1)["ip"]=="192.168.1.87","preserved best solution");
+        settle(130);
+        expect(prop("modal").isEmpty()&&!item("awardMotion"),"reviewing a saved solution never replays the arrival");
+        click("Параметры редактора");click("motionToggle");click("Закрыть  ·  Esc");
         b->example(24);settle(150);expect(b->configure(2,{{"op","power"}}),"turn second PC on");
         expect(waitFor([&](){return fill()==1.5&&drawn("earnedStars")==1.5;}),"two stages use halves");
         expect(awardColours("earnedStars",false,true),"partial rating in day theme");
@@ -509,7 +544,10 @@ int runInteractions(QQuickWindow* w,Bridge* b){
         picture("partial-dark");
         QMetaObject::invokeMethod(w,"toggleTheme");settle(180);
         click("Проверить решение");expect(prop("modal")=="success","power lab passed");
+        expect(artReady("successCat")&&!item("awardMotion")&&drawn("successStars")==3&&qFuzzyCompare(item("successCat")->scale(),1.),
+               "reduced motion goes straight to the final reward");
         key(Qt::Key_Escape,"");settle(120);expect(prop("modal").isEmpty(),"Escape stays");
+        click("Параметры редактора");click("motionToggle");click("Закрыть  ·  Esc");
         b->example(1);settle(140);
         click("coachAction");click("node2");settle(200);
         expect(fill()==1&&count()==1,"cable is one third");
@@ -560,14 +598,21 @@ int runInteractions(QQuickWindow* w,Bridge* b){
             const auto original=summary->property("app");
             QVariantMap history;
             for(int id=1;id<b->library().size();++id)history[QString::number(id)]=QVariantMap{{"complete",true}};
-            auto icon=[&](){
+            auto icon=[&](bool showCat=true){
                 summary->setProperty("app",QVariantMap{{"track",w->property("track")},{"progress",history},
-                    {"nextLesson",0},{"award",w->property("award")},{"score",100}});
+                    {"nextLesson",0},{"award",w->property("award")},{"score",100},{"showCat",showCat}});
                 return artReady("successCat")?item("successCat")->property("source").toString():QString();
             };
             expect(icon()=="qrc:/art/netcat/actions/trophy.png","trophy for an entirely completed course");
             expect(waitFor([&](){return drawn("successStars")==3;}),"course star sweep complete");
+            awardFrames(true);
             picture("trophy");
+            if(auto row=item("successStars")){
+                icon(false);row->setProperty("drawn",1.5);settle(30);
+                expect(artReady("successCat")&&!item("awardMotion")&&qFuzzyCompare(item("successCat")->scale(),1.),
+                       "hiding the companion keeps the trophy still");
+                row->setProperty("drawn",3.);
+            }
             history.remove("1");
             expect(icon()=="qrc:/art/netcat/success.png","no trophy with an earlier gap even without a next lesson");
             summary->setProperty("app",original);

@@ -19,16 +19,11 @@ Column {
             y:12;size:52;value:finish.points
             animate:true;celebrate:true
         }
-        Image {
-            objectName:"successCat"
+        NetCatAward {
             anchors.horizontalCenter:parent.horizontalCenter;anchors.bottom:parent.bottom
-            width:84;height:84;fillMode:Image.PreserveAspectFit;mipmap:true
-            source:finish.courseEnd?"qrc:/art/netcat/actions/trophy.png":"qrc:/art/netcat/success.png"
-            Accessible.ignored:true
-            // Settle during the first half of the existing star sweep.
-            readonly property real reveal:Theme.motion&&finish.points>0?Math.min(1,2*stars.drawn/finish.points):1
-            scale:1-.14*(1-reveal)*(1-reveal)
-            opacity:.6+.4*reveal
+            trophy:finish.courseEnd
+            lively:finish.app.showCat
+            sweep:finish.points>0?stars.drawn/finish.points:1
         }
     }
     Column {

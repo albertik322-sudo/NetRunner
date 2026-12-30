@@ -254,7 +254,7 @@ Rectangle {
                             text:endpointFont.elidedText(deviceName,Qt.ElideMiddle,Math.max(0,width-48-endpointFont.advanceWidth(suffix)))+suffix
                             help:text!==objectName?objectName:""
                             Accessible.name:objectName
-                            onClicked:app.select(end.number,side.selectedData.kind==="wifi"?"radio":"config",side.selectedData["p"+end.modelData])
+                            onClicked:app.board.followEnd(side.selectedData,end.modelData==="b")
                             FontMetrics {id:endpointFont;font.family:Theme.family;font.pixelSize:13;font.weight:Font.Medium}
                         }
                         Txt {text:Theme.port(end.status)||"";color:Theme.status(end.status);small:true;leftPadding:10}

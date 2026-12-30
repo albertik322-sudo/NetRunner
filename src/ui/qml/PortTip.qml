@@ -22,7 +22,7 @@ Rectangle {
     readonly property bool wifi:!!socket.radio
     readonly property bool up:socket.state==="forwarding"
     readonly property color lamp:free?"#b6c8d6":up?"#64ebbe":socket.state==="down"?"#ff9486":"#ffd385"
-    readonly property string condition:!record.power?"Нет питания":free?(wifi?"Нет соединения":"Свободен"):!socket.up?"Shutdown":Theme.port(socket.state)||""
+    readonly property string condition:Theme.socketStatus(socket,record.power,line.cut)
     function pointTo(id,name,p,token){
         if(!name||!id){hide(token);return}
         let changed=device!==id||port!==name||owner!==token
@@ -35,9 +35,14 @@ Rectangle {
     }
     function why(){
         if(!record.power)return "Включите питание в разделе «Корпус»."
+        if(socket.fault)return "Порт заблокирован защитой. Откройте настройки порта и проверьте причину."
         if(line.cut)return "Линия отключена вручную. Выберите кабель и нажмите «Восстановить линию»."
         if(!socket.up)return "Порт выключен в настройках. Включите его или выполните no shutdown."
         if(wifi)return socket.used?"Радиосоединение. Уровень сигнала и преграды видны на карте Wi-Fi.":"Откройте настройки Wi-Fi, выберите сеть и проверьте покрытие."
+        if(graph.probing){
+            const ip6=record.ipv6?sim.ipv6Info(device).ports?.find(p=>p.port===port)?.address:""
+            return [socket.ip,ip6].filter(Boolean).join("   ·   ")||"На этом порту нет IP-адреса."
+        }
         if(free)return "Кабеля нет. Этот порт можно выбрать для подключения."
         if(!up)return ({"pending":"Порт ждёт партнёра EtherChannel. Проверьте режимы агрегации.",
             "blocking":"STP заблокировал резервный путь, чтобы исключить петлю.",
@@ -50,7 +55,7 @@ Rectangle {
         return (socket.ip||record.ip)?"IPv4   "+(socket.ip||record.ip)+"/"+(socket.prefix||record.prefix):"Кабель занят. Линия готова к передаче."
     }
     Timer {id:delay;interval:175;onTriggered:tip.open=!!tip.port}
-    visible:open&&!!socket.name&&!graph.app.modal&&graph.visible&&(graph.app.tool==="select"||graph.cabling)
+    visible:open&&!!socket.name&&!graph.app.modal&&!graph.app.quickActions.visible&&graph.visible&&(graph.app.tool==="select"||graph.cabling||graph.probing)
     z:35;objectName:"portTip"
     color:"#ed122431";radius:6;border.color:"#80577289"
     width:Math.min(295,graph.width-24);height:body.implicitHeight+24
@@ -72,13 +77,17 @@ Rectangle {
         }
         RowLayout {
             width:parent.width
-            Rectangle {width:8;height:8;radius:4;color:tip.lamp}
+            Rectangle {implicitWidth:8;implicitHeight:8;radius:4;color:tip.lamp}
             Txt {text:tip.condition;small:true;strong:true;color:tip.lamp;Layout.fillWidth:true;elide:Text.ElideRight}
             Txt {text:(tip.line.speed||tip.socket.speed||0)+" Мбит/с";small:true;color:"#dce8f3"}
         }
         Para {text:tip.why();color:"#ebf3fa";font.pixelSize:13}
         Txt {visible:!tip.free;text:"RX  "+(tip.socket.rx||0)+"     TX  "+(tip.socket.tx||0)+"   кадров";small:true;mono:true;color:"#bcd1df"}
-        Txt {text:graph.cabling?"Выберите свободный порт":"Щелчок открывает настройки";small:true;color:"#a9c5d6"}
+        Txt {
+            text:graph.probing?(graph.app.sourceId?"ЛКМ · Получатель Ping":"ЛКМ · Отправитель Ping"):
+                graph.cabling?"Выберите свободный порт":"ЛКМ · Настройки     ПКМ · Действия"
+            small:true;color:"#a9c5d6"
+        }
     }
 }
 

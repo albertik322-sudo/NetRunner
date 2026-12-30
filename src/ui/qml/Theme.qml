@@ -76,6 +76,16 @@ QtObject {
         return dark ? "#adc7da" : "#365875"
     }
     function status(s) {return s==="forwarding" ? green : s==="down" || s==="disabled" ? red : amber}
+    // A vacant socket can still be administratively down. Keep the two
+    // conditions distinct in the tooltip, the menu and the port overview.
+    function socketStatus(jack,power,cut=false){
+        if(!power)return "Нет питания"
+        if(jack.fault)return "Блокировка защиты"
+        if(cut)return "Линия отключена"
+        if((jack.admin??jack.up)===false)return "Порт выключен"
+        if(!jack.used)return jack.radio?"Нет соединения":"Свободен"
+        return port(jack.state)||"Порт занят"
+    }
     function port(s) {return ({"pending":"Ожидание канала","joining":"Подключение Wi-Fi","forwarding":"В работе","down":"Нет связи","disabled":"Отключён","blocking":"Блокировка STP","learning":"Обучение STP","listening":"Ожидание STP"})[s] || s}
     function protocol(p){return p==="EAPOL"?device("ap"):p==="ARP" ? amber : p==="ICMP" ? device("pc") : p==="STP" || p==="RSTP" ? sub : p==="TCP" ? accent : green}
 }

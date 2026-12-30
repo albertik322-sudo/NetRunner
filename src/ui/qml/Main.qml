@@ -70,6 +70,7 @@ ApplicationWindow {
     function openDictionary(term=""){knowledge.present(term)}
     function showKnowledge(){
         if(fileSave.visible||fileOpen.visible||report.visible)return
+        if(contextActions.visible)contextActions.close()
         if(modal==="updates"&&["checking","downloading","installing"].includes(updater.state))return
         let key=termHelp.owner?lexicon.entries[termHelp.owner.termIndex]?.key:""
         knowledge.present("",key||"")
@@ -92,6 +93,8 @@ ApplicationWindow {
     }
     function tools(){finder.start()}
     ActionFinder {id:finder;app:win}
+    readonly property alias quickActions:contextActions
+    QuickActions {id:contextActions;app:win;network:networkEvents.target}
     property int paletteMode:-1
     readonly property bool rail:paletteMode<0?viewWidth<1210:paletteMode===1
     function showPalette(expand){paletteMode=expand?0:1}
@@ -298,7 +301,7 @@ ApplicationWindow {
     }
     // Wait until the activity that hid the offer has actually finished. A change
     // of focus, mouse grab, active tool or popup can happen without freeKeys changing.
-    readonly property bool canOfferUpdate: !report.visible&&!knowledge.visible&&!finder.visible&&!fileOpen.visible&&!fileSave.visible&&
+    readonly property bool canOfferUpdate: !report.visible&&!knowledge.visible&&!finder.visible&&!contextActions.visible&&!fileOpen.visible&&!fileSave.visible&&
         !top.menuOpen&&!workPoint.active&&!moving&&!dragKind&&
         (modal==="welcome"||(!modal&&!editing&&tool==="select"))
     function offerUpdate(){
@@ -336,7 +339,7 @@ ApplicationWindow {
     property var pendingNote: ({})
     property string leftTab: "devices"
     property bool editing: activeFocusItem && (activeFocusItem instanceof TextInput || activeFocusItem instanceof TextEdit)
-    property bool freeKeys:!report.visible&&!knowledge.visible&&!finder.visible&&!modal&&!fileOpen.visible&&!fileSave.visible&&!top.menuOpen&&!timeline.optionsOpen
+    property bool freeKeys:!report.visible&&!knowledge.visible&&!finder.visible&&!contextActions.visible&&!modal&&!fileOpen.visible&&!fileSave.visible&&!top.menuOpen&&!timeline.optionsOpen
     property bool canEdit: !editing && freeKeys && !stage.relief
     property var info: {let rev=revision; return sim.info(selected)}
     property alias board: stage
@@ -584,12 +587,14 @@ ApplicationWindow {
     function clearPick(){study.pointer={};desiredAcl="";protocolPage="";widePanel=false;selection=[];selected=0;desiredPort="";pane=sim.lesson.goal?"lab":"guide"}
     function cancelTool(){if(pane==="meter")clearPick();tool="select";sourceId=0;dragKind="";moving=false}
     function changeTool(k){cancelTool();tool=k;stage.forceActiveFocus();if(k!=="select"&&k!=="hand")clearPick()}
+    signal terminalRequested()
     function select(id,tab="config",port=""){
         if(!id){clearPick();return}
         if(tab!=="protocols")protocolPage=""
         selected=id;selection=[id];desiredPort=port;section=sim.info(id).type==="ap"&&(tab==="config"||tab==="cli")?"radio":tab
         pane=sim.info(id).type?"device":sim.info(id).pa?"wire":sim.info(id).material?"wall":"note"
         collapsed=false;revision++
+        if(section==="cli")terminalRequested()
     }
     function selectMany(ids){
         if(ids.length===1){select(ids[0]);return}
@@ -729,6 +734,7 @@ ApplicationWindow {
     function quit(){allowClose=true;sim.discardRecovery();win.close()}
     onClosing: function(event){if(!allowClose&&report.visible){event.accepted=false;report.requestClose();return}if(!allowClose&&persistentSettings&&!sim.safeToLeave()){event.accepted=false;action=()=>quit();openModal("confirm")}else if(persistentSettings)sim.discardRecovery()}
     Connections {
+        id:networkEvents
         target: sim
         function onChanged(){
             win.revision++
@@ -803,7 +809,7 @@ ApplicationWindow {
     Shortcut {sequence:"Ctrl+A";enabled:win.canEdit;onActivated:win.selectMany(sim.devices.concat(sim.notes,sim.walls).map(x=>x.id))}
     Shortcut {sequence:"Ctrl+K";enabled:win.freeKeys;onActivated:win.tools()}
     Shortcut {sequence:"Ctrl+0";enabled:win.canEdit;onActivated:stage.fit()}
-    Shortcut {sequence:"F11";enabled:!report.visible&&!fileOpen.visible&&!fileSave.visible;onActivated:win.toggleFullscreen()}
+    Shortcut {sequence:"F11";enabled:!report.visible&&!fileOpen.visible&&!fileSave.visible&&!contextActions.visible;onActivated:win.toggleFullscreen()}
     Shortcut {sequence:"F8";enabled:win.freeKeys;onActivated:win.singleStep()}
     Shortcut {sequence:"Escape";enabled:win.freeKeys&&!(win.section==="cli"&&win.pane==="device");onActivated:{
         if(stage.relief)stage.relief=false
@@ -815,6 +821,16 @@ ApplicationWindow {
     Shortcut {sequence:"Ctrl+F";enabled:win.canEdit&&!(win.section==="cli"&&win.pane==="device");onActivated:win.findDevice()}
     Shortcut {sequence:"P";enabled:win.canEdit;onActivated:win.startProbeTool()}
     Shortcut {sequence:"C";enabled:win.canEdit;onActivated:win.changeTool("cable")}
+    Shortcut {
+        sequences:["Shift+F10","Menu"]
+        enabled:win.canEdit&&stage.canInspect&&!stage.activeFocus;autoRepeat:false
+        onActivated:stage.inspect(false)
+    }
+    Shortcut {
+        sequence:"Space";autoRepeat:false
+        enabled:win.canEdit&&stage.canInspect&&!stage.activeFocus&&!(win.activeFocusItem instanceof Control)
+        onActivated:stage.inspect(true)
+    }
     Item {
         id:workspace;objectName:"workspace"
         Item {
@@ -879,7 +895,7 @@ ApplicationWindow {
                 Txt {small:true;muted:true;text:"Кадров: "+sim.count}
                 Glyph {symbol:"clock";size:16;ink:Theme.sub}
                 Txt {Layout.leftMargin:-10;text:sim.seconds.toFixed(2)+" с";small:true;mono:true;Layout.minimumWidth:76}
-                Rectangle {width:8;height:8;radius:4;color:clockState.color}
+                Rectangle {implicitWidth:8;implicitHeight:8;radius:4;color:clockState.color}
                 Txt {
                     id:clockState
                     Layout.leftMargin:-10;small:true;strong:true
@@ -909,7 +925,7 @@ ApplicationWindow {
         readonly property bool onBoard:!win.modal&&!knowledge.visible&&!report.visible&&stage.width>340&&stage.height>200
         // The overlay and the workspace already share the same logical coordinates.
         readonly property real room:onBoard?stage.width:parent.width
-        visible:win.toast!=="";color:win.isError?"#902c22":Theme.navy;radius:6
+        visible:win.toast!==""&&!contextActions.visible;color:win.isError?"#902c22":Theme.navy;radius:6
         x:Math.round((onBoard?stage.x:0)+(room-width)/2)
         y:Math.round(Math.max(onBoard?stage.y+8:8,(onBoard?stage.y+stage.height-64:parent.height-44)-height))
         width:Math.max(90,Math.min(620,room-24,toastLabel.implicitWidth+78));height:Math.max(46,toastLabel.height+24)

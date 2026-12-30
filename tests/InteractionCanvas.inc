@@ -245,6 +245,7 @@ if(QCoreApplication::arguments().contains("--canvas-check")){
         settle(90);
     };
     auto close=[](QPointF a,QPointF b){return QLineF(a,b).length()<1.6;};
+#include "InteractionQuick.inc"
     // Two off-grid neighbours make a real snap distinguishable from ordinary grid rounding.
     b->example(-1);settle();
     b->add("pc",-163,-52);b->add("pc",163,-52);b->add("server",0,72);

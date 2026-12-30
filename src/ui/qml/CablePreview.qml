@@ -6,6 +6,7 @@ import QtQuick
 Item {
     id:lens
     required property var graph
+    required property ReelCable reel
     anchors.fill:parent
     readonly property var app:graph.app
     readonly property bool moving:Object.keys(graph.offsets).length>0
@@ -29,32 +30,54 @@ Item {
                 top:y+Math.min(dy*start,dy*end),bottom:y+Math.max(dy*start,dy*end),
                 outsideA:start>0,outsideB:end<1}
     }
+    // Reserve only the active lead, its drum and endpoints on every mouse
+    // move. Avoid scanning every device and caption while stretching a cable.
+    function previewBands(left,right){
+        const blocked=[]
+        function avoid(x,y,r){
+            if(left<x+r&&right>x-r)blocked.push({top:y-r,bottom:y+r})
+        }
+        avoid(reel.hubX,reel.hubY,29)
+        avoid(reel.sx,reel.sy,46*reel.unit)
+        avoid(reel.ex,reel.ey,reel.docked?Math.max(28,48*reel.unit):28)
+        // The quadratic's x is linear. Bound its y over just this column,
+        // with the maximum sag as padding on the lower side.
+        const x=reel.takeX,dx=reel.ex-x
+        if(Math.min(x,reel.ex)<right+9&&Math.max(x,reel.ex)>left-9){
+            const y=reel.takeY,dy=reel.ey-y
+            const at=px=>y+dy*Math.max(0,Math.min(1,(px-x)/dx))
+            const a=dx?at(left-9):y,b=dx?at(right+9):reel.ey
+            blocked.push({top:Math.min(a,b)-10,bottom:Math.max(a,b)+reel.sag+10})
+        }
+        return blocked
+    }
     function rulerPosition(row,w,h){
         const upper=graph.topInset,lower=height-graph.padBottom-h
         const clampX=x=>Math.round(Math.max(6,Math.min(width-w-6,x)))
         const clampY=y=>Math.round(Math.max(upper,Math.min(lower,y)))
         const x=row.x||0,y=row.y||0
         let best=Qt.point(clampX(x-w/2),clampY(y-h-10))
-        if(!row.wire)return best
+        const preview=row.preview&&reel
+        if(!row.wire&&!preview)return best
 
         // Keep the entire path of a packet clear. No binding to the frame
         // position or the mouse is needed when a packet crosses the ruler.
-        const active=graph.byWire[graph.active.wire]
+        const active=preview?null:graph.byWire[graph.active.wire]
         const scale=graph.zoom*graph.deviceScale
-        const margin=Math.max(active?.id===row.id?48:16,14+2*Math.abs(graph.wireSpacing[row.id]||0)*scale)
+        const margin=preview?16:Math.max(active?.id===row.id?48:16,14+2*Math.abs(graph.wireSpacing[row.id]||0)*scale)
         // A second pair of side positions can clear a device or a crossing
         // caption (152 plan units wide) when there is no vertical gap.
-        const flank=Math.max(margin+2,82*scale)
+        const flank=preview?Math.max(32,54*scale):Math.max(margin+2,82*scale)
         let cost=Infinity
         for(const candidate of [x-w/2,x+margin+2,x-w-margin-2,x+flank,x-w-flank]){
             const left=clampX(candidate),right=left+w
             if(Math.abs(left+w/2-x)>=cost)continue
-            const blocked=graph.titleBands(left,right,true)
+            const blocked=preview?previewBands(left,right):graph.titleBands(left,right,true)
             const reserve=(wire,pad,traffic)=>{
                 const part=segment(wire,left-pad,right+pad)
                 if(part)blocked.push({top:part.top-(traffic?Math.max(48,pad):pad),bottom:part.bottom+pad})
             }
-            reserve(row.wire,margin,active?.id===row.id)
+            if(row.wire)reserve(row.wire,margin,active?.id===row.id)
             if(active&&active.id!==row.id)reserve(active,42,true)
             blocked.sort((a,b)=>a.top-b.top)
             let above=clampY(y-h/2),below=above
@@ -72,24 +95,31 @@ Item {
         }
         return best
     }
+    function distanceTime(metres,ns){return Theme.distanceLabel(metres)+"   ·   "+Theme.nsLabel(ns)}
     readonly property var readings:{
         if(!visible||graph.sparse)return []
-        const zoom=graph.zoom,panX=graph.panX,panY=graph.panY,inspect=!moving&&!drawing
+        if(drawing){
+            if(!reel||!reel.metres)return []
+            const metres=reel.metres
+            return [{id:0,preview:true,x:reel.bendX,y:reel.bendY-reel.sag,
+                     text:distanceTime(metres,Math.round(metres*5)),over:metres>100}]
+        }
+        const zoom=graph.zoom,panX=graph.panX,panY=graph.panY,inspect=!moving
         let rows=[]
         function add(wire,source,peer){
             const part=inspect?segment(wire,0,width):null
             if(inspect&&!part)return
             const x=part?part.x:panX+(source.x+peer.x)*.5*zoom
             let y=part?part.y:panY+(source.y+peer.y)*.5*zoom
-            if(!inspect&&(x<0||x>width||y<0||y>height))return
-            if(!inspect&&Math.abs(source.x-peer.x)*zoom<235&&Math.abs(source.y-peer.y)*zoom<240)
+            if(moving&&(x<0||x>width||y<0||y>height))return
+            if(moving&&Math.abs(source.x-peer.x)*zoom<235&&Math.abs(source.y-peer.y)*zoom<240)
                 y=Math.min(source.y,peer.y)*zoom+panY-44
             if(rows.some(r=>Math.abs(r.x-x)<195&&Math.abs(r.y-y)<54))return
             const metres=wire.fixed?wire.length:Theme.planMetres(source,peer)
             if(!isFinite(metres))return
             const ns=Math.round(metres*5)+(wire.transitNs||0)
             let delta=ns-wire.propagationNs
-            let label=Theme.distanceLabel(metres)+"   ·   "+Theme.nsLabel(ns)
+            let label=distanceTime(metres,ns)
             const vertical=Math.abs(source.x-peer.x)<Math.abs(source.y-peer.y)
             const forward=vertical?source.y<=peer.y:source.x<=peer.x
             let carrier=""
@@ -114,8 +144,7 @@ Item {
             }
             rows.push(row)
         }
-        if(drawing)add({},graph.pos(app.sourceId),Qt.point(graph.worldX(graph.pointer.x),graph.worldY(graph.pointer.y)))
-        else if(moving){
+        if(moving){
             // Read the same coordinates as graph.pos without allocating two
             // points for every neighbour of a moving switch.
             const offsets=graph.offsets,nodes=graph.nodes

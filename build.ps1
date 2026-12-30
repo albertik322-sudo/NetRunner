@@ -9,7 +9,7 @@ param(
     [switch]$NoTests,
     [switch]$SamsungUi,
     [switch]$FullUi,
-    [ValidateRange(1,3)][int]$UiJobs = 3
+    [ValidateRange(1,5)][int]$UiJobs = 3
 )
 $ErrorActionPreference = 'Stop'
 if (($NoTests -or $CoreOnly) -and ($SamsungUi -or $FullUi)) {

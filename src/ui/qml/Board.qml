@@ -203,7 +203,7 @@ Rectangle {
     onDisplayRadioChanged:if(!displayRadio)pulseActive=false
     Connections {
         target:board.app
-        function onToolChanged(){board.relief=false}
+        function onToolChanged(){board.relief=false;board.returnPoint=null}
         function onMovingChanged(){if(board.app.moving)board.relief=false}
     }
     property bool showZone:true
@@ -325,9 +325,10 @@ Rectangle {
             if(board.meterTool)Qt.callLater(board.readSignal)
         }
         function onReset(){
+            board.returnPoint=null
             board.abortDeviceDrag()
             companion.resetPosition()
-            board.hoveredCable=0;tooltip.hide("");guides.dragResult=null
+            board.hoveredCable=0;board.hoverTarget=null;tooltip.hide("");guides.dragResult=null
             if(board.planMode)board.togglePlan()
             board.relief=false;board.showDistances=false;board.clearTuning()
             board.airPage=false;board.initialRadio=({})
@@ -337,7 +338,10 @@ Rectangle {
     }
     Connections {
         target:board.app
-        function onSelectedChanged(){if(board.app.selected)board.suppressCoverage=false}
+        function onSelectedChanged(){
+            board.returnPoint=null
+            if(board.app.selected)board.suppressCoverage=false
+        }
     }
 
     property var offsets:({})
@@ -345,6 +349,12 @@ Rectangle {
     // Handle a modifier change even when the pointer stays perfectly still.
     Keys.onPressed:function(event){
         if(event.key===Qt.Key_Alt&&deviceDrag){deviceDrag.preview(deviceDrag.last,Qt.AltModifier);event.accepted=true}
+        if(!canInspect||!app.canEdit)return
+        const space=event.key===Qt.Key_Space&&event.modifiers===Qt.NoModifier
+        if(space||event.key===Qt.Key_Menu||(event.key===Qt.Key_F10&&event.modifiers===Qt.ShiftModifier)){
+            event.accepted=true
+            if(!event.isAutoRepeat)inspect(space)
+        }
     }
     Keys.onReleased:function(event){
         if(event.key===Qt.Key_Alt&&deviceDrag){deviceDrag.preview(deviceDrag.last,0);event.accepted=true}
@@ -356,11 +366,39 @@ Rectangle {
         return true
     }
     property int hoveredCable:0
+    // Keep a reference to the real hit area, including the end of a shared
+    // wireless link. Do not copy every mouse move into the application state.
+    property var hoverTarget:null
+    readonly property int cableTarget:cabling&&hoverTarget?.isDevice?hoverTarget.targetId:0
+    readonly property string cableTargetPort:cableTarget?hoverTarget.portName:""
+    readonly property bool canInspect:app.tool==="select"&&!app.testing&&!app.moving&&!deviceDrag&&
+        !area.pressed&&!hoverTarget?.pressed&&!!(hoverTarget||(sparse&&hover.hovered)||nodes[app.selected]||byWire[app.selected])
+    function inspect(preview){
+        const hit=hoverTarget
+        // The menu key acts on the selection. Space previews whatever is
+        // under the pointer, falling back to the selection in empty space.
+        if(hit&&(preview||!app.selected)){
+            app.quickActions.present(hit,hit.mouseX,hit.mouseY,hit.targetId,hit.portName||"",hit.linkId||0,preview)
+            return
+        }
+        // In the overview there is no delegate for each device. Resolve the
+        // closest marker once on invocation, never on every pointer movement.
+        if(sparse&&hover.hovered&&(preview||!app.selected)){
+            const p=hover.point.position,marker=overviewLayer.nearest(p.x,p.y)
+            if(marker){app.quickActions.present(board,p.x,p.y,marker.id,"",0,preview);return}
+        }
+        const id=app.selected,wire=byWire[id]
+        if(!nodes[id]&&!wire)return
+        const a=pos(wire?wire.a:id),b=wire?pos(wire.b):a
+        app.quickActions.present(board,Math.max(0,Math.min(width,panX+(a.x+b.x)*zoom/2)),
+            Math.max(0,Math.min(height,panY+(a.y+b.y)*zoom/2)),id,"",0,preview)
+    }
+    function dismissTip(){tooltip.hide("")}
     // Trace only one path. A jack under the pointer takes precedence over
     // the cable selected in the inspector, including on parallel links.
     readonly property int inspectedWire:{
         if(app.testing||app.tool!=="select"||relief||Object.keys(offsets).length)return 0
-        const id=tooltip.open?tooltip.line.id:hoveredCable||(app.pane==="wire"?app.selected:0)
+        const id=app.quickActions.visible?app.quickActions.highlightedWire:tooltip.open?tooltip.line.id:hoveredCable||(app.pane==="wire"?app.selected:0)
         const line=byWire[id]
         return line&&line.kind!=="wifi"?line.id:0
     }
@@ -587,6 +625,50 @@ Rectangle {
         fitted=true
     }
     function centerDevice(d){fitted=false;zoom=Math.max(zoom,1);panX=width/2-d.x*zoom;panY=height/2-d.y*zoom}
+    function endpointVisible(id){
+        const p=pos(id),x=panX+p.x*zoom,y=panY+p.y*zoom
+        return x>=60&&x<=width-60&&y>=topInset+36&&y<=height-padBottom-56&&!overview
+    }
+    function revealEndpoint(id){
+        if(app.selected!==id||!nodes[id]||endpointVisible(id))return
+        const p=pos(id)
+        fitted=false
+        if(overview)zoom=1
+        panX=width/2-p.x*zoom;panY=height/2-p.y*zoom
+    }
+    // Keep one return point only when following a cable moved the viewport.
+    // Store its world centre so opening the inspector cannot skew the return.
+    property var returnPoint:null
+    function followEnd(wire,far){
+        const next=far?wire.b:wire.a,origin=far?wire.a:wire.b
+        const tab=wire.kind==="wifi"?"radio":"config"
+        const spot={id:origin,port:far?wire.pa:wire.pb,tab:tab,remote:next,wire:wire.id,
+            x:worldX(width/2),y:worldY(height/2),zoom:zoom}
+        const farAway=!endpointVisible(next)
+        app.select(next,tab,far?wire.pb:wire.pa)
+        Qt.callLater(()=>{
+            if(board.app.selected!==next||!board.nodes[next]||!board.byWire[spot.wire])return
+            if(!farAway&&board.endpointVisible(next))return
+            board.revealEndpoint(next)
+            board.returnPoint=spot
+            returnTimer.restart()
+        })
+    }
+    function goBack(){
+        const p=returnPoint
+        if(!p||!nodes[p.id])return
+        returnPoint=null
+        app.select(p.id,p.tab,p.port)
+        fitted=false;zoom=Math.min(maxZoom,p.zoom)
+        panX=width/2-p.x*zoom;panY=height/2-p.y*zoom
+        revealEndpoint(p.id)
+        forceActiveFocus()
+    }
+    function toggleCoverage(){
+        if(meterTool||wallTool)app.cancelTool()
+        if(displayRadio){showCoverage=false;suppressCoverage=true}
+        else {suppressCoverage=false;showCoverage=true;fit()}
+    }
     function scaleAt(factor,x,y){
         let wx=worldX(x),wy=worldY(y)
         zoom=Math.max(.012,Math.min(maxZoom,zoom*factor))
@@ -730,8 +812,17 @@ Rectangle {
                 if(!app.collapsed&&app.selected){
                     const item=nodes[app.selected]||sim.notes.find(n=>n.id===app.selected)||sim.walls.find(n=>n.id===app.selected)
                     const wire=byWire[app.selected]
-                    const x=item?(item.x+(item.x2??item.x))/2:wire?(pos(wire.a).x+pos(wire.b).x)/2:NaN
-                    if(isFinite(x))panX=Math.min(panX,width-72-x*zoom)
+                    if(wire){
+                        // Keep both devices in frame after latching the cable.
+                        // A deliberately zoomed-in span stays at the same scale.
+                        const a=pos(wire.a).x*zoom,b=pos(wire.b).x*zoom
+                        const left=Math.min(a,b),right=Math.max(a,b)
+                        const margin=Math.max(72,58*zoom)
+                        if(right-left+2*margin<=width&&left+panX>=0&&right+panX<=previousWidth)
+                            panX=Math.max(margin-left,Math.min(panX,width-margin-right))
+                        else if(left+panX>width-margin&&left+panX<previousWidth)
+                            panX=width-margin-left
+                    }else if(item)panX=Math.min(panX,width-72-(item.x+(item.x2??item.x))*.5*zoom)
                 }
             }else panX+=(width-previousWidth)/2
         }
@@ -780,10 +871,14 @@ Rectangle {
                     board.hint||board.wallTool||board.meterTool?Qt.CrossCursor:Qt.ArrowCursor
         onPressed:function(e){
             if(gestureButton!==Qt.NoButton)return
-            board.forceActiveFocus()
             down=last=Qt.point(e.x,e.y)
             gestureButton=e.button
-            if(e.button===Qt.RightButton){app.cancelTool();return}
+            if(e.button===Qt.RightButton){
+                if(board.app.tool==="select")gesture="context"
+                else app.cancelTool()
+                return
+            }
+            board.forceActiveFocus()
             if(app.tool==="select"){
                 const left=e.button===Qt.LeftButton
                 const frame=left&&(e.modifiers&(Qt.ShiftModifier|Qt.ControlModifier))
@@ -809,8 +904,12 @@ Rectangle {
         onReleased:function(e){
             if(e.button!==gestureButton)return
             updateGesture(e.x,e.y)
-            const wasBox=boxing,wasPan=panning
+            const wasBox=boxing,wasPan=panning,context=gesture==="context"
             gesture="";gestureButton=Qt.NoButton
+            if(context&&Math.hypot(e.x-down.x,e.y-down.y)<6){
+                const marker=board.sparse?overviewLayer.nearest(e.x,e.y):null
+                board.app.quickActions.present(area,e.x,e.y,marker?.id||0)
+            }
             if(wasPan||(!wasBox&&e.button!==Qt.LeftButton))return
             let x=board.worldX(e.x),y=board.worldY(e.y)
             if(board.wallTool){
@@ -1015,9 +1114,17 @@ Rectangle {
                         objectName:"wire"+wire.modelData.id
                         id:wireMouse;anchors.fill:parent;hoverEnabled:true;cursorShape:Qt.PointingHandCursor
                         enabled:app.tool==="select"
-                        onEntered:if(!wire.wireless)board.hoveredCable=wire.modelData.id
-                        onExited:if(board.hoveredCable===wire.modelData.id)board.hoveredCable=0
-                        onClicked:app.select(wire.modelData.id)
+                        readonly property int targetId:wire.objectKey
+                        acceptedButtons:Qt.LeftButton|Qt.RightButton
+                        onEntered:{board.hoverTarget=wireMouse;if(!wire.wireless)board.hoveredCable=targetId}
+                        onExited:{
+                            if(board.hoverTarget===wireMouse)board.hoverTarget=null
+                            if(board.hoveredCable===targetId)board.hoveredCable=0
+                        }
+                        onClicked:function(e){
+                            if(e.button===Qt.RightButton)board.app.quickActions.present(wireMouse,e.x,e.y,targetId)
+                            else app.select(targetId)
+                        }
                     }
                     Repeater {
                         id:ends
@@ -1045,10 +1152,18 @@ Rectangle {
                                 anchors.fill:parent;anchors.margins:-4
                                 enabled:app.tool==="select"||board.cabling
                                 hoverEnabled:true;cursorShape:Qt.PointingHandCursor
-                                onEntered:tooltip.pointTo(led.device,led.port,mapToItem(board,mouseX,mouseY),led.token)
-                                onExited:tooltip.hide(led.token)
+                                readonly property int targetId:led.device
+                                readonly property string portName:led.port
+                                readonly property int linkId:wire.objectKey
+                                acceptedButtons:board.cabling?Qt.LeftButton:Qt.LeftButton|Qt.RightButton
+                                onEntered:{
+                                    board.hoverTarget=lampHit
+                                    tooltip.pointTo(led.device,led.port,mapToItem(board,mouseX,mouseY),led.token)
+                                }
+                                onExited:{if(board.hoverTarget===lampHit)board.hoverTarget=null;tooltip.hide(led.token)}
                                 onPressed:tooltip.hide(led.token)
-                                onClicked:{
+                                onClicked:function(e){
+                                    if(e.button===Qt.RightButton){board.app.quickActions.present(lampHit,e.x,e.y,targetId,portName,linkId);return}
                                     if(board.cabling){app.message("Этот порт уже занят. Выберите свободный.",true);return}
                                     let p=sim.info(led.device).ports?.find(p=>p.name===led.port)
                                     uiAudio.play("select");app.select(led.device,p?.radio?"radio":"config",led.port)
@@ -1068,13 +1183,13 @@ Rectangle {
                 }
             }
         }
-        Rectangle{
-            visible:board.cabling&&app.sourceId>0
-            property point a:board.pos(app.sourceId)
-            property real dx:board.worldX(board.pointer.x)-a.x
-            property real dy:board.worldY(board.pointer.y)-a.y
-            x:a.x;y:a.y;height:2*board.markerScale;width:Math.sqrt(dx*dx+dy*dy)
-            transformOrigin:Item.Left;rotation:Math.atan2(dy,dx)*180/Math.PI;color:Theme.accent
+        Loader {
+            id:payOut
+            active:board.cabling&&app.sourceId>0&&!!board.nodes[app.sourceId]
+            x:-board.panX/board.zoom;y:-board.panY/board.zoom
+            scale:1/board.zoom;transformOrigin:Item.TopLeft
+            width:board.width;height:board.height
+            sourceComponent:ReelCable {graph:board}
         }
         Repeater {
             id:deviceViews
@@ -1112,9 +1227,12 @@ Rectangle {
                 }
                 Equipment {
                     id:tile;anchors.centerIn:parent
-                    graph:board;item:dev.modelData;selected:dev.selected;over:dragArea.containsMouse
+                    graph:board;item:dev.modelData;selected:dev.selected
+                    over:board.app.quickActions.visible?board.app.quickActions.subject===dev.uid:
+                        dragArea.containsMouse||board.returnPoint?.remote===dev.uid
                     passing:dev.passing;warning:dev.warned||dev.incompatible
-                    hoveredPort:dragArea.portName
+                    hoveredPort:board.app.quickActions.visible?board.app.quickActions.highlightedPort:
+                        dragArea.portName||(board.returnPoint?.remote===dev.uid?board.app.desiredPort:"")
                 }
                 Rectangle {
                     id:adjusting
@@ -1185,18 +1303,20 @@ Rectangle {
                     property var members:[]
                     property bool keepLesson:false
                     property string token:"node"+dev.uid
+                    readonly property int targetId:dev.uid
+                    readonly property bool isDevice:true
                     property string portName:""
                     function hoverPort(x,y){
                         let point=mapToItem(tile,x,y)
-                        portName=board.probing?"":tile.portAt(point.x,point.y)
+                        portName=board.probing&&!tile.multiple?"":tile.portAt(point.x,point.y)
                         tooltip.pointTo(dev.uid,portName,mapToItem(board,x,y),token)
                     }
-                    onEntered:hoverPort(mouseX,mouseY)
-                    onExited:{portName="";tooltip.hide(token)}
-                    ToolTip.visible:containsMouse&&!pressed&&!portName&&!tooltip.open;ToolTip.delay:625
+                    onEntered:{board.hoverTarget=dragArea;hoverPort(mouseX,mouseY)}
+                    onExited:{if(board.hoverTarget===dragArea)board.hoverTarget=null;portName="";tooltip.hide(token)}
+                    ToolTip.visible:containsMouse&&!pressed&&!portName&&!tooltip.open&&!app.quickActions.visible;ToolTip.delay:625
                     ToolTip.text:board.probing?(!Theme.hosts.includes(dev.modelData.type)?"Выберите конечный узел":!dev.modelData.ip&&!dev.modelData.ip6?"Настроить адрес":app.sourceId?"Получатель ICMP":"Отправитель ICMP"):dev.incompatible?"Порт занят или нужен другой кабель":Theme.labels[dev.modelData.type]+" · "+dev.modelData.name+
                         (dev.modelData.type==="ap"&&dev.modelData.ssid?"\nСеть   "+dev.modelData.ssid:"")+
-                        (dev.modelData.ip?"\nIPv4   "+dev.modelData.ip:"")+(dev.modelData.ip6?"\nIPv6   "+dev.modelData.ip6:"")+"\n"+(board.cabling?"Выбрать конец кабеля":"Двойной щелчок открывает терминал")
+                        (dev.modelData.ip?"\nIPv4   "+dev.modelData.ip:"")+(dev.modelData.ip6?"\nIPv6   "+dev.modelData.ip6:"")+"\n"+(board.cabling?"Выбрать конец кабеля":"ПКМ · Действия     Пробел · Обзор")
                     function preview(p,keys){
                         last=p
                         board.drag(members,p.x-down.x,p.y-down.y,keys,true)
@@ -1233,7 +1353,10 @@ Rectangle {
                         }
                         if(!dev.incompatible&&(!board.cabling||!app.sourceId))uiAudio.play(dev.modelData.type)
                         if(dev.incompatible){app.message("Проверьте свободные порты или смените тип кабеля.",true);return}
-                        if(portName&&!(e.modifiers&(Qt.ControlModifier|Qt.ShiftModifier))&&!board.probing){
+                        if(board.probing){
+                            hoverPort(e.x,e.y)
+                            app.clickNode(dev.uid,e.modifiers,portName)
+                        }else if(portName&&!(e.modifiers&(Qt.ControlModifier|Qt.ShiftModifier))){
                             if(board.cabling){
                                 if(board.linkIds[dev.uid+"-"+portName]){
                                     // In the first guided builds the learner is asked to click the
@@ -1253,9 +1376,33 @@ Rectangle {
                     onDoubleClicked:function(e){if(!board.cabling&&!board.probing){app.select(dev.uid,"cli");dragging=true}}
                     onCanceled:if(board.deviceDrag===dragArea)board.abortDeviceDrag()
                 }
+                MouseArea {
+                    anchors.fill:dragArea
+                    enabled:app.tool==="select"&&!app.testing
+                    acceptedButtons:Qt.RightButton
+                    onClicked:function(e){
+                        const p=mapToItem(tile,e.x,e.y)
+                        board.app.quickActions.present(this,e.x,e.y,dev.uid,tile.portAt(p.x,p.y))
+                    }
+                }
             }
         }
         MeterRay {id:meterRay;graph:board;visible:board.meterTool;z:board.planMode?3:0}
+    }
+    // The popup takes one snapshot of visible chassis and labels at opening.
+    // Moving the mouse through its rows must not move the menu underneath it.
+    function menuBounds(){
+        const boxes=[]
+        for(let i=0;i<deviceViews.count;i++){
+            const mount=deviceViews.itemAt(i) as DeviceMount
+            if(!mount?.visible)continue
+            const face=mount.equipment,caption=mount.caption
+            const r=face.mapToItem(app.surface,0,0,face.width,face.height)
+            const name=caption.visible?caption.mapToItem(app.surface,0,0,caption.width,caption.height):r
+            boxes.push({id:face.uid,left:Math.min(r.x,name.x)-9,right:Math.max(r.x+r.width,name.x+name.width)+9,
+                        top:Math.min(r.y,name.y)-9,bottom:Math.max(r.y+r.height,name.y+name.height)+9})
+        }
+        return boxes
     }
     // Return the occupied vertical intervals for this measurement only.
     // Include a group's actual wrapped title, not the whole background.
@@ -1284,7 +1431,7 @@ Rectangle {
             reserve((wireViews.itemAt(i) as WireMount)?.caption)
         return blocked
     }
-    CablePreview {graph:board;visible:!tooltip.open&&!app.testing}
+    CablePreview {graph:board;reel:payOut.item as ReelCable;visible:!tooltip.open&&!app.testing&&!app.quickActions.visible}
     RadioMonitor {objectName:"radioMonitor";graph:board}
     Rectangle {
         visible:app.testing;anchors.horizontalCenter:parent.horizontalCenter;y:12;color:Theme.paper;radius:5;border.color:Theme.edge;width:stageTitle.implicitWidth+24;height:35
@@ -1399,6 +1546,29 @@ Rectangle {
         Txt {text:"Перетащите ПК из панели слева или откройте пример.";muted:true;font.pixelSize:13}
         Btn {symbol:"graduation-cap";text:"Выбрать пример";outline:true;anchors.horizontalCenter:parent.horizontalCenter;onClicked:app.openModal("library")}
     }
+    Timer {
+        id:returnTimer;interval:7500
+        onTriggered:if(backButton.hovered||backButton.activeFocus)restart();else board.returnPoint=null
+    }
+    Rectangle {
+        id:returnNotice
+        readonly property var point:board.returnPoint
+        visible:!!point&&!!board.nodes[point.id]&&!!board.byWire[point.wire]&&!board.hint&&
+            !board.relief&&!app.quickActions.visible&&!app.modal&&!app.moving
+        anchors.horizontalCenter:parent.horizontalCenter;y:board.topInset+4
+        height:36;width:backButton.implicitWidth+8;radius:7
+        color:Theme.paper;border.color:Theme.edge
+        Btn {
+            id:backButton;objectName:"backToSocket";compact:true;anchors.centerIn:parent;symbol:"arrow-left"
+            readonly property string origin:board.nodes[returnNotice.point?.id]?.name||""
+            text:"Назад к "+backFont.elidedText(origin,Qt.ElideMiddle,Math.max(40,board.width-200))+
+                "  ·  "+(returnNotice.point?.port||"")
+            help:"Вернуться к исходному разъёму  ·  Alt+←"
+            onClicked:board.goBack()
+            FontMetrics {id:backFont;font.family:Theme.family;font.pixelSize:12;font.weight:Font.Medium}
+        }
+        Shortcut {sequence:"Alt+Left";enabled:returnNotice.visible&&board.app.canEdit;onActivated:board.goBack()}
+    }
     Rectangle {
         visible:board.hint
         y:12;anchors.horizontalCenter:parent.horizontalCenter;radius:6
@@ -1426,11 +1596,7 @@ Rectangle {
         height:38;width:wireOptions.width+8;color:Theme.paper;radius:6;border.color:Theme.edge
         Row {
             id:wireOptions;anchors.centerIn:parent;spacing:2
-            Btn {helpArt:"heatmap";visible:board.radios.length>0;symbol:"wifi-high";text:board.width>(ruler.visible?575:540)?"Покрытие":"";compact:true;active:board.displayRadio;help:"Карта Wi-Fi, преграды и измерение сигнала";onClicked:{
-                if(board.meterTool||board.wallTool)app.cancelTool()
-                if(board.displayRadio){board.showCoverage=false;board.suppressCoverage=true}
-                else {board.suppressCoverage=false;board.showCoverage=true;board.fit()}
-            }}
+            Btn {helpArt:"heatmap";visible:board.radios.length>0;symbol:"wifi-high";text:board.width>(ruler.visible?575:540)?"Покрытие":"";compact:true;active:board.displayRadio;help:"Карта Wi-Fi, преграды и измерение сигнала";onClicked:board.toggleCoverage()}
             Btn {id:portsButton;compact:true;symbol:"plugs";text:ruler.visible&&board.width<490?"":"Порты";active:board.showPorts;help:"Показать имена портов на кабелях";onClicked:board.showPorts=!board.showPorts}
         }
     }

@@ -110,6 +110,26 @@ Column {
     Loader {
         id:deviceSelector
         readonly property var owner:panel
+        // A jack on the canvas can change while this device and tab stay open.
+        // Only a different port needs a fresh form, including any fields that
+        // were filled imperatively by a lesson or a previous adapter choice.
+        property string editPort:""
+        function requestedPort(){return panel.app.desiredPort||panel.portSettings[0]?.name||""}
+        onLoaded:if(panel.page==="config")editPort=requestedPort()
+        function choosePort(name){
+            editPort=name
+            panel.app.desiredPort=name
+        }
+        Connections {
+            target:panel.app
+            function onDesiredPortChanged(){
+                if(panel.page!=="config"||!panel.uid||!deviceSelector.item||
+                   deviceSelector.editPort===deviceSelector.requestedPort())return
+                deviceSelector.active=false
+                deviceSelector.active=true
+                panel.app.revealInspector()
+            }
+        }
         width:parent.width
         sourceComponent:panel.page==="snmp"?monitor:panel.page==="ipv6"?ipv6:panel.page==="equipment"?equipment:panel.page==="tools"?tools:panel.page==="switching"?switching:panel.page==="subinterfaces"?tagged:panel.page==="protection"?protection:panel.page==="protocols"?protocols:panel.page==="radio"?radio:panel.page==="files"?files:panel.page==="cli"?terminal:panel.page==="proxy"?proxyConfig:panel.page==="web"?browser:panel.page==="physical"?physical:panel.page==="services"?services:panel.page==="table"?tables:panel.page==="routes"?routes:panel.host?computer:ports
     }
@@ -179,7 +199,7 @@ Column {
                 visible:interfaces.multiple
                 model:interfaces.list.map(p=>p.name+"    "+(p.peer||"без кабеля"))
                 currentIndex:Math.max(0,interfaces.list.findIndex(p=>p.name===app.desiredPort))
-                onActivated:{panel.app.desiredPort=interfaces.card.name||"";interfaces.display()}
+                onActivated:{deviceSelector.choosePort(interfaces.card.name||"");interfaces.display()}
             }
             RowLayout {
                 width:parent.width;visible:!interfaces.guided||!interfaces.fields.ip
@@ -296,7 +316,7 @@ Column {
                 }
                 Component.onCompleted:restorePort()
                 onModelChanged:Qt.callLater(restorePort)
-                onActivated:app.desiredPort=portPage.current.name||""
+                onActivated:deviceSelector.choosePort(portPage.current.name||"")
             }
             RowLayout {
                 width:parent.width
@@ -352,7 +372,6 @@ Column {
                         while(portPage.list.some(p=>p.name==="Loopback"+number))++number
                         if(!sim.configure(panel.uid,{op:"loopback",number:number}))return
                         app.desiredPort="Loopback"+number
-                        Qt.callLater(choose.restorePort)
                         app.message("Введите IPv4 для "+app.desiredPort+" и нажмите «Применить».")
                     }
                 }
@@ -469,7 +488,12 @@ Column {
     }
     Component {
         id:terminal
-        ConsolePane {app:panel.app;uid:panel.uid;host:panel.host;space:panel.space-(directions.visible?directions.height+12:0)}
+        ConsolePane {
+            id:terminalPane
+            app:panel.app;uid:panel.uid;host:panel.host;space:panel.space-(directions.visible?directions.height+12:0)
+            // Reusing an open console must return the caret without replacing its draft.
+            Connections {target:terminalPane.app;function onTerminalRequested(){terminalPane.closeTools()}}
+        }
     }
     Component {id:browser;WebPane {app:panel.app}}
     Component {id:proxyConfig;ProxyPane {app:panel.app}}
@@ -490,18 +514,32 @@ Column {
                 }
                 Flow {
                     id:sockets;x:12;y:nameplate.y+nameplate.height+6;width:parent.width-24;spacing:6
+                    readonly property var jacks:(panel.dataMap.ports||[]).filter(p=>!p.sub&&!p.loopback&&!p.radio&&!p.gre)
                     Repeater {
-                        model:(panel.dataMap.ports||[]).filter(p=>!p.sub&&!p.loopback&&!p.radio)
+                        // Keep the pressed MouseArea alive across live port updates.
+                        model:sockets.jacks.length
                         delegate:Rectangle {
-                            required property var modelData
+                            id:jack
+                            required property int index
+                            readonly property var inspector:panel
+                            readonly property var modelData:sockets.jacks[index]||({})
                             width:26;height:23;color:"#0c151d";border.color:"#8394a6";radius:2
                             Row {anchors.top:parent.top;anchors.topMargin:3;anchors.horizontalCenter:parent.horizontalCenter;spacing:1
                                 Repeater {model:8;Rectangle {color:"#e5bc7b";width:1.5;height:6}}
                             }
-                            Rectangle {x:4;y:15;width:7;height:4;color:panel.dataMap.power?Theme.status(modelData.state):"#46515d"}
-                            MouseArea {id:portClick;anchors.fill:parent;hoverEnabled:true;cursorShape:Qt.PointingHandCursor;onClicked:app.select(panel.uid,"config",modelData.name)}
-                            ToolTip.visible:portClick.containsMouse;ToolTip.delay:190
-                            ToolTip.text:modelData.name+" · "+(modelData.used?modelData.peer:"Свободный порт")+"\n"+(modelData.ip?modelData.ip+" / "+modelData.prefix+"    ":"")+Theme.port(modelData.state)+"\nНажмите для настройки"
+                            Rectangle {x:4;y:15;width:7;height:4;color:jack.inspector.dataMap.power?Theme.status(jack.modelData.state):"#46515d"}
+                            MouseArea {
+                                id:portClick;objectName:"casePort"+jack.inspector.uid+"-"+jack.modelData.name
+                                anchors.fill:parent;hoverEnabled:true;cursorShape:Qt.PointingHandCursor
+                                acceptedButtons:Qt.LeftButton|Qt.RightButton
+                                onClicked:e=>{
+                                    const panel=jack.inspector
+                                    if(e.button===Qt.RightButton)panel.app.quickActions.present(portClick,e.x,e.y,panel.uid,jack.modelData.name)
+                                    else panel.app.select(panel.uid,"config",jack.modelData.name)
+                                }
+                            }
+                            ToolTip.visible:portClick.containsMouse&&!jack.inspector.app.quickActions.visible;ToolTip.delay:190
+                            ToolTip.text:modelData.name+" · "+(modelData.used?modelData.peer:"Свободный порт")+"\n"+(modelData.ip?modelData.ip+" / "+modelData.prefix+"    ":"")+Theme.port(modelData.state)+"\nЛКМ · Настроить порт\nПКМ · Действия с портом"
                         }
                     }
                 }

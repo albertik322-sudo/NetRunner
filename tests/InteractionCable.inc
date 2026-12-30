@@ -13,7 +13,65 @@ if(QCoreApplication::arguments().contains("--cable-check")){
     b->add("pc",-125,0);b->add("pc",125,0);
     for(int id:{1,2})expect(b->configure(id,{{"op","host"},{"ip","192.0.2."+QString::number(id)},{"prefix",24}}),"address");
     settle(220);
-    click("Кабель");click("node1");click("node2");
+    click("Кабель");
+    expect(!item("cablePayOut"),"no reel before selecting the source");
+    click("node1");
+    {
+        const auto initial=b->snapshot();
+        const auto end=QPointF(.81*board->width(),.75*board->height());
+        const auto pull=[&](QPointF p){
+            mouse(board->mapToScene(p),QEvent::MouseMove,Qt::NoButton);
+            settle(85);
+        };
+        pull(end);
+        auto lead=item("cablePayOut"),drum=item("cableDrum"),card=item("wireMeasure0");
+        expect(lead&&drum&&item("cablePlug")&&card,"live spool, free plug and length");
+        if(lead&&drum&&card){
+            const auto corner=drum->mapRectToItem(board,drum->boundingRect());
+            expect(board->boundingRect().contains(corner)&&
+                   !card->mapRectToItem(board,card->boundingRect()).intersects(corner),
+                   "reel clears the length label");
+            const auto length=lead->property("metres").toDouble();
+            const auto angle=drum->rotation();
+            const auto zoom=board->property("zoom").toDouble();
+            const auto source=QPointF(board->property("panX").toDouble()-125*zoom,board->property("panY").toDouble());
+            expect(qAbs(length-QLineF(source,end).length()/(10*zoom))<.2,"cable reads the straight plan distance");
+            snap("cable-reel");
+            pull(end-QPointF(.15*board->width(),0));
+            expect(lead->property("metres").toDouble()<length&&qAbs(drum->rotation()-angle)>12,"winding follows the pull");
+            pull(end);
+            expect(qAbs(angle-drum->rotation())<.1,"winding reverses at the same spot");
+            const auto magnify=[&](int delta){
+                const auto p=board->mapToScene(end);
+                QWheelEvent ev(p,QPointF(w->mapToGlobal(p.toPoint())),{},QPoint(0,delta),Qt::NoButton,
+                               Qt::NoModifier,Qt::NoScrollPhase,false);
+                QCoreApplication::sendEvent(w,&ev);settle(85);
+            };
+            magnify(120);
+            expect(board->property("zoom").toDouble()>zoom&&qAbs(lead->property("metres").toDouble()-length)<.2&&
+                   qAbs(angle-drum->rotation())<8,"zoom at the free end does not unwind more cable");
+            magnify(-120);
+            pull({board->width()-2,board->height()*.68});
+            expect(item("cablePlug")&&item("wireMeasure0"),"the free end reaches the edge");
+            pull(board->mapFromScene(center("node1")));
+            expect(qFuzzyIsNull(lead->property("metres").toDouble())&&!item("cablePlug")&&!item("wireMeasure0"),
+                   "returning over the source fully rewinds the lead");
+        }
+        click("themeSwitch");settle(180);pull(end);snap("cable-reel-night");
+        click("themeSwitch");settle(180);
+        board->forceActiveFocus();
+        key(Qt::Key_Escape,"");settle(85);
+        expect(!item("cablePayOut")&&!item("wireMeasure0")&&prop("tool")=="select","escape removes live preview");
+        expect(b->links().isEmpty()&&initial==b->snapshot(),"no side effects on the document");
+    }
+    click("Кабель");click("node1");
+    mouse(center("node2")+QPointF(14,0)*workspace->scale(),QEvent::MouseMove,Qt::NoButton);settle(80);
+    auto docked=item("cablePayOut");
+    expect(docked&&qAbs(docked->property("metres").toDouble()-25)<.001&&!item("cablePlug"),
+           "hovering the second device previews the exact committed length");
+    snap("cable-reel-dock");
+    click("node2");
+    expect(!item("cablePayOut")&&!item("wireMeasure0"),"successful latch removes the preview");
     expect(item("cableLatch3-0")&&item("cableLatch3-1"),"attach both plugs to the actual new cable");
     snap("cable-latch");settle(485);
     expect(!item("cableLatch3-0")&&!item("cableLatch3-1"),"release short-lived plug artwork");
@@ -97,6 +155,15 @@ if(QCoreApplication::arguments().contains("--cable-check")){
     expect(num(qos["bands"].toList().value(1).toMap(),"frames")>100,"AF41 forwarded");
     click("lineModel");click("resetLineModel");click("applyLineModel");settle(200);
     expect(!b->info(line).contains("traffic"),"QoS reset");
+    const auto spare=b->add("pc",0,-115);settle(150);
+    click("Кабель");click("node"+QString::number(spare));
+    mouse(center("jack2-eth0"),QEvent::MouseMove,Qt::NoButton);settle(225);
+    auto busy=item("cablePayOut");
+    expect(busy&&busy->property("occupied").toBool()&&item("portTip")&&!item("wireMeasure0"),
+           "occupied socket takes precedence over the live ruler");
+    click("jack2-eth0");
+    expect(b->links().size()==1&&item("cablePayOut"),"busy port leaves the free end available");
+    board->forceActiveFocus();key(Qt::Key_Escape,"");settle(65);
     expect(b->example(-1),"restore cold probe");
     expect(b->add("pc",-125,0)==1&&b->add("pc",125,0)==2,"new pair");
     for(int id:{1,2})expect(b->configure(id,{{"op","host"},{"ip","192.0.2."+QString::number(id)},{"prefix",24}}),"address");

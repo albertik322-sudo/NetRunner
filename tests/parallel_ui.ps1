@@ -4,7 +4,7 @@
 [CmdletBinding(DefaultParameterSetName='Selected')]
 param(
     [string]$BuildDirectory = (Join-Path $PSScriptRoot '..\out\Release-tests'),
-    [ValidateRange(1,3)][int]$Jobs = 2,
+    [ValidateRange(1,5)][int]$Jobs = 2,
     [Parameter(ParameterSetName='Selected')][string[]]$Groups = @('default'),
     [Parameter(ParameterSetName='Selected')][string[]]$Sizes = @('1050x660','1500x870'),
     [Parameter(ParameterSetName='Selected')][ValidateRange(80,160)][int]$Percent = 100,
