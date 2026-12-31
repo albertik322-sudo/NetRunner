@@ -17,6 +17,8 @@ static uint32_t secondsLeft(Ns now,Ns end,uint32_t cap){
 std::string Stack::prefixError(int i,const Config& cfg)const{
     auto& pool=cfg.pdPool;
     if(i>=0&&cfg.mode==Off)return {};
+    if(cfg.dhcpTimers&&!cfg.dhcpTimers->fits(cfg.lifetime))
+        return "Проверьте сроки DHCPv6. Требуется 0 < T1 < T2 < предпочтительный срок ≤ срок действия.";
     if(!pool.enabled()&&cfg.pdName.empty()&&cfg.pdFrom.empty()&&!cfg.pdGuard)return {};
     if(i>=0&&(node.kind!=Node::Kind::Router||loopback(i)))return "Для делегирования выберите порт маршрутизатора.";
     if(pool.enabled()){
@@ -84,14 +86,14 @@ void Stack::leasePrefixes(const Dhcp& d,Dhcp& reply,Bindings& p,const Config& cf
             }
         }
         if(net.empty()){a.status=6;continue;}
-        uint32_t preferred=cfg.lifetime*4/5;
-        a.t1=preferred/2;a.t2=preferred*4/5;
+        const auto times=cfg.leaseTimers();
+        a.t1=times.t1;a.t2=times.t2;
         if(d.type==5||d.type==6||d.type==3){
             for(auto& h:query.prefixes)if(h.network.usable()&&
                 (h.network!=net||h.bits!=range.length)&&h.bits)
                 a.prefixes.push_back({h.network,h.bits,0,0});
         }
-        a.prefixes.push_back({net,range.length,preferred,cfg.lifetime});
+        a.prefixes.push_back({net,range.length,times.preferred,cfg.lifetime});
         // Advertising never changes the active next hop or extends a lease.
         if(d.type!=1||!bound)
             p.prefixes[{net,range.length}]={id,peer,src,now()+seconds(d.type==1?60:cfg.lifetime),d.type==1};
@@ -120,7 +122,10 @@ void Stack::prefixRequest(PortState& p,const Dhcp& d,Address peer,Mac src){
     }
 }
 void Stack::prefixReply(PortState& p,const Dhcp& d,Address peer){
-    if(d.type!=7||d.client.empty()||d.server.empty()||d.messageStatus)return;
+    if(d.type!=7||d.client.empty()||d.server.empty())return;
+    // NoAddrsAvail concerns addresses. A successful IA_PD in that same
+    // Reply still needs its return route and source guard on the relay.
+    if(d.messageStatus&&d.messageStatus!=2)return;
     for(auto& a:d.pd){
         auto id=pdKey(d.client,a.iaid);
         auto it=p.pendingPd.find(id);
@@ -220,27 +225,33 @@ void Stack::delegatedRequest(int i,Dhcp& d){
 void Stack::delegatedReply(int i,const Dhcp& d){
     auto& p=ports.at(i);auto& c=p.client;
     bool address=c.requestAddress&&d.ia&&d.iaid==uint32_t(i+1);
-    bool gotAddress=address&&!d.status&&!d.ip.empty()&&d.valid;
+    bool updateAddress=address&&!d.status&&!d.addressStatus&&!d.ip.empty();
+    bool gotAddress=updateAddress&&d.valid;
     const IaPd* a=nullptr;
     for(auto& ia:d.pd)if(ia.iaid==uint32_t(i+1))a=&ia;
-    if(d.messageStatus||(!a&&!address))return;
+    if(!a&&!address)return;
+    // Without Prefix Exclude, no retained or proposed WAN address may
+    // belong to the downstream block. Apply exact IAADDR withdrawals
+    // before comparing prefixes. Advertise only proposes an address.
+    if(c.operation!=1&&updateAddress){
+        applyLeaseAddress(i,d);
+        gotAddress=gotAddress&&c.ip==d.ip;
+    }
     IaPrefix prefix;
-    bool withdraw=false;
+    bool withdraw=gotAddress&&c.pd.bits&&c.pd.network.contains(d.ip,c.pd.bits);
     if(a&&!a->status)for(auto& block:a->prefixes){
         if(!block.network.usable()||block.bits<=0||block.bits>64||block.network.local())continue;
         if(!block.valid){
             if(block.network==c.pd.network&&block.bits==c.pd.bits)withdraw=true;
             continue;
         }
-        if(block.network.contains(p.cfg.ip,block.bits))continue;
+        if(block.network.contains(p.cfg.ip,block.bits)||(gotAddress&&block.network.contains(d.ip,block.bits)))continue;
         bool conflict=false;
         for(auto& u:p.addresses)if(u.origin!=Link&&block.network.contains(u.ip,block.bits))conflict=true;
         if(conflict)continue;
         if(!prefix.bits||block.preferred>prefix.preferred)prefix=block;
     }
     if(c.operation==1){
-        if(d.type!=2)return;
-        if(d.solMax)c.solMax=d.solMax;
         if(!prefix.bits&&!gotAddress){
             if(a&&a->status==6&&c.preference<0)p.note="DHCPv6-PD · у провайдера нет свободных блоков.";
             return;
@@ -255,7 +266,6 @@ void Stack::delegatedReply(int i,const Dhcp& d){
         if((pref==255||c.tries>1)&&prefix.bits){p.note.clear();start(i,3);}
         return;
     }
-    if(d.type!=7||(!c.server.empty()&&d.server!=c.server&&c.operation!=6))return;
     bool lost=(a&&a->status==3)||(address&&d.status==3);
     Ns renewAt=0,rebindAt=0;
     auto timers=[&](uint32_t t1,uint32_t t2,uint32_t preferred,uint32_t valid){
@@ -263,17 +273,8 @@ void Stack::delegatedReply(int i,const Dhcp& d){
         renewAt=soonest(renewAt,until(now(),t1?t1:std::max(1u,life/2)));
         rebindAt=soonest(rebindAt,until(now(),t2?t2:std::max(1u,uint32_t(uint64_t(life)*4/5))));
     };
-    if(gotAddress){
-        auto& list=p.addresses;
-        list.erase(std::remove_if(list.begin(),list.end(),[&](auto& u){return u.origin==Lease&&u.ip!=d.ip;}),list.end());
-        c.ip=d.ip;c.addressUntil=until(now(),d.valid);
-        add(i,d.ip,128,Lease,until(now(),d.preferred),c.addressUntil);
-        timers(d.t1,d.t2,d.preferred,d.valid);
-    }else if(address&&!d.status&&d.ip==c.ip&&!d.valid&&!d.ip.empty()){
-        auto& list=p.addresses;
-        list.erase(std::remove_if(list.begin(),list.end(),[](auto& u){return u.origin==Lease;}),list.end());
-        c.ip={};c.addressUntil=0;
-    }else if(!c.addressUntil&&!p.owns(c.ip))c.ip={};
+    if(gotAddress)timers(d.t1,d.t2,d.preferred,d.valid);
+    else if(!updateAddress&&!c.addressUntil&&!p.owns(c.ip))c.ip={};
     if(withdraw)c.pd={};
     if(prefix.bits){
         c.pd={prefix.network,prefix.bits,until(now(),prefix.preferred),until(now(),prefix.valid)};
@@ -283,6 +284,14 @@ void Stack::delegatedReply(int i,const Dhcp& d){
     if(!c.expires&&(c.pd.bits||!c.ip.empty()))c.expires=std::numeric_limits<Ns>::max();
     if(lost&&(c.operation==5||c.operation==6)){
         c.server=d.server;c.t1=c.t2=0;start(i,3);return;
+    }
+    // RFC 9915 §18.2.10.1. A partial Renew/Rebind extends only the
+    // returned IA. Keep the original XID, T2 and ordinary retry deadline.
+    if((c.operation==5||c.operation==6)&&(!a||(c.requestAddress&&!address))&&c.expires){
+        // A Rebind can change the issuer of the address before we hear
+        // about IA_PD. DAD must send Decline to this issuer (§18.2.8).
+        if(c.operation==6&&gotAddress)c.server=d.server;
+        arm(MS);return;
     }
     if(!gotAddress&&!prefix.bits){
         if(withdraw)arm(MS);

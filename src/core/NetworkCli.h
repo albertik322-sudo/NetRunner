@@ -427,6 +427,7 @@ inline std::string routerConfig(Router& r){
         if(r.bgpKeep!=30||r.bgpHold!=90)o<<" timers bgp "<<r.bgpKeep<<" "<<r.bgpHold<<"\n";
         for(auto& [addr,p]:r.bgpPeers){
             o<<" neighbor "<<addr.str()<<" remote-as "<<p.asn<<"\n";
+            if(p.noCapabilities)o<<" neighbor "<<addr.str()<<" dont-capability-negotiate\n";
             if(p.multihop)o<<" neighbor "<<addr.str()<<" ebgp-multihop "<<p.multihop<<"\n";
             if(p.gtsm)o<<" neighbor "<<addr.str()<<" ttl-security hops "<<p.gtsm<<"\n";
             if(p.skipConnected)o<<" neighbor "<<addr.str()<<" disable-connected-check\n";

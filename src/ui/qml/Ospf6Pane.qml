@@ -1,3 +1,4 @@
+pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Layouts
 
@@ -14,6 +15,11 @@ Column {
     readonly property var lines:process.lines||[]
     readonly property var ports:live.ports||[]
     readonly property var peers:process.neighbors||[]
+    readonly property var areaIds:{
+        const ids=Object.assign({},process.stubs||{})
+        for(const line of lines)if(Number(line.area)>0)ids[line.area]=true
+        return Object.keys(ids).sort((a,b)=>Number(a)-Number(b))
+    }
     readonly property var paths:(live.table||[]).filter(r=>["O","I","E1","E2"].includes(r.origin))
     readonly property string problem:!live.forward?"Пересылка IPv6 отключена":!process.process?"OSPFv3 выключен":!lines.length?"Выберите порты для обмена маршрутами":""
     spacing:10
@@ -77,7 +83,7 @@ Column {
     SectionTabs {
         names:["Соседи","Пути","Порты","LSA"];prefix:"o6Tab"
         hints:["Состояние обмена с соседями","Маршруты к сетям IPv6","Область, тип сети, стоимость и таймеры","Объявления о связях и префиксах"]
-        activeIndex:root.page===5?2:root.page
+        activeIndex:root.page===5||root.page===7?2:root.page
         onPicked:index=>root.open(index)
     }
     Para {
@@ -90,7 +96,7 @@ Column {
     }
     Loader {
         width:parent.width
-        sourceComponent:[neighbors,routes,interfaces,database,settings,portSettings,redistribute][root.page]
+        sourceComponent:[neighbors,routes,interfaces,database,settings,portSettings,redistribute,areas][root.page]
     }
     Component {
         id:neighbors
@@ -166,6 +172,12 @@ Column {
         Column {
             width:parent.width;spacing:10
             Para {visible:!root.lines.length;small:true;text:"Выберите порт между маршрутизаторами. На порту к компьютерам достаточно объявлять сеть без обмена Hello."}
+            Btn {
+                visible:root.areaIds.length>0;objectName:"o6Areas";width:parent.width
+                compact:true;text:"Тип области"
+                help:"Выберите обычную или тупиковую область. Режим действует на всех её портах."
+                onClicked:root.open(7)
+            }
             Repeater {
                 model:root.ports
                 delegate:Column {
@@ -185,7 +197,7 @@ Column {
                         }
                     }
                     Para {small:true;text:root.caption(line.modelData)}
-                    Para {small:true;visible:!!line.cfg;text:line.cfg?"Область "+line.cfg.area+"    "+line.cfg.role+"    Стоимость "+line.cfg.actualCost:""}
+                    Para {small:true;visible:!!line.cfg;text:line.cfg?"Область "+line.cfg.area+(line.cfg.stub?" · тупиковая":"")+"    "+line.cfg.role+"    Стоимость "+line.cfg.actualCost:""}
                     Para {small:true;visible:!!line.cfg?.dr;text:"DR "+(line.cfg?.dr||"—")+"    BDR "+(line.cfg?.bdr||"—")}
                     Para {small:true;visible:!!text;text:line.cfg?.note||"";color:Theme.amber}
                 }
@@ -215,6 +227,7 @@ Column {
         }
     }
     Component {id:redistribute;Ospf6Policy {pane:root}}
+    Component {id:areas;Ospf6Areas {pane:root}}
     Component {
         id:settings
         Column {

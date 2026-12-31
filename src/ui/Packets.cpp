@@ -437,7 +437,7 @@ struct Dissection {
                 summary="NOTIFICATION · "+number(p[0])+"/"+number(p[1]);
                 layer("7 · BGP",summary,p[0]==6&&p[1]==7?"Соседи открыли два соединения TCP. Этот дубль закрыт. Проверьте оставшийся сеанс в разделе BGP.":p[0]==6&&p[1]==1?"Сосед получил больше сетей, чем разрешает его лимит.":p[0]==2&&p[1]==7?"Для сеанса не хватает нужной возможности BGP. Сравните семейства маршрутов в двух сообщениях OPEN.":p[0]==2&&p[1]==2?"Номер AS в OPEN отличается от настроенного у соседа.":"Сеанс прекращён. Проверьте параметры соседей и таймеры.");
             }else{
-                bgp::Delta d;if(!bgp::parseUpdate(p,n,d,true,false,true))return;
+                bgp::Delta d;if(!bgp::inspectUpdate(p,n,d))return;
                 if(!d.announce6.empty()||!d.withdraw6.empty()){
                     bool reach=!d.announce6.empty();
                     auto& prefixes=reach?d.announce6:d.withdraw6;
@@ -470,13 +470,21 @@ struct Dissection {
                     layer("7 · BGP",summary+"\nMP_UNREACH_NLRI    AFI 1 / SAFI 128","Сосед снимает путь к указанному префиксу с этим RD. Такая же сеть у другого клиента остаётся доступной.");
                 }else if(!d.announce.empty()){
                     summary="UPDATE · "+qs(bgp::label(d.announce.front()));
-                    QString fields=summary+"\nNEXT_HOP "+ipText(d.path.next)+"\nAS_PATH "+(d.path.as.empty()?"пуст":qs(d.path.pathText()))+
-                        "\nMED "+number(d.path.med);
+                    QString fields=summary+"\nNEXT_HOP "+ipText(d.path.next);
+                    if(d.restoredAs4){
+                        fields+="\nAS_PATH "+qs(bgp::Path::sequenceText(d.wirePath))+
+                            "\nAS4_PATH "+qs(bgp::Path::sequenceText(d.path.as,d.path.as.size()-d.restoredAs4))+
+                            "\nПуть после восстановления   "+qs(d.path.pathText());
+                    }else fields+="\nAS_PATH "+(d.path.as.empty()?QString("пуст"):qs(d.path.pathText()));
+                    if(d.path.aggregator)fields+="\nAGGREGATOR "+number(d.path.aggregator->first)+"   "+ipText(d.path.aggregator->second);
+                    fields+="\nMED "+number(d.path.med);
                     if(d.hasLocalPref)fields+="\nLOCAL_PREF "+number(d.path.localPref);
                     if(!d.path.communities.empty())fields+="\nCOMMUNITY "+qs(d.path.tags());
                     if(d.path.originator.v)fields+="\nORIGINATOR_ID "+ipText(d.path.originator);
                     if(!d.path.clusters.empty())fields+="\nCLUSTER_LIST "+qs(d.path.clusterText());
-                    layer("7 · BGP",fields,d.path.originator.v?"Отражатель передал маршрут внутри AS. Идентификатор источника и цепочка кластеров позволяют остановить петлю.":"Сосед предлагает маршрут. Если своя AS уже встречается в AS_PATH, маршрут образует петлю и будет отклонён.");
+                    layer("7 · BGP",fields,d.treatAsWithdraw?"Атрибуты не прошли проверку. Путь отозван.":d.restoredAs4?
+                        "В двухбайтовом поле большой номер AS заменяют на 23456 (AS_TRANS). Атрибут AS4_PATH возвращает полные номера. Новые переходы в начале пути сохраняются.":
+                        d.path.originator.v?"Отражатель передал маршрут внутри AS. Идентификатор источника и цепочка кластеров позволяют остановить петлю.":"Сосед предлагает маршрут. Если своя AS уже встречается в AS_PATH, маршрут образует петлю и будет отклонён.");
                 }else{
                     summary=d.withdraw.empty()?"UPDATE · конец таблицы":"UPDATE · отзыв "+qs(bgp::label(d.withdraw.front()));
                     layer("7 · BGP",summary,"Отзыв снимает путь через этого соседа. При наличии запасного маршрута сеть останется доступной.");

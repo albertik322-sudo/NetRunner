@@ -2,6 +2,13 @@
 // local addresses, independent RIB and validated UPDATEs are visible.
 namespace {
 using Inventory6=std::vector<v6::Route>;
+using Hop6=std::pair<v6::Address,int>;
+std::set<Hop6> ownLinks6(const Inventory6& rib){
+    std::set<Hop6> links;
+    for(const auto& route:rib)if(route.origin=='L'&&route.network.local())
+        links.emplace(route.network,route.port);
+    return links;
+}
 const v6::Route* resolve6(const Inventory6& rib,v6::Address hop){
     const v6::Route* best=nullptr;
     for(const auto& route:rib){
@@ -18,13 +25,19 @@ int directPeer(const Router& r,const Inventory6& rib,const bgp::Endpoint& peer){
     return via&&via->gateway.empty()&&(via->origin=='C'||via->origin=='A')?via->port:-1;
 }
 Router::Bgp6Best imported6(const Router& r,const bgp::Peer& peer,bgp::Endpoint address,int peerPort,const bgp::Path6& path,
-                           const v6::Route* resolution){
+                           const v6::Route* resolution,const std::set<Hop6>& own,bool* selfLink=nullptr){
     Router::Bgp6Best item;
     if(!resolution)return item;
     const auto& via=*resolution;
     const bool internal=peer.asn==r.bgpAs;
     const bool shared=(via.origin=='C'||via.origin=='A')&&via.gateway.empty()&&peerPort==via.port;
     if(!internal&&!peer.routed()&&!shared)return item;
+    // RFC 4271 §5.1.3, RFC 2545 §3. Apply the self-next-hop check to the
+    // effective scoped gateway too, but never to an off-link optional address.
+    if(shared&&!path.local.empty()&&own.count({path.local,peerPort})){
+        if(selfLink)*selfLink=true;
+        return item;
+    }
     item.best={path.path,address,peer.session.remoteId,{},internal,int(std::min(via.metric,2147483647u))};
     item.port=via.port;item.global=path.global;
     // RFC 2545: a link-local address is meaningful only on the common
@@ -91,8 +104,8 @@ void Router::bgp6Choose(){
     }
     std::map<std::pair<bgp::Prefix6,uint32_t>,Bgp6Best> groups;
     // A link-local gateway is only unique in combination with its interface.
-    using Hop=std::pair<v6::Address,int>;
-    Multipath<bgp::Prefix6,Hop> paths;
+    const auto own=ownLinks6(rib);
+    Multipath<bgp::Prefix6,Hop6> paths;
     auto preferred=[&](const bgp::Prefix6& key,const Best& a,const Best& b){
         auto old=previous.find(key);
         auto selected=bgpCompareRouterId||old==previous.end()?nullptr:&old->second.best;
@@ -107,7 +120,7 @@ void Router::bgp6Choose(){
             if(!bgp6Permits(peer,k,true))continue;
             auto [entry,first]=resolved.emplace(raw.global,nullptr);
             if(first)entry->second=resolve6(rib,raw.global);
-            auto candidate=imported6(*this,peer,address,peerPort,raw,entry->second);
+            auto candidate=imported6(*this,peer,address,peerPort,raw,entry->second,own);
             if(candidate.port<0)continue;
             paths.remember(*this,k,peer,raw.path,candidate.best,{candidate.gateway,candidate.port});
             auto key=std::make_pair(k,neighborAs(raw.path));
@@ -123,7 +136,7 @@ void Router::bgp6Choose(){
         const auto& k=entry.first;
         const auto& item=entry.second;
         if(!item.best.from.present())continue;
-        paths.install(*this,k,item.best,{item.gateway,item.port},[&](const Hop& via){
+        paths.install(*this,k,item.best,{item.gateway,item.port},[&](const Hop6& via){
             bgp6Installed.push_back({k.network,via.first,k.bits,via.second,item.best.internal?200:20,'B',item.best.path.med});
         });
     }
@@ -145,7 +158,7 @@ void Router::bgp6Export(bgp::Endpoint address,bgp::Peer& peer,bool force){
     std::map<bgp::Prefix6,bgp::Path6> desired;
     for(const auto& [key,item]:bgp6Table){
         auto& best=item.best;
-        if(best.from==address||!bgp6Permits(peer,key,false))continue;
+        if(best.from==address||(address.native()&&item.global==address.ip6)||!bgp6Permits(peer,key,false))continue;
         bgp::Path6 path;bool reflected=false;
         if(!advertisePath(*this,best,peer,path.path,reflected))continue;
         const bool shared=best.from.present()&&item.port>=0&&item.port==peerPort&&
@@ -217,8 +230,11 @@ std::string Router::bgp6Why(bgp::Prefix6 key,bgp::Endpoint address,bool* resolve
     }
     const auto rib=bgp6Inventory?bgp6Inventory():Inventory6{};
     const auto& path=raw->second;
-    auto b=imported6(*this,p,address,directPeer(*this,rib,address),path,resolve6(rib,path.global));
+    const auto own=ownLinks6(rib);
+    bool selfLink=false;
+    auto b=imported6(*this,p,address,directPeer(*this,rib,address),path,resolve6(rib,path.global),own,&selfLink);
     if(b.port<0){
+        if(selfLink)return "В NEXT_HOP указан собственный link-local адрес этого порта.";
         if(!bgp6Inventory||rib.empty())return "Включите IPv6 и пересылку, затем задайте адрес порта.";
         if(p.asn!=bgpAs&&!p.routed())return "NEXT_HOP "+path.global.str()+" должен быть в общей сети IPv6 с соседом.";
         return "Нет независимого пути до NEXT_HOP "+path.global.str()+". Проверьте OSPFv3 или next-hop-self.";
@@ -240,7 +256,7 @@ std::string Router::bgp6Why(bgp::Prefix6 key,bgp::Endpoint address,bool* resolve
         if(addr==address||other.session.state!=bgp::Established||!other.session.ipv6)continue;
         auto it=other.session.received6.find(key);
         if(it==other.session.received6.end()||neighborAs(it->second.path)!=neighborAs(b.best.path)||!bgp6Permits(other,key,true))continue;
-        auto alt=imported6(*this,other,addr,directPeer(*this,rib,addr),it->second,resolve6(rib,it->second.global));
+        auto alt=imported6(*this,other,addr,directPeer(*this,rib,addr),it->second,resolve6(rib,it->second.global),own);
         if(alt.port>=0&&compare(alt.best,groupBest,selected).preferred)groupBest=std::move(alt.best);
     }
     const auto& other=groupBest.from!=address?groupBest:best;

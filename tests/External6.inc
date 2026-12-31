@@ -140,3 +140,106 @@ static void externalForwarding(){
     r=l.ip6[0]->lookup(target);
     EXPECT(r&&r->gateway==l.ip6[1]->ports.at(0).link()&&r->metric==23&&!l.bad);
 }
+
+// R1 has only link-local addressing on the shared Ethernet. The DR's
+// Intra-Area-Prefix-LSA still tells R1 that R3 (the FA) is on this link.
+static void externalUnnumberedLan(){
+    Lab l;
+    for(int id:{0,1,2})l.attach(l.r[id].ports[0].get(),l.sw.ports[id].get());
+    l.port(0,0,circuit(0,6,false));
+    l.port(1,0,circuit(0,6,false),manual("2001:db8:6::2"));
+    l.ip6[2]->configure(0,manual("2001:db8:6::3"));
+    l.host(0,1,true);l.host(2,1,false);l.proc(2).disable(1);
+    auto next=ip("2001:db8:6::3"),target=ip("2001:db8:2::b");
+    l.ip6[1]->statics.push_back({target.network(64),next,64,0,1});
+    EXPECT(l.proc(1).redistribute({{'S',{17,1,777,0,true}}}));
+    l.run(14*SEC);
+    l.ip6[2]->statics.push_back({ip("2001:db8:1::"),l.ip6[0]->ports.at(0).link(),64,0,1});
+    EXPECT(l.proc(0).lines.at(0).local.empty()&&l.proc(0).full()==1);
+    auto onLink=l.ip6[0]->lookup(next);
+    EXPECT(onLink&&onLink->origin=='O'&&onLink->port==0&&onLink->gateway.empty());
+    EXPECT(countType(l.proc(0),o::externalType)==1);
+    for(auto& [key,lsa]:l.proc(0).database)if(key.type==o::externalType){
+        o::External x;
+        EXPECT((lsa.wire[20]&2)&&o::external(lsa.wire.data(),lsa.wire.size(),x)&&x.forward==next);
+    }
+    auto r=l.ip6[0]->lookup(target);
+    EXPECT(r&&r->gateway==next&&r->port==0&&r->metric==23&&r->internal==6&&r->tag==777);
+    EXPECT(l.ping()&&!l.bad);
+}
+
+// Two parallel links to the ASBR inside area 0. Another ABR also
+// advertises a shorter inter-area route to that same ASBR via area 10.
+static void externalIntraBeforeSummary(){
+    Lab l;
+    l.link(0,0,1,0,circuit(0,50));l.link(0,3,1,3,circuit(0,50));
+    l.link(0,1,2,0,circuit());l.link(1,1,2,1,circuit(10,1));
+    l.host(0,2,true);l.host(1,2,false);l.proc(1).disable(2);
+    EXPECT(l.proc(1).redistribute({{'C',{21,1}}}));
+    l.run(14*SEC);
+    auto target=ip("2001:db8:2::b");
+    auto paths=[&](char origin,unsigned internal){
+        std::set<int> ports;
+        for(const auto& r:l.proc(0).routes)if(r.network==target.network(64)&&r.bits==64){
+            EXPECT(r.origin==origin&&r.internal==internal&&r.metric==(origin=='2'?21:internal+21));
+            ports.insert(r.port);
+        }
+        return ports;
+    };
+    auto summary=l.proc(0).database.find({0,-1,o::asbrType,2,3});
+    EXPECT(summary!=l.proc(0).database.end()&&rd32(summary->second.wire.data()+24)==1&&
+           rd32(summary->second.wire.data()+28)==2);
+    EXPECT(paths('1',50)==std::set<int>({0,3}));EXPECT(l.ping());
+    l.line(0,false);l.run(6*SEC);
+    EXPECT(paths('1',50)==std::set<int>({3}));EXPECT(l.ping());
+    l.line(1,false);l.run(7*SEC);
+    EXPECT(paths('1',2)==std::set<int>({1}));EXPECT(l.ping());
+    l.line(0,true);l.run(9*SEC);
+    EXPECT(l.proc(1).redistribute({{'C',{21,2}}}));l.run(6*SEC);
+    EXPECT(paths('2',50)==std::set<int>({0}));EXPECT(l.ping()&&!l.bad);
+}
+
+// Feed actual LS Updates. Moving a link between Router-LSA fragments
+// must not allow a later fragment to grant or deny ASBR capability.
+static void externalRouterFragments(){
+    Lab l;l.link(0,0,1,0,circuit(0,7));l.link(0,1,2,0,circuit(9,4));l.run(11*SEC);
+    auto& p=l.proc(0);
+    o::Key first{0,-1,o::routerType,0,2},last{0,-1,o::routerType,7,2};
+    auto saved=p.database.at(first).wire;
+    EXPECT(saved.size()==40);
+    auto seq=rd32(saved.data()+12)+1;
+    auto send=[&](const std::vector<B>& payload){
+        B b;v6::add32(b,uint32_t(payload.size()));
+        for(auto& w:payload){
+            EXPECT(o::valid(w.data(),w.size()));
+            b.insert(b.end(),w.begin(),w.end());
+        }
+        v6::Header h{p.neighbors.at({0,2}).source,o::allSpf,89,1};
+        auto pkt=o::packet(h,4,2,0,0,b);
+        EXPECT(o::packetOk(h,pkt.data()+40,pkt.size()-40));
+        p.receive(0,h,pkt.data()+40,pkt.size()-40);l.run(1100*MS);
+    };
+    o::External e;e.e2=true;e.cost=19;e.prefix={ip("2001:db8:99::"),64};
+    auto ext=o::lsa({0,-1,o::externalType,3,2},0x80000001u,o::externalBody(e));
+    auto target=ip("2001:db8:99::a");
+    send({o::lsa(last,seq,{2,0,0,19}),ext});
+    EXPECT(p.database.count(last)&&countType(p,o::externalType)==1&&!l.ip6[0]->lookup(target));
+    B links(saved.begin()+20,saved.end());links[3]=0;
+    // The destination supports Demand Circuits (DC). The ABR itself
+    // does not. Its Inter-Area-Router-LSA must describe the destination.
+    send({o::lsa(last,seq+1,links),o::lsa(first,seq,{2,0,0,0x33})});
+    auto r=l.ip6[0]->lookup(target);
+    EXPECT(r&&r->origin=='2'&&r->metric==19&&r->internal==7&&r->port==0);
+    const o::Key summary{9,-1,o::asbrType,2,1};
+    auto it=l.proc(2).database.find(summary);
+    EXPECT(it!=l.proc(2).database.end()&&rd32(it->second.wire.data()+20)==0x33);
+    r=l.ip6[2]->lookup(target);
+    EXPECT(r&&r->origin=='2'&&r->metric==19&&r->internal==11&&r->port==0);
+    links[0]=2;links[3]=19;
+    send({o::lsa(first,seq+1,{2,0,0,18}),o::lsa(last,seq+2,links)});
+    EXPECT(!l.ip6[0]->lookup(target)&&!l.ip6[2]->lookup(target)&&!l.proc(2).database.count(summary));
+    // A summary must describe another router, not its originating ABR.
+    send({o::lsa(first,seq+2,{1,0,0,19}),
+          o::lsa({0,-1,o::asbrType,5,2},seq,{0,0,0,19,0,0,0,1,0,0,0,2})});
+    EXPECT(!l.ip6[0]->lookup(target)&&!l.bad&&p.full()==2);
+}

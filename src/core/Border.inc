@@ -217,6 +217,12 @@ void bgpReset(bgp::Peer& p,const std::string& reason,int subcode=6){
     if(p.session.connection)bgpClose(p.session,reason,6,subcode);
     else{p.session={};p.session.reason=reason;}
 }
+void bgpClassic(bgp::Peer& p,bool enabled){
+    if(p.noCapabilities==enabled)return;
+    bgpReset(p,"Изменился режим согласования BGP");
+    p.noCapabilities=enabled;
+    refreshRoutingLinks();
+}
 void bgpTransport(bgp::Peer& p,unsigned hops,unsigned secure,bool skip,bool passive,const std::string& source){
     if(p.multihop==hops&&p.gtsm==secure&&p.skipConnected==skip&&p.passive==passive&&p.source==source)return;
     bgpReset(p,"Параметры TCP изменены");
@@ -229,7 +235,7 @@ void bgpSetPeer(bgp::Endpoint addr,uint32_t asn){
     if(it!=bgpPeers.end()&&it->second.asn!=asn){
         bgpReset(it->second,"Параметры соседа изменились",asn?6:3);
         it->second.multihop=it->second.gtsm=0;it->second.skipConnected=false;it->second.ttlDrops=0;
-        it->second.ipv6=false;it->second.self6=false;
+        it->second.ipv6=false;it->second.self6=false;it->second.noCapabilities=false;
         it->second.client=false;it->second.vpnv4=false;it->second.limitReached=false;it->second.source.clear();
     }
     if(!asn){
@@ -310,8 +316,8 @@ void bgpMessage(bgp::Endpoint addr,bgp::Peer& peer,uint8_t type,const uint8_t* b
             bgpClose(retain?s:other,"Встречное открытие TCP. Выбран другой сеанс BGP.",6,7);
             if(retain)return;
         }
-        s.vpnv4=!addr.native()&&peer.vpnv4&&peer.asn==bgpAs&&o.vpnv4;
-        s.ipv6=peer.ipv6&&o.ipv6;
+        s.vpnv4=!peer.noCapabilities&&!addr.native()&&peer.vpnv4&&peer.asn==bgpAs&&o.vpnv4;
+        s.ipv6=!peer.noCapabilities&&peer.ipv6&&o.ipv6;
         if(addr.native()&&!s.ipv6){
             decision="Сосед не предложил IPv6 unicast в OPEN. Включите у него IPv6 и повторите подключение.";
             bgpClose(s,decision,2,7);
@@ -320,7 +326,8 @@ void bgpMessage(bgp::Endpoint addr,bgp::Peer& peer,uint8_t type,const uint8_t* b
             peer.capabilityBlocked=true;
             return;
         }
-        s.remoteId=o.id;s.as4=o.as4;s.refresh=o.refresh;s.hold=std::min(bgpHold,o.hold);s.state=bgp::OpenConfirm;
+        s.as4=!peer.noCapabilities&&o.as4;s.refresh=!peer.noCapabilities&&o.refresh;
+        s.remoteId=o.id;s.hold=std::min(bgpHold,o.hold);s.state=bgp::OpenConfirm;
         bgpSend(s,bgp::record(bgp::Keepalive));
         decision="BGP согласовал таймеры с "+addr.str()+" и отправил KEEPALIVE.";return;
     }
@@ -333,7 +340,7 @@ void bgpMessage(bgp::Endpoint addr,bgp::Peer& peer,uint8_t type,const uint8_t* b
         return;
     }
     if(s.state==bgp::Established&&type==bgp::Refresh){
-        if(n!=4)return;
+        if(n!=4||peer.noCapabilities)return;
         if(rd16(body)==2&&body[3]==1&&s.ipv6){
             ++s.refreshIn;bgp6Export(addr,peer,true);
             decision="ROUTE-REFRESH от "+addr.str()+". Повторены объявления IPv6.";return;
@@ -398,7 +405,8 @@ void bgpMessage(bgp::Endpoint addr,bgp::Peer& peer,uint8_t type,const uint8_t* b
 }
 void bgpBegin(bgp::Session& s,const bgp::Peer& peer){
     s.state=bgp::OpenSent;s.lastRead=eng->now();
-    bgpSend(s,bgp::open(bgpAs,bgpRid(),bgpHold,true,!s.local.native()&&peer.vpnv4&&peer.asn==bgpAs,peer.ipv6,!s.local.native()));
+    if(peer.noCapabilities)bgpSend(s,bgp::classicOpen(uint16_t(bgpAs),bgpRid(),bgpHold));
+    else bgpSend(s,bgp::open(bgpAs,bgpRid(),bgpHold,true,!s.local.native()&&peer.vpnv4&&peer.asn==bgpAs,peer.ipv6,!s.local.native()));
 }
 void bgpPromote(bgp::Peer& peer){
     if(peer.session.connection)bgpClose(peer.session,"Получено входящее соединение");

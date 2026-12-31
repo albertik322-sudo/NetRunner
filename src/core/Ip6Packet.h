@@ -208,18 +208,25 @@ struct IaPd {
 struct Dhcp {
     uint8_t type=0;
     uint32_t xid=0,iaid=0,t1=0,t2=0,preferred=0,valid=0;
-    uint16_t status=0;
+    uint16_t status=0; // IA_NA, independent of message and IAADDR status
     int preference=-1,elapsed=-1;
     uint32_t solMax=0,infoMax=0,refresh=0;
     Address ip,dns;
     Bytes client,server;
     bool ia=false;
     std::vector<IaPd> pd;
-    uint16_t messageStatus=0;
+    uint16_t messageStatus=0,addressStatus=0;
+    // One active IAADDR per IA_NA. A Reply can also withdraw the previous
+    // address in the same IA, before or after the replacement (§18.2.10.1).
+    Address withdrawn;
+    bool withdrawalFirst=false;
     static std::optional<Dhcp> parse(const uint8_t* b,size_t n){
         if(n<4||n>65535||b[0]==12||b[0]==13)return {};
         Dhcp d;d.type=b[0];d.xid=rd32(b)&0xffffff;
-        auto options=[&](auto&& parse,const uint8_t* p,size_t size,int level)->bool{
+        // Only a client validates these timers. Servers ignore the values
+        // in client requests, even when they are inconsistent (RFC 9915 §21).
+        const bool response=d.type==2||d.type==7;
+        auto options=[&](auto&& parse,const uint8_t* p,size_t size,int level,uint16_t& code)->bool{
             while(size){
                 if(size<4)return false;
                 int t=rd16(p);auto len=rd16(p+2);size-=4;p+=4;if(len>size)return false;
@@ -241,34 +248,45 @@ struct Dhcp {
                 }else if(!level&&t==25){
                     if(len<12)return false;
                     auto id=rd32(p),a=rd32(p+4),z=rd32(p+8);
-                    if(z&&a>z){p+=len;size-=len;continue;}
+                    if(response&&z&&a>z){p+=len;size-=len;continue;}
                     for(auto& prev:d.pd)if(prev.iaid==id)return false;
                     d.pd.push_back({id,a,z,0,{}});
-                    if(!parse(parse,p+12,len-12,3))return false;
+                    if(!parse(parse,p+12,len-12,3,d.pd.back().status))return false;
                 }else if(level==3&&t==26){
                     if(len<25)return false;
                     auto pref=rd32(p),valid=rd32(p+4);int bits=p[8];
-                    if(pref<=valid&&bits<=128){
+                    if((!response||pref<=valid)&&bits<=128){
                         auto net=Address::read(p+9).network(bits);
                         if(!net.local()&&!net.multicast())
                             d.pd.back().prefixes.push_back({net,bits,pref,valid});
                     }
-                    if(!parse(parse,p+25,len-25,4))return false;
+                    uint16_t unused=0;
+                    if(!parse(parse,p+25,len-25,4,unused))return false;
                 }else if(!level&&t==3){
                     if(len<12||d.ia)return false;
                     d.ia=true;d.iaid=rd32(p);d.t1=rd32(p+4);d.t2=rd32(p+8);
-                    if(d.t2&&d.t1>d.t2){d.ia=false;p+=len;size-=len;continue;}
-                    if(!parse(parse,p+12,len-12,1))return false;
+                    if(response&&d.t2&&d.t1>d.t2){d.ia=false;p+=len;size-=len;continue;}
+                    if(!parse(parse,p+12,len-12,1,d.status))return false;
                 }else if(level==1&&t==5){
-                    if(len<24||!d.ip.empty())return false;
-                    d.ip=Address::read(p);d.preferred=rd32(p+16);d.valid=rd32(p+20);
-                    if(!parse(parse,p+24,len-24,2))return false;
-                    if(d.preferred>d.valid||!d.ip.usable()||d.ip.local()){d.ip={};d.preferred=d.valid=0;}
+                    if(len<24)return false;
+                    auto ip=Address::read(p);
+                    auto preferred=rd32(p+16),valid=rd32(p+20);
+                    uint16_t status=0;
+                    if(!parse(parse,p+24,len-24,2,status))return false;
+                    if((!response||preferred<=valid)&&ip.usable()&&!ip.local()){
+                        if(!d.ip.empty()){
+                            if(d.type!=7||!d.withdrawn.empty()||d.ip==ip||bool(valid)==bool(d.valid)||
+                               d.addressStatus||status)return false;
+                            d.withdrawalFirst=!d.valid;
+                            d.withdrawn=d.withdrawalFirst?d.ip:ip;
+                        }
+                        if(d.ip.empty()||valid){
+                            d.ip=ip;d.preferred=preferred;d.valid=valid;d.addressStatus=status;
+                        }
+                    }
                 }else if(t==13){
                     if(len<2)return false;
-                    if(level==3)d.pd.back().status=rd16(p);
-                    else if(!level)d.messageStatus=rd16(p);
-                    else if(level<=2)d.status=rd16(p);
+                    code=rd16(p);
                 }else if(!level&&t==23){
                     if(len<16||len%16)return false;
                     d.dns=Address::read(p);
@@ -277,8 +295,7 @@ struct Dhcp {
             }
             return true;
         };
-        if(!options(options,b+4,n-4,0))return {};
-        if(d.messageStatus)d.status=d.messageStatus;
+        if(!options(options,b+4,n-4,0,d.messageStatus))return {};
         return d;
     }
     Bytes encode(bool response=false,uint16_t elapsed=0)const{
@@ -300,12 +317,19 @@ struct Dhcp {
             };
             timer(82,solMax);timer(83,infoMax);timer(32,refresh);
         }
+        if(!withdrawn.empty()&&(!ia||type!=7||ip.empty()||ip==withdrawn||!valid||addressStatus||
+                                !withdrawn.usable()||withdrawn.local()))return {};
         if(ia){
             Bytes data;add32(data,iaid);add32(data,t1);add32(data,t2);
-            if(!ip.empty()){
-                Bytes raw(ip.b.begin(),ip.b.end());add32(raw,preferred);add32(raw,valid);option(data,5,raw);
-            }
-            if(status&&!messageStatus){Bytes err;add16(err,status);option(data,13,err);}
+            auto address=[&](Address a,uint32_t pref,uint32_t life,uint16_t code){
+                Bytes raw(a.b.begin(),a.b.end());add32(raw,pref);add32(raw,life);
+                if(code){Bytes err;add16(err,code);option(raw,13,err);}
+                option(data,5,raw);
+            };
+            if(!withdrawn.empty()&&withdrawalFirst)address(withdrawn,0,0,0);
+            if(!ip.empty())address(ip,preferred,valid,addressStatus);
+            if(!withdrawn.empty()&&!withdrawalFirst)address(withdrawn,0,0,0);
+            if(status){Bytes err;add16(err,status);option(data,13,err);}
             option(b,3,data);
         }
         if(messageStatus||(!ia&&status)){

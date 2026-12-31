@@ -134,6 +134,9 @@ static void sharing(){
     auto& a=n.get(2)->host()->nic();auto& b=n.get(4)->host()->nic();
     EXPECT(a.link&&b.link&&a.link->authorized&&b.link->authorized);
     EXPECT(a.link->air->nearby.size()==1&&b.link->air->nearby.size()==1);
+    const auto& station=n.get(4)->radio;
+    EXPECT(station.associatedFrequency==2437&&station.mcs>=0);
+    EXPECT(b.link->wifi.width==20&&b.link->wifi.mcs==station.mcs);
     auto launch=[&](){
         a.owner->sendFrame(n.engine,a,Frame{std::vector<uint8_t>(1500)});
         b.owner->sendFrame(n.engine,b,Frame{std::vector<uint8_t>(1500)});
@@ -147,6 +150,7 @@ static void sharing(){
     EXPECT(left->sent&&right->sent&&left->busy>SEC&&right->busy>SEC);
     n.get(3)->radio.channel=11;n.syncWireless();
     EXPECT(a.link->air->nearby.empty()&&b.link->air->nearby.empty());
+    EXPECT(station.associatedFrequency==2462&&b.link->wifi.mcs==station.mcs);
     exchange.clear();launch();n.engine.runUntil(3*SEC);
     EXPECT(exchange.size()==2&&exchange[1].first<exchange[0].second);
 }

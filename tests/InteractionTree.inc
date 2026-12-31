@@ -40,6 +40,10 @@ if(QCoreApplication::arguments().contains("--tree-check")){
     choose("treeVlan",3);
     expect(role().contains("VLAN 20")&&role().contains("Gi0/2"),"guest root port");
     choose("treeVlan",2);choose("stpPriority",1);
+    b->changed();settle(85);
+    expect(item("treeVlan")&&item("treeVlan")->property("currentIndex").toInt()==2&&
+           item("stpPriority")&&item("stpPriority")->property("currentIndex").toInt()==1,
+           "VLAN and pending priority survive an unrelated update");
     click("applyTree");b->advance(6*SEC);settle(240);
     auto info=b->treeInfo(7,10);
     expect(num(info,"priority")==0&&flag(info,"isRoot")&&flag(info,"custom"),"apply independent priority");

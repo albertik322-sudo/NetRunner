@@ -65,10 +65,21 @@ if(QCoreApplication::arguments().contains("--cable-check")){
         expect(b->links().isEmpty()&&initial==b->snapshot(),"no side effects on the document");
     }
     click("Кабель");click("node1");
-    mouse(center("node2")+QPointF(14,0)*workspace->scale(),QEvent::MouseMove,Qt::NoButton);settle(80);
+    const auto destination=item("node2");
+    expect(item("cablePayOut")&&destination,"preview and destination ready for hover");
+    if(!destination)return 7;
+    // Hover bindings update inside sendEvent. A native Leave from another
+    // test window can legitimately clear them once we run the event loop.
+    mouse(destination->mapToScene(destination->boundingRect().center()+QPointF(14,0)),QEvent::MouseMove,Qt::NoButton);
     auto docked=item("cablePayOut");
-    expect(docked&&qAbs(docked->property("metres").toDouble()-25)<.001&&!item("cablePlug"),
-           "hovering the second device previews the exact committed length");
+    const auto target=board->property("cableTarget").toInt();
+    const auto shown=docked?docked->property("metres").toDouble():-1.;
+    const bool snapped=docked&&docked->property("docked").toBool()&&target==2&&
+        destination->property("containsMouse").toBool()&&!item("cablePlug");
+    if(!snapped||qAbs(shown-25)>=.001)qWarning()<<"Cable preview target"<<target<<"metres"<<shown
+        <<"active"<<w->isActive()<<"pointer"<<board->property("pointer");
+    expect(snapped&&qAbs(shown-25)<.001,"hovering the second device previews the exact committed length");
+    settle(80);
     snap("cable-reel-dock");
     click("node2");
     expect(!item("cablePayOut")&&!item("wireMeasure0"),"successful latch removes the preview");

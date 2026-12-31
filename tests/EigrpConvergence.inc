@@ -126,6 +126,247 @@ static void stuck(int scenario){
     }
 }
 
+static void independentProbes(){
+    // ACK receipt, but delay the DUAL decision for three lost LANs at once.
+    struct Busy:Router {
+        std::set<Prefix> asked;
+        int probes=0;
+        void onFrame(Port& p,const Frame& f)override{
+            auto pkt=eigrpPacket(f);
+            if(pkt&&(pkt->opcode==eigrp::query||pkt->opcode==eigrp::siaQuery)){
+                if(pkt->opcode==eigrp::siaQuery){
+                    ++probes;
+                    EXPECT(pkt->routes.size()==1);
+                    for(auto& ad:pkt->routes){
+                        EXPECT(ad.flags&eigrp::active);
+                        asked.insert(ad.prefix);
+                    }
+                }
+                eigrpAck({ifIndexOf(p),Ipv4(rd32(f.data()+26))},pkt->sequence);
+                return;
+            }
+            Router::onFrame(p,f);
+        }
+    } busy;
+    Lab l;Router a;Host lans[3];
+    l.router(a,{"10.6.1.1","10.6.2.1","10.6.3.1","10.6.0.1"});
+    l.router(busy,{"10.6.0.2"});
+    std::set<Router::Prefix> lost;
+    for(int i=0;i<3;++i){
+        const auto net="10.6."+std::to_string(i+1);
+        l.pc(lans[i],net+".2",net+".1");l.wire(a,i,lans[i],0);
+        a.passiveEigrp.insert(i);lost.insert({ip(net+".0").v,maskBits(24)});
+    }
+    l.wire(a,3,busy,0);
+    a.eigrpSetActive(0);a.refreshRoutingLinks();busy.refreshRoutingLinks();
+    l.run();
+    for(int i=0;i<3;++i)l.cut(i,true);
+    l.run(375*MS);
+    for(auto dest:lost)EXPECT(a.eigrpTable.count(dest)&&a.eigrpTable.at(dest).active);
+    a.eigrpSetActive(1);
+    // Re-enabling the timer between routing ticks starts a fresh half-time.
+    l.run(30*SEC-1);EXPECT(!a.eigrpSiaQueries);
+    l.run(1);EXPECT(a.eigrpSiaQueries==1); // the remaining two wait for RTP ACK
+    l.run(SEC);EXPECT(a.eigrpSiaQueries==3&&busy.probes==3&&busy.asked==lost);
+    a.eigrpSetActive(0);l.run(32*SEC);
+    EXPECT(!a.eigrpSiaResets&&a.eigrpPeers.size()==1&&busy.probes==3);
+}
+
+static void crowdedProbes(bool cancel){
+    // Isolate RTP pacing after a large simultaneous DUAL transition. Hold
+    // the first ACK long enough to distinguish queue time from send time.
+    struct Computing:Router {
+        std::set<Prefix> seen;
+        size_t packets=0;
+        void onFrame(Port& p,const Frame& f)override{
+            auto pkt=eigrpPacket(f);
+            if(!pkt||pkt->opcode!=eigrp::siaQuery){Router::onFrame(p,f);return;}
+            ++packets;
+            EXPECT(pkt->routes.size()==1);
+            for(const auto& ad:pkt->routes)seen.insert(ad.prefix);
+            EigrpKey key{ifIndexOf(p),Ipv4(rd32(f.data()+26))};
+            if(packets==1)eng->scheduleFor(this,50*MS,[this,key,seq=pkt->sequence]{eigrpAck(key,seq);});
+            else eigrpAck(key,pkt->sequence);
+        }
+    } slow;
+    Lab l;Router r;
+    l.router(r,{"10.9.0.1"});l.router(slow,{"10.9.0.2"});
+    l.wire(r,0,slow,0);r.refreshRoutingLinks();slow.refreshRoutingLinks();
+    l.run();
+    Router::EigrpKey key{0,ip("10.9.0.2")};
+    EXPECT(r.eigrpPeers.count(key)&&r.eigrpPeers.at(key).ready());
+    auto net=[](unsigned n){return Router::Prefix{ip("172.16.0.0").v+n,maskBits(32)};};
+    constexpr unsigned count=2048;
+    for(unsigned n=0;n<count;++n){
+        auto& t=r.eigrpTable[net(n)];
+        t.active=true;t.awaiting.insert(key);t.sia[key]={};
+    }
+    r.eigrpSetActive(1);
+    auto firstDeadline=l.e.now()+30*SEC;
+    l.run(30*SEC+10*MS);
+    EXPECT(slow.packets==1&&r.eigrpPeers.count(key)&&r.eigrpPeers.at(key).ready());
+    if(!r.eigrpPeers.count(key)||!r.eigrpTable.count(net(count-1)))return;
+    EXPECT(r.eigrpTable.at(net(0)).sia.at(key).pending);
+    EXPECT(!r.eigrpTable.at(net(count-1)).sia.at(key).pending);
+    r.eigrpTable.erase(net(3)); // already resolved while its probe was waiting
+    if(cancel)r.eigrpSetActive(0);
+    l.run(SEC);
+    EXPECT(slow.packets==(cancel?1:count-1)&&slow.seen.size()==slow.packets&&!slow.seen.count(net(3)));
+    EXPECT(!r.eigrpSiaResets&&r.eigrpPeers.count(key)&&r.eigrpPeers.at(key).ready());
+    if(!cancel&&r.eigrpTable.count(net(count-1))){
+        auto& last=r.eigrpTable.at(net(count-1)).sia.at(key);
+        EXPECT(last.pending&&last.probes==1&&last.due>=firstDeadline+50*MS+30*SEC);
+    }
+    r.eigrpSetActive(0);
+    l.run(31*SEC);
+    EXPECT(!r.eigrpSiaResets&&r.eigrpPeers.count(key));
+}
+
+static void crowdedAnswers(bool resolveOne){
+    // A waits for B, B for C. Losing the first SIA-REPLY stops the return
+    // stream for one RTO, but A still gets an ACK for every SIA-QUERY.
+    struct Receiver:Router {
+        std::set<Prefix> answered;
+        uint32_t dropped=0;
+        Ns lostAt=0,retriedAt=0;
+        void onFrame(Port& p,const Frame& f)override{
+            auto pkt=eigrpPacket(f);
+            if(pkt&&pkt->opcode==eigrp::siaReply){
+                EXPECT(pkt->routes.size()==1&&(pkt->routes.front().flags&eigrp::active));
+                if(!dropped){dropped=pkt->sequence;lostAt=eng->now();return;}
+                if(pkt->sequence==dropped)retriedAt=eng->now();
+                for(auto& ad:pkt->routes)EXPECT(answered.insert(ad.prefix).second);
+            }
+            Router::onFrame(p,f);
+        }
+    } a;
+    Lab l;Router b,c;
+    l.router(a,{"10.9.0.1"});l.router(b,{"10.9.0.2","10.9.1.1"});l.router(c,{"10.9.1.2"});
+    l.wire(a,0,b,0);l.wire(b,1,c,0);
+    for(auto r:std::array<Router*,3>{&a,&b,&c})r->refreshRoutingLinks();
+    l.run();
+    Router::EigrpKey ab{0,b.ifaces[0].ip},ba{0,a.ifaces[0].ip},bc{1,c.ifaces[0].ip};
+    EXPECT(a.eigrpPeers.at(ab).ready()&&b.eigrpPeers.at(ba).ready()&&b.eigrpPeers.at(bc).ready());
+    const auto rto=b.eigrpPeers.at(ba).rto;
+    const auto first=b.eigrpPeers.at(ba).first;
+    auto net=[](unsigned n){return Router::Prefix{ip("172.16.0.0").v+n,maskBits(32)};};
+    // Include a full table on B (two link networks and 4094 destinations).
+    const unsigned count=resolveOne?1100u:4094u;
+    for(unsigned n=0;n<count;++n){
+        auto& t=a.eigrpTable[net(n)];t.active=true;t.awaiting.insert(ab);t.sia[ab]={};
+        auto& u=b.eigrpTable[net(n)];u.active=true;u.awaiting.insert(bc);u.sia[bc]={};u.owe.insert(ba);
+    }
+    a.eigrpSetActive(1);b.eigrpSetActive(0);
+    l.run(30*SEC+75*MS);
+    EXPECT(a.dropped&&a.eigrpSiaQueries==count&&a.answered.empty());
+    EXPECT(b.eigrpPeers.count(ba)&&b.eigrpPeers.at(ba).ready());
+    if(!b.eigrpPeers.count(ba))return;
+    auto& queue=b.eigrpPeers.at(ba).pending;
+    EXPECT(queue.size()==1&&!b.eigrpRetransmits);
+    EXPECT(b.eigrpPeers.at(ba).dueAnswers.size()==count-1);
+    if(queue.empty())return;
+    auto deadline=queue.front().started+rto;
+    EXPECT(queue.front().due==deadline&&deadline>l.e.now());
+    if(deadline<=l.e.now())return;
+    if(resolveOne){
+        // A local timer change must not cancel replies to remote probes.
+        // A final DUAL reply does supersede a queued ACTIVE answer.
+        b.eigrpSetActive(1);b.eigrpSetActive(0);
+        b.eigrpSend(ba,eigrp::update,{},eigrp::end);
+        auto& t=b.eigrpTable.at(net(count-1));t.awaiting.clear();t.sia.clear();
+        b.eigrpChoose(net(count-1),t);b.eigrpPublish();
+    }
+    l.run(deadline-l.e.now()-1);EXPECT(!b.eigrpRetransmits);
+    l.run(1);EXPECT(b.eigrpRetransmits==1);
+    l.run(500*MS);
+    EXPECT(b.eigrpPeers.count(ba)&&b.eigrpPeers.at(ba).ready());
+    EXPECT(b.eigrpRetransmits==1&&!b.eigrpRetryResets&&!a.eigrpSiaResets);
+    EXPECT(a.retriedAt>=deadline&&a.retriedAt>a.lostAt);
+    EXPECT(a.answered.size()==count-unsigned(resolveOne)&&b.eigrpSiaReplies==a.answered.size());
+    if(!b.eigrpPeers.count(ba))return;
+    EXPECT(b.eigrpPeers.at(ba).first==first&&b.eigrpPeers.at(ba).pending.empty());
+    EXPECT(b.eigrpPeers.at(ba).dueAnswers.empty()&&!b.eigrpPeers.at(ba).siaSequence);
+    if(resolveOne)EXPECT(!a.eigrpTable.count(net(count-1))&&!a.answered.count(net(count-1)));
+    auto& t=a.eigrpTable.at(net(0));auto& watch=t.sia.at(ab);
+    EXPECT(t.active&&!watch.pending&&watch.probes==1&&watch.due==a.retriedAt+30*SEC);
+}
+
+enum class ProbeCase { Live, Passive, NotReady, Disabled, ReplyWithAck, RepeatWithAck, OtherWithAck, EarlySia };
+static void continuousUpdates(unsigned depth,ProbeCase mode=ProbeCase::Live){
+    // Keep at least one ordinary UPDATE queued across every ACK. A due
+    // SIA must follow packets already numbered but precede later arrivals.
+    struct Sink:Router {
+        bool manual=false;
+        std::vector<std::pair<uint32_t,uint8_t>> seen;
+        void onFrame(Port& p,const Frame& f)override{
+            auto pkt=eigrpPacket(f);
+            if(manual&&pkt&&(pkt->opcode==eigrp::update||pkt->opcode==eigrp::siaQuery)){
+                seen.emplace_back(pkt->sequence,pkt->opcode);return;
+            }
+            Router::onFrame(p,f);
+        }
+    } sink;
+    Lab l;Router r;
+    l.router(r,{"10.12.0.1"});l.router(sink,{"10.12.0.2"});
+    l.wire(r,0,sink,0);r.refreshRoutingLinks();sink.refreshRoutingLinks();l.run();
+    Router::EigrpKey key{0,sink.ifaces[0].ip};
+    auto& peer=r.eigrpPeers.at(key);
+    EXPECT(peer.ready()&&peer.pending.empty());
+    const Router::Prefix dest{ip("172.29.1.0").v,maskBits(24)};
+    auto& t=r.eigrpTable[dest];
+    t.active=true;t.awaiting.insert(key);t.sia[key]={};
+    r.eigrpSetActive(1);l.run(30*SEC-1);
+    sink.manual=true;
+    // Exercise sequence wrap at the exact boundary, zero is reserved.
+    r.eigrpSequence=0xffffffffu-depth;
+    auto update=[&]{r.eigrpSend(key,eigrp::update,{},eigrp::end);};
+    for(unsigned i=0;i<depth;++i)update();
+    l.run(100*US);
+    EXPECT(peer.hold&&peer.pending.size()==depth&&!r.eigrpSiaQueries);
+    EXPECT(!t.sia.at(key).pending&&!t.sia.at(key).probes);
+    if(mode==ProbeCase::Passive)t.active=false;
+    if(mode==ProbeCase::NotReady)peer.receivedInit=false;
+    if(mode==ProbeCase::Disabled)r.eigrpSetActive(0);
+    auto ack=[&]{
+        if(sink.seen.empty())return;
+        sink.eigrpAck({0,r.ifaces[0].ip},sink.seen.back().first);l.run(100*US);
+    };
+    Ns last=0;
+    for(unsigned i=0;i<depth;++i){
+        if(sink.seen.size()!=i+1){EXPECT(false);return;}
+        EXPECT(sink.seen.back().first==0xffffffffu-depth+i+1&&sink.seen.back().second==eigrp::update);
+        EXPECT(peer.pending.size()<=1024&&!r.eigrpSiaQueries&&!t.sia.at(key).pending);
+        last=l.e.now();
+        if(i+1==depth&&(mode==ProbeCase::ReplyWithAck||mode==ProbeCase::RepeatWithAck||
+                        mode==ProbeCase::OtherWithAck||mode==ProbeCase::EarlySia)){
+            // A unicast REPLY can itself acknowledge the UPDATE immediately
+            // preceding the probe. Only a fresh answer for this prefix counts.
+            eigrp::Packet reply;reply.asn=sink.eigrpAs;
+            reply.opcode=mode==ProbeCase::EarlySia?eigrp::siaReply:eigrp::reply;
+            reply.ack=sink.seen.back().first;
+            EXPECT(peer.received!=0);
+            reply.sequence=mode==ProbeCase::RepeatWithAck?peer.received:peer.received+1;
+            auto net=mode==ProbeCase::OtherWithAck?Router::Prefix{ip("172.29.2.0").v,maskBits(24)}:dest;
+            reply.routes.push_back({net,eigrp::cost(100000,10)});
+            sink.ipSendLocal(r.ifaces[0].ip,eigrp::proto,reply.encode(),sink.ifaces[0].ip,2,false,false,ecn::NotEct,48);
+            l.run(100*US);
+        }else ack();
+        if(i+1<depth)update();
+    }
+    EXPECT(peer.hold&&peer.pending.size()<=1024&&sink.seen.size()==depth+1);
+    if(mode==ProbeCase::ReplyWithAck)
+        EXPECT(r.eigrpTable.count(dest)&&!r.eigrpTable.at(dest).active&&!r.eigrpTable.at(dest).awaiting.count(key));
+    if(mode==ProbeCase::Live||mode==ProbeCase::RepeatWithAck||mode==ProbeCase::OtherWithAck||mode==ProbeCase::EarlySia){
+        EXPECT(r.eigrpSiaQueries==1&&sink.seen.back().second==eigrp::siaQuery&&sink.seen.back().first==1);
+        if(!t.active||!t.sia.count(key)){EXPECT(false);return;}
+        auto& watch=t.sia.at(key);
+        EXPECT(watch.pending&&watch.probes==1&&watch.due>last+30*SEC&&watch.due<=l.e.now()+30*SEC);
+        ack();
+        EXPECT(sink.seen.back().second==eigrp::update&&sink.seen.back().first==2);
+    }else EXPECT(!r.eigrpSiaQueries&&sink.seen.back().second==eigrp::update);
+    for(unsigned n=0;n<depth&&!peer.pending.empty();++n)ack();
+    EXPECT(peer.pending.empty()&&peer.dueProbes.empty()&&!r.eigrpRetransmits&&!r.eigrpSiaResets);
+}
 static void retryLimit(){
     struct Loss:Router {
         bool discard=false;

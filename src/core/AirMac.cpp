@@ -13,11 +13,12 @@ Ns AirFormat::preamble()const{
     return 36*US+ltf*((guardNs==3200?12800:6400)+guardNs);
 }
 Ns AirFormat::duration(size_t octets,uint64_t bps,bool group,bool management)const{
-    const auto psdu=psduBytes(octets,management);
+    const auto psdu=psduBytes(octets,management,group);
     if(group||management)return service(psdu);
     const Ns extension=band==24?6*US:0;
     const Ns symbol=symbolNs(he,guardNs);
-    uint64_t payload6=bits6;
+    const auto negotiated=bits6();
+    uint64_t payload6=negotiated;
     if(!payload6){
         // A synthetic link can specify only its bit rate (no negotiated MCS).
         const uint64_t rate=phyMbps?uint64_t(phyMbps)*1'000'000:bps;
@@ -29,7 +30,7 @@ Ns AirFormat::duration(size_t octets,uint64_t bps,bool group,bool management)con
     // never a rounded display rate or the bit rate of a synthetic link.
     // HE retains an equivalent tail without LDPC codeword padding.
     constexpr uint32_t vhtSingleEncoderLimit6=6u*2160u;
-    const unsigned tail=(!he&&band==50&&streams==1&&bits6>vhtSingleEncoderLimit6)?12u:6u;
+    const unsigned tail=(!he&&band==50&&streams==1&&negotiated>vhtSingleEncoderLimit6)?12u:6u;
     const auto count=((16+psdu*8+tail)*6+payload6-1)/payload6;
     return preamble()+symbol*count+extension;
 }
@@ -51,6 +52,9 @@ bool AirMedium::submit(Engine& clock,uint64_t sender,Job job,unsigned limit){
     auto& sta=stations[{sender,job.access}];
     bool reset=false;
     while(!sta.jobs.empty()&&sta.jobs.front().prune()){sta.jobs.pop_front();reset=true;}
+    // A replacement enqueued during SIFS cannot inherit the cancelled
+    // frame's grant, even when it targets the same peer.
+    if(reset&&sta.active&&sta.active->waitingNext)sta.active->txopEnd=0;
     if(job.group&&job.groupId&&!sta.jobs.empty()&&sta.jobs.back().groupId==job.groupId){
         sta.jobs.back().recipients.push_back(std::move(job.recipients.front()));
         return true;
@@ -113,7 +117,7 @@ void AirMedium::interference(Ns now){
     // cannot be replaced by a late stronger signal in this profile.
     for(auto& row:stations){
         auto a=row.second.active.get();
-        if(!a||a->waitingAck||a->waitingCts||a->start>now||a->check<=now)continue;
+        if(!a||a->ending||a->waitingAck||a->waitingCts||a->start>now||a->check<=now)continue;
         const auto me=a->key.first;
         double otherPower=0;
         bool overlap=false;
@@ -145,6 +149,58 @@ void AirMedium::waitResult(Engine& clock,const std::shared_ptr<Attempt>& a){
 }
 static Ns charged(Ns interval,double share){
     return Ns(std::ceil(interval/std::clamp(share,.01,1.)));
+}
+Ns AirMedium::Attempt::releaseAt(Ns period){
+    auto cost=charged(period,job.share);
+    if(!txopEnd)return start+cost;
+    loadWait+=cost-period;
+    return start+period;
+}
+// Same OFDM WMM parameters as the AP advertises in Wlan.cpp. No
+// aggregation: every MPDU still gets its own PHY header and response.
+static Ns txopLimit(const AirMedium::Job& j){
+    if(j.group||j.recipients.size()!=1||!j.sifs||j.ack<=j.sifs+2*j.propagation)return 0;
+    return (j.access==Access::Voice?47:j.access==Access::Video?94:0)*32*US;
+}
+bool AirMedium::fitsTxop(const Attempt& a,const Station& s,Ns start){
+    if(start>=a.txopEnd||s.jobs.empty())return false;
+    // IEEE 802.11-2012 9.19.2.4: the EDCAF owns the grant. The station
+    // map fixes the transmitter and AC. An AP (sender 0) may address a
+    // different client in the next separate, individually ACKed exchange.
+    const auto& j=s.jobs.front();
+    if(!txopLimit(j)||j.sifs!=a.job.sifs||j.recipients.front().lifetime.expired())return false;
+    const auto previous=a.job.recipients.front().station,destination=j.recipients.front().station;
+    if(previous!=destination&&(a.key.first||!previous||!destination))return false;
+    return j.protection+j.duration+j.ack<=a.txopEnd-start;
+}
+void AirMedium::startAttempt(Engine& clock,Key key,Station& s,Ns txopEnd,Ns loadWait){
+    const auto now=clock.now();
+    s.active=std::make_shared<Attempt>();auto& a=*s.active;
+    a.job=std::move(s.jobs.front());s.jobs.pop_front();a.key=key;
+    auto& j=a.job;
+    if(txopEnd){
+        a.txopEnd=txopEnd;
+        a.loadWait=loadWait+charged(j.sifs,j.share)-j.sifs;
+        cover(now-j.sifs,now);
+    }else if(const auto limit=txopLimit(j);limit>j.protection+j.duration+j.ack){
+        a.txopEnd=now+limit;
+    }
+    if(j.tries++)++retries;
+    a.requesting=!j.group&&j.request;
+    a.start=now;
+    if(a.requesting){
+        ++rtsSent;++j.rtsTries;
+        a.check=now+j.request;
+        a.release=now+j.protection;
+    }else{
+        ++sent;++transmitted[unsigned(j.access)];
+        if(j.group)++groups;
+        a.check=now+j.duration;
+        a.release=a.releaseAt(j.duration+j.ack);
+    }
+    beginRadio(clock,a);cover(now,a.check);
+    if(spectrum&&!j.group&&!a.requesting)a.check+=j.propagation;
+    waitResult(clock,s.active);
 }
 void AirMedium::resolve(Engine& clock){
     const Ns now=clock.now();
@@ -187,22 +243,7 @@ void AirMedium::resolve(Engine& clock){
     }
     for(auto& t:tx){
         auto& s=*t.sta;auto& m=*t.ap;
-        s.active=std::make_shared<Attempt>();auto& a=*s.active;
-        a.job=std::move(s.jobs.front());s.jobs.pop_front();a.key=t.key;
-        auto& j=a.job;
-        if(j.tries++)++m.retries;
-        a.requesting=!j.group&&j.request;
-        a.start=now;
-        if(a.requesting){
-            ++m.rtsSent;++j.rtsTries;
-            a.check=now+j.request;
-            a.release=now+j.protection;
-        }else{
-            ++m.sent;++m.transmitted[unsigned(j.access)];
-            if(j.group)++m.groups;
-            a.check=now+j.duration;
-            a.release=now+charged(j.duration+j.ack,j.share);
-        }
+        m.startAttempt(clock,t.key,s);auto& a=*s.active;
         // Legacy cells retain the original mutual-carrier model. Two
         // calibrated cells instead exchange individually timed emissions.
         for(const auto& other:tx)if(other.ap!=t.ap){
@@ -211,9 +252,6 @@ void AirMedium::resolve(Engine& clock){
                 a.failed=true;a.overlap=true;break;
             }
         }
-        m.beginRadio(clock,a);m.cover(now,a.check);
-        if(m.spectrum&&!j.group&&!a.requesting)a.check+=j.propagation;
-        m.waitResult(clock,s.active);
     }
     for(auto m:region)m->interference(now);
     for(auto& t:tx)t.ap->reserve(clock,t.key.first,t.sta->active->release);
@@ -275,10 +313,14 @@ void AirMedium::notify(Attempt& a){
     for(auto& r:j.recipients)if(!r.lifetime.expired())deliver(a,r);
     j.delivered=true;
 }
-void AirMedium::release(Engine& clock,Station& s,Attempt& a,bool retry){
+void AirMedium::release(Engine& clock,Station& s,Attempt& a,bool retry,Ns idle){
+    if(a.loadWait){
+        a.release+=a.loadWait;
+        if(a.release>clock.now())reserve(clock,a.job.delivered?0:a.key.first,a.release);
+    }
     if(retry)s.jobs.emplace_front(std::move(a.job));
     s.active.reset();
-    if(!s.jobs.empty())s.fresh(available(std::max(clock.now(),a.release),a.key.first));
+    if(!s.jobs.empty())s.fresh(available(std::max(clock.now()-idle,a.release),a.key.first));
     arm(clock);
 }
 void AirMedium::finish(Engine& clock,const std::shared_ptr<Attempt>& a){
@@ -287,13 +329,50 @@ void AirMedium::finish(Engine& clock,const std::shared_ptr<Attempt>& a){
     auto& s=it->second;
     auto& j=a->job;
     const auto now=clock.now();
-    if(j.prune()){release(clock,s,*a,false);return;}
+    if(a->ending||j.prune()){release(clock,s,*a,false);return;}
     auto& dst=j.recipients.front();
     auto& tx=a->key.first;
+    // A discarded head cancels the planned exchange. Do not emit a
+    // closing PPDU on its behalf or pass the slot to its replacement.
+    if(a->txopEnd&&(a->waitingAck||a->waitingNext)&&!s.jobs.empty()&&s.jobs.front().prune())
+        a->txopEnd=0;
+    if(a->waitingNext){
+        // No fictitious transmission or energy during SIFS. The link can
+        // disappear, or a foreign PPDU can become detectable in this gap.
+        if(!a->txopEnd||available(now,tx)>now){release(clock,s,*a,false);return;}
+        if(!fitsTxop(*a,s,now)){
+            // ns-3.43 QosFrameExchangeManager::SendCfEndIfNeeded checks
+            // strict remaining time *after* SIFS. The holder broadcasts
+            // CF-End without ACK. It occupies the primary channel but
+            // delivers no Ethernet frame and announces zero further NAV.
+            if(!j.cfEnd||a->txopEnd-now<=j.cfEnd){
+                // Nothing transmitted: this silent SIFS already counts
+                // towards the next AIFS, measured from the preceding ACK.
+                release(clock,s,*a,false,j.sifs);return;
+            }
+            a->waitingNext=false;a->waitingAck=false;a->ending=true;
+            a->start=now;
+            a->check=a->release=now+j.cfEnd;
+            const auto spent=j.sifs+j.cfEnd;
+            a->loadWait+=charged(spent,j.share)-spent;
+            cover(now-j.sifs,a->check);
+            if(spectrum)spectrum->send(clock,cell,tx,now,j.cfEnd,a->check,true);
+            interference(now);reserve(clock,tx,a->check);
+            waitResult(clock,a);arm(clock);return;
+        }
+        startAttempt(clock,a->key,s,a->txopEnd,a->loadWait);
+        interference(now);reserve(clock,tx,s.active->release);arm(clock);return;
+    }
     if(a->waitingAck){
         // DATA may already have reached the upper layer. An ACK failure
         // changes the sender's attempts, never delivers a duplicate MSDU.
         const bool lost=disrupted(a->control,dst,j.ackLoss,sample(j.seed^mix(j.tries+137)));
+        // Consult the queue after SIFS. Even when CF-End itself would
+        // not fit, a short unicast can arrive during this idle interval.
+        if(!lost&&a->txopEnd>now+j.sifs){
+            a->waitingNext=true;a->check=now+j.sifs;
+            waitResult(clock,a);return;
+        }
         if(lost){++ackLoss;++j.longFailures;}
         bool retry=lost&&j.longFailures<(j.request?4u:7u);
         if(lost&&!retry)++unconfirmed;
@@ -309,7 +388,7 @@ void AirMedium::finish(Engine& clock,const std::shared_ptr<Attempt>& a){
             if(!a->failed){
                 if(a->overlap)++captures;
                 ++ctsSent;
-                a->release=a->start+charged(j.protection+j.duration+j.ack,j.share);
+                a->release=a->releaseAt(j.protection+j.duration+j.ack);
                 reserve(clock,0,a->release);
                 if((spectrum||j.ctsLoss>0.)&&j.protection>j.request+j.sifs+j.propagation){
                     auto cts=j.protection-j.request-j.sifs-j.propagation;
@@ -358,7 +437,7 @@ void AirMedium::finish(Engine& clock,const std::shared_ptr<Attempt>& a){
             if(j.delivered)++duplicates;
             const auto sent=a->start+j.duration;
             cover(sent,sent+j.ack);reserve(clock,0,a->release);
-            if((spectrum||j.ackLoss>0.)&&j.ack>j.sifs+2*j.propagation){
+            if((spectrum||j.ackLoss>0.||a->txopEnd)&&j.ack>j.sifs+2*j.propagation){
                 auto at=sent+j.sifs+j.propagation;
                 auto bits=j.ack-j.sifs-2*j.propagation;
                 if(spectrum){

@@ -124,7 +124,7 @@ public:
     void transmit(Engine& eng, Port* port, Frame frame,bool association=false);
 
     // отключение конца: все летящие к нему кадры умирают
-    void detach(int whichEnd) { if(halfMac||shaped[0]||shaped[1])flush();else epoch[1 - whichEnd]++; end[whichEnd] = nullptr; }
+    void detach(int whichEnd) { if(air||halfMac||shaped[0]||shaped[1])flush();else epoch[1 - whichEnd]++; end[whichEnd] = nullptr; }
 };
 
 inline bool Port::halfDuplex() const {
@@ -322,10 +322,11 @@ inline void Link::transmit(Engine& eng,Port* port,Frame frame,bool association) 
         job.access=association?phy::Access::Management:phy::category(frame.data(),frame.size(),wifi.trustDscp);
         job.difs=wifi.aifs(job.access);job.duration=wifi.duration(frame.size(),bps,group,association);
         job.ack=wifi.response(group,association,propagation);
+        job.cfEnd=wifi.cfEndDuration();
         job.group=group;
-        job.propagation=propagation;job.sifs=wifi.sifs();job.bytes=wifi.psduBytes(frame.size(),association);
+        job.propagation=propagation;job.sifs=wifi.sifs();job.bytes=wifi.psduBytes(frame.size(),association,group);
         job.ackLoss=phy::AirFormat::per(14,dir?wifiBasicMargin:wifiBasicUpMargin);
-        if(!group&&!association&&wifi.psduBytes(frame.size(),false)>wifi.rtsThreshold[dir]){
+        if(!group&&!association&&wifi.mpduBytes(frame.size(),false)>wifi.rtsThreshold[dir]){
             const double rts=phy::AirFormat::per(20,dir?wifiBasicUpMargin:wifiBasicMargin);
             const double cts=phy::AirFormat::per(14,dir?wifiBasicMargin:wifiBasicUpMargin);
             job.protect(wifi,propagation,rts);job.ctsLoss=cts;

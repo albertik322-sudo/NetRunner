@@ -1,6 +1,7 @@
 // Window-local test events. Never move the desktop cursor or type into another application.
 #include <QQuickWindow>
 #include <QQuickItem>
+#include <QPointer>
 #include <QQuickTextDocument>
 #include <QTextBlock>
 #include <QTextDocument>
@@ -898,6 +899,30 @@ int runInteractions(QQuickWindow* w,Bridge* b){
         click("o6Tab1");click("o6Exports");settle(250);expect(action("o6Always"),"restore saved external source");
         click("o6Announce");click("o6ApplySource");b->advance(SEC);settle(470);
         expect(def().isEmpty()&&!learned(),"OSPFv3 default retracted");
+        click("o6Tab2");settle(210);click("o6Areas");settle(250);
+        expect(action("o6Stub")&&!action("fieldСтоимость выхода"),"OSPFv3 area editor");
+        if(!action("o6Stub"))return 7;
+        click("o6Stub");settle(120);
+        expect(action("fieldСтоимость выхода"),"cost is available on an area border");
+        click("fieldСтоимость выхода");key(Qt::Key_A,"",Qt::ControlModifier);type("17");
+        click("o6ApplyArea");b->advance(10*SEC);settle(590);
+        expect(num(o6()["stubs"].toMap(),"10")==17&&num(o6(),"full")==2,"only area 10 lost adjacency");
+        b->execute(3,"enable\nconf t\nipv6 router ospf 1\narea 10 stub\nend");
+        b->advance(15*SEC);settle(620);
+        auto branchCost=[&](){
+            for(auto raw:b->ipv6Info(3)["table"].toList()){
+                auto entry=raw.toMap();
+                if(str(entry,"origin")=="I"&&num(entry,"prefix")==0)return num(entry,"metric");
+            }
+            return -1;
+        };
+        expect(branchCost()==19&&num(o6(),"full")==3,"OSPFv3 branch default from border");
+        click("o6Areas");settle(230);
+        expect(action("fieldСтоимость выхода"),"saved stub and cost");
+        click("o6Stub");click("o6ApplyArea");
+        b->execute(3,"enable\nconf t\nipv6 router ospf 1\nno area 10 stub\nend");
+        b->advance(20*SEC);settle(620);
+        expect(o6()["stubs"].toMap().isEmpty()&&branchCost()<0&&num(o6(),"full")==3,"remove stub default");
         click("o6Tab1");click("o6AllRoutes");settle(300);
         expect(prop("section")=="ipv6"&&action("v6OpenOspf"),"IPv6 route shortcut");
         click("v6OpenOspf");settle(290);
@@ -1098,6 +1123,24 @@ int runInteractions(QQuickWindow* w,Bridge* b){
         expect(item("bgpHops")&&item("bgpFromPort"),"external hop count and source");
         click("bgpPassive");click("applyBgpPeer");b->advance(18*SEC);settle(500);
         expect(num(peer(),"multihop")==2&&flag(peer(),"passive")&&str(peer(),"state")=="Established","passive eBGP reconnects with multihop TTL");
+        click("editBgp-192.0.2.2");settle(150);
+        auto classic=item("bgpClassic");
+        expect(classic&&classic->isVisible(),"BGP compatibility in connection settings");
+        if(!classic||!classic->isVisible())return 7;
+        // findItem deliberately skips disabled controls. Track the same
+        // visible checkbox across the transition, including its lifetime.
+        QPointer<QQuickItem> offer6=item("bgpEnable6");
+        expect(offer6&&offer6->isEnabled(),"BGP can offer IPv6 before compatibility");
+        click("bgpClassic");settle(110);
+        expect(offer6&&offer6->isVisible()&&!offer6->isEnabled(),"classic BGP cannot offer IPv6");
+        click("applyBgpPeer");b->advance(18*SEC);settle(500);
+        expect(flag(peer(),"classic")&&!flag(peer(),"as4")&&!flag(peer(),"refresh")&&str(peer(),"state")=="Established","two-byte BGP session");
+        click("editBgp-192.0.2.2");settle(150);
+        expect(item("bgpClassic")&&item("bgpClassic")->property("checked").toBool(),"classic mode restored in form");
+        click("bgpClassic");settle(110);
+        expect(item("bgpEnable6"),"IPv6 can be offered again");
+        click("applyBgpPeer");b->advance(18*SEC);settle(500);
+        expect(!flag(peer(),"classic")&&flag(peer(),"as4")&&flag(peer(),"refresh")&&str(peer(),"state")=="Established","BGP extensions restored");
         show("reflectPath");
         expect(item("pathReason0")&&b->presetKey()=="23-reflector","guided reflection path");
         expect(str(b->info(3)["bgp"].toMap()["paths"].toList().value(0).toMap(),"originator")=="10.0.0.5","originator preserved");
@@ -1798,8 +1841,17 @@ int runInteractions(QQuickWindow* w,Bridge* b){
         }
         time(35);act();end();
         start(16);for(int i=0;i<3;i++){
-            act();if(!i)choice("stpPriority",1);
-            click("rapidTree");click("applyTree");next();
+            act();
+            if(!i)choice("stpPriority",1);
+            click("rapidTree");
+            if(!i){
+                b->changed();settle(85);
+                expect(item("stpPriority")&&item("stpPriority")->property("currentIndex").toInt()==1,
+                       "retain pending STP priority across an unrelated update");
+                expect(item("rapidTree")&&item("rapidTree")->property("checked").toBool(),
+                       "retain pending rapid mode across an unrelated update");
+            }
+            click("applyTree");next();
         }
         time(8);act();end();
         start(19);

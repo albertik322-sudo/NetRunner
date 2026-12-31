@@ -1,6 +1,7 @@
 #include "Cli.h"
 #include "Ipv6.h"
 #include "Ospf6.h"
+#include "SwitchL2.h"
 #include <iostream>
 using namespace net;
 static int checks=0,failures=0;
@@ -220,6 +221,14 @@ static void rr(){
     auto route=f.ls.lookup(f.target);
     EXPECT(f.l.bgp6Table.count(k)&&route&&route->origin=='B'&&route->distance==200&&route->gateway==f.ms.ports.at(0).link());
     EXPECT(f.ping6());
+    // An off-link optional address has no local scope. Resolve the global
+    // next hop through OSPFv3 even if the ignored bytes match our own LL.
+    auto remote=p.session.received6.at(k);remote.local=f.ls.ports.at(1).link();
+    size_t pos=0;auto record=bgp::pack6(bgp::base6(&remote,true),{k},pos);
+    EXPECT(record.size()>=23);if(record.size()<23)return;
+    f.l.bgpMessage(f.M,p,bgp::Update,record.data()+19,record.size()-19);f.run(100*MS);
+    route=f.ls.lookup(f.target);
+    EXPECT(p.session.received6.at(k).local==remote.local&&route&&route->gateway==f.ms.ports.at(0).link()&&f.ping6());
     auto id=p.session.connection;
     // A passive interface still advertises its connected prefix. Removing
     // it from OSPF entirely also removes the route to the reflected exit.
@@ -259,7 +268,14 @@ static void policies(){
     EXPECT(p.session.rejected==2&&!p.session.received6.count(k));
     path.path.clusters.clear();path.path.originator=l.bgpRid();inject(path);
     EXPECT(p.session.rejected==3&&!p.session.received6.count(k));
-    path.path.originator={};path.global=addr("2001:db8:11::1");inject(path);
+    path.path.originator={};path.local=f.ls.ports.at(1).link();inject(path);
+    EXPECT(p.session.received6.count(k)&&!l.bgp6Table.count(k)&&!f.ls.lookup(f.target));
+    EXPECT(l.bgp6Why(k,f.M).find("link-local")!=std::string::npos);
+    // Link-local scope is per interface. An equal address on another
+    // interface does not designate this router on the incoming link.
+    path.local=f.ls.ports.at(0).link();inject(path);
+    EXPECT(l.bgp6Table.count(k)&&l.bgp6Table.at(k).gateway==path.local);
+    path.local=f.ms.ports.at(0).link();path.global=addr("2001:db8:11::1");inject(path);
     EXPECT(!l.bgp6Table.count(k)); // local next hop never resolves
     EXPECT(l.bgpRefresh(f.M,true));f.run();EXPECT(f.ping6()&&p.session.connection==id);
 }
@@ -313,6 +329,11 @@ static void multipath6(bool internal){
     config(cli,mode+cmd+" 2\nend");ports(2);
     auto winner=f.m.bgp6Table.at(key).best.from;
     EXPECT(f.m.bgp6Why(key,winner==f.L?f.R:f.L).find("ECMP")!=std::string::npos);
+    if(internal){
+        // FRR maximum-paths ibgp without the optional equal-cluster-length.
+        auto& path=f.m.bgpPeers.at(f.L).session.received6.at(key).path;
+        path.clusters.push_back(ip("10.91.0.1").v);ports(2);
+    }
     f.l.bgp6Networks.erase(key);ports(1);
     f.l.bgp6Networks.insert(key);ports(2);
     config(cli,mode+"no "+cmd+"\nend");ports(1);
@@ -343,6 +364,48 @@ static void batches(){
     EXPECT(f.ping6());
 }
 #include "BgpNative.inc"
+static void sharedNext6(){
+    // Put L, M and R on one Ethernet. R learns L's prefix over M but
+    // normally sends packets directly to L using L's link-local address.
+    SwitchL2 sw;Native f;
+    for(int i=0;i<3;++i)sw.addSwitchPort("Fa"+std::to_string(i));
+    f.assign(sw);sw.stpEnabled=false;
+    f.m.ports[1]->link=nullptr;
+    f.cables[1]=connect(f.l.ports[1].get(),sw.ports[0].get());
+    f.cables[2]=connect(f.m.ports[0].get(),sw.ports[1].get());
+    f.wire(f.r,0,sw,2);
+    const auto dst=addr("2001:db8:11::3");
+    f.rs.configure(0,manual("2001:db8:11::3"));
+    f.pair();f.bind(f.r,f.v,f.m);f.bind(f.m,dst,f.r);
+    f.run(8*SEC);
+    auto& inbound=f.m.bgpPeers.at(f.u);auto& outbound=f.m.bgpPeers.at(dst);
+    auto& receiver=f.r.bgpPeers.at(f.v).session;
+    const auto k=f.keyA;const auto connection=receiver.connection;
+    EXPECT(connection&&receiver.received6.count(k)&&inbound.session.received6.count(k));
+    if(!receiver.received6.count(k)||!inbound.session.received6.count(k))return;
+    const auto original=inbound.session.received6.at(k);
+    EXPECT(receiver.received6.at(k).global==f.u&&receiver.received6.at(k).local==f.ls.ports.at(1).link());
+    EXPECT(f.ping6());
+    auto update=[&](bgp::Path6 path){
+        size_t pos=0;auto record=bgp::pack6(bgp::base6(&path,false),{k},pos);
+        EXPECT(record.size()>=23);if(record.size()<23)return;
+        f.m.bgpMessage(f.u,inbound,bgp::Update,record.data()+19,record.size()-19);
+        f.run(SEC);
+        EXPECT(f.m.bgp6Table.count(k)&&f.m.bgp6Table.at(k).gateway==path.local);
+    };
+    auto loop=original;loop.global=dst;loop.local=f.rs.ports.at(0).link();
+    for(bool self:{false,true}){
+        outbound.self6=self;
+        update(loop);
+        EXPECT(!outbound.session.sent6.count(k)&&!receiver.received6.count(k)&&!f.r.bgp6Table.count(k));
+        update(original);
+        EXPECT(receiver.connection==connection&&receiver.received6.count(k));
+        if(!receiver.received6.count(k))return;
+        const auto& path=receiver.received6.at(k);
+        EXPECT(path.global==(self?f.v:f.u)&&path.local==(self?f.ms.ports.at(0).link():original.local));
+        EXPECT(f.ping6());
+    }
+}
 static void crossedUpdates(bool limit){
     using bgp::Bytes;
     // Both routers initiate TCP. The first SYN from L is lost, so the
@@ -406,4 +469,4 @@ static void nativeHold(){
     f.run(1);EXPECT(!session.connection&&session.state==bgp::Active);
     f.run(MS*2);EXPECT(!f.l.bgp6Table.count(f.keyB)&&f.l.bgp6Installed.empty());
 }
-int main(){crossedUpdates(false);crossedUpdates(true);nativeHold();codec();direct();rr();policies();equalProviders6();multipath6(false);multipath6(true);batches();pure();configuration();multihop6();mixedTransport();requiredFamily();std::cout<<checks<<" MP-BGP checks, "<<failures<<" failures\n";return failures?1:0;}
+int main(){sharedNext6();crossedUpdates(false);crossedUpdates(true);nativeHold();codec();direct();rr();policies();equalProviders6();multipath6(false);multipath6(true);batches();pure();configuration();multihop6();mixedTransport();requiredFamily();std::cout<<checks<<" MP-BGP checks, "<<failures<<" failures\n";return failures?1:0;}

@@ -60,7 +60,7 @@ struct Site {
     v6::Stack provider{isp,e},edge{ce,e},first{a,e},second{b,e},server{s,e};
     std::unique_ptr<Link> cable[4];
     int offered=0,newLease=0,renew=0,rebind=0,release=0,withdrawals=0,announcements=0,errors=0;
-    int solicitHint=0,empty=0;bool mixed=false,via=false;
+    int solicitHint=0,empty=0;bool mixed=false,via=false,deprecated=false;
     A left(){return ip("2001:db8:500:1::").eui(a.nic().mac);}
     A right(){return ip("2001:db8:500:19::").eui(b.nic().mac);}
     A target=ip("2001:db8:20::7");
@@ -82,7 +82,11 @@ struct Site {
                 EXPECT(block.live(s.time));
                 EXPECT(block.network.contains(A::read(p+j+16),block.bits));
                 EXPECT(valid<=5400&&preferred<=2700&&preferred<=valid);
-                EXPECT(s.time+valid*SEC<=block.valid+MS&&s.time+preferred*SEC<=block.preferred+MS);
+                EXPECT(s.time+valid*SEC<=block.valid+MS);
+                // After deprecation the advertised preferred lifetime is
+                // zero, even if the preferred deadline is long past.
+                if(s.time>=block.preferred){EXPECT(!preferred);deprecated=true;}
+                else EXPECT(s.time+preferred*SEC<=block.preferred+MS);
                 ++announcements;
             }
         }
@@ -102,6 +106,14 @@ struct Site {
         if(d->type==5)++renew;
         if(d->type==6)++rebind;
         if(d->type==8)++release;
+    }
+    void respond(const D& d){
+        auto& service=provider.ports.at(0);auto& p=edge.ports.at(0);
+        auto msg=d.encode(true);v6::Bytes udp(8);
+        wr16(udp.data(),547);wr16(udp.data()+2,546);wr16(udp.data()+4,uint16_t(msg.size()+8));
+        udp.insert(udp.end(),msg.begin(),msg.end());
+        auto packet=v6::Header{service.link(),p.link(),v6::UDP,64}.packet(udp);
+        ce.receive6(0,packet.data(),packet.size(),isp.ports[0]->mac);
     }
     void run(Ns d=SEC){EXPECT(e.runUntil(e.now()+d,150000));}
     Site(bool relay=false,int mode=v6::Automatic,bool lans=true):via(relay){
@@ -296,8 +308,259 @@ static void crowded(int bits,int naCount){
         EXPECT(y.ip==ip("2001:db8:10::100")&&p.prefixes.size()==2);
     }
 }
+static void relayStatus(){
+    Site m(true,v6::Managed,false);m.run(8*SEC);
+    auto& p=m.provider.ports.at(0);auto& edge=m.edge.ports.at(0);
+    auto& c=edge.client;auto old=c.pd.valid;
+    m.server.remotePools.clear(); // inject two different Replies to a real Renew
+    EXPECT(m.edge.renew(0));m.run(20*MS);
+    EXPECT(c.operation==5&&p.pendingPd.size()==1&&p.prefixes.size()==1);
+    if(p.pendingPd.size()!=1||p.prefixes.size()!=1)return;
+    auto previous=p.prefixes.begin()->second.expires;
+    auto reply=[&](uint16_t messageStatus){
+        D d;d.type=7;d.xid=c.xid;d.server=c.server;
+        d.client=p.pendingPd.begin()->first;d.client.resize(d.client.size()-4);
+        d.ia=true;d.iaid=1;d.status=2;d.messageStatus=messageStatus;
+        d.pd.push_back({1,30,45,0,{{c.pd.network,c.pd.bits,60,90}}});
+        v6::Relay r;r.type=13;r.link=p.cfg.ip;r.peer=edge.link();r.inner=d.encode(true);
+        auto msg=r.encode();v6::Bytes udp(8);
+        wr16(udp.data(),547);wr16(udp.data()+2,547);wr16(udp.data()+4,uint16_t(msg.size()+8));
+        udp.insert(udp.end(),msg.begin(),msg.end());
+        auto target=m.provider.ports.at(1).cfg.ip;
+        auto packet=v6::Header{m.target,target,v6::UDP,64}.packet(udp);
+        m.isp.receive6(1,packet.data(),packet.size(),m.s.nic().mac);
+        m.run(20*MS);
+    };
+    reply(1); // UnspecFail leaves both the route and the pending transaction intact.
+    EXPECT(c.operation==5&&c.pd.valid==old&&p.pendingPd.size()==1);
+    EXPECT(p.prefixes.size()==1&&p.prefixes.begin()->second.expires==previous);
+    if(p.pendingPd.empty())return;
+    reply(2); // NoAddrsAvail concerns IA_NA. The IA_PD grant still works.
+    EXPECT(!c.operation&&c.pd.valid>old&&edge.owns(c.ip)&&c.addressUntil==old);
+    EXPECT(p.pendingPd.empty()&&p.prefixes.size()==1&&p.prefixes.begin()->second.expires>previous);
+}
+static void partialRenew(){
+    // A Reply with only one requested IA updates that lease while the other
+    // keeps its previous deadline. Retry the missing IA at the normal rate.
+    for(int operation:{5,6})for(bool prefixMissing:{true,false}){
+        Site m(false,v6::Managed,false);
+        auto cfg=m.provider.ports.at(0).cfg;
+        cfg.lifetime=120;cfg.dhcpTimers=v6::LeaseTimers{120,60,105};
+        m.provider.configure(0,cfg);m.run(8*SEC);
+        auto& p=m.edge.ports.at(0);auto& c=p.client;
+        auto& service=m.provider.ports.at(0);
+        EXPECT(c.pd.live(m.e.now())&&p.owns(c.ip)&&m.mixed);
+        auto oldPrefix=c.pd.valid,oldAddr=c.addressUntil;
+        EXPECT(oldPrefix==oldAddr&&c.pd.preferred==oldPrefix);
+        EXPECT(c.t1+60*SEC==oldPrefix&&c.t2+15*SEC==oldPrefix);
+        service.cfg.advertise=v6::None;service.cfg.pdPool={};
+        D reply;auto server=c.server;
+        if(operation==6)server.back()^=1;
+        m.cable[0]->observe=[&](const FrameSight& s){
+            m.observe(0,s);
+            auto& f=*s.frame;
+            if(f.size()<66||rd16(f.data()+12)!=ETH_IPV6||f.data()[20]!=v6::UDP)return;
+            auto d=D::parse(f.data()+62,f.size()-62);
+            if(d&&d->type==operation)reply=*d;
+        };
+        if(operation==5)EXPECT(m.edge.renew(0));
+        else m.run(c.t2-m.e.now());
+        m.run(20*MS);
+        EXPECT(reply.ia&&reply.pd.size()==1&&reply.type==operation);
+        if(!reply.ia||reply.pd.empty()||reply.pd.front().prefixes.empty())return;
+        auto next=c.next;auto xid=c.xid;
+        auto respond=[&](D d){
+            d.server=server;d.type=7;m.respond(d);
+        };
+        if(prefixMissing){
+            reply.pd.clear();reply.t1=30;reply.t2=45;reply.preferred=60;reply.valid=90;
+        }else{
+            reply.ia=false;
+            auto& ia=reply.pd.front();ia.t1=30;ia.t2=45;
+            ia.prefixes.front().preferred=60;ia.prefixes.front().valid=90;
+        }
+        respond(reply);
+        EXPECT(c.operation==operation&&c.next==next&&c.xid==xid);
+        EXPECT(c.pd.valid==(prefixMissing?oldPrefix:m.e.now()+90*SEC));
+        EXPECT(c.addressUntil==(prefixMissing?m.e.now()+90*SEC:oldAddr));
+        auto& sent=operation==5?m.renew:m.rebind;auto count=sent;
+        m.run(next-m.e.now()-MS);EXPECT(sent==count);
+        m.run(2*MS);EXPECT(sent==count+1&&c.xid==xid);
+        EXPECT(reply.ia&&reply.pd.size()==1&&!reply.pd.front().prefixes.empty());
+        if(!reply.ia||reply.pd.empty()||reply.pd.front().prefixes.empty())return;
+        // The retry receives both IAs and a WAN replacement. Preserve PD,
+        // withdraw just the named address and perform DAD on the new one.
+        reply.withdrawn=c.ip;reply.withdrawalFirst=prefixMissing;
+        reply.ip=ip("2001:db8:10::201");reply.preferred=60;reply.valid=90;
+        auto& ia=reply.pd.front();ia.t1=reply.t1=30;ia.t2=reply.t2=45;
+        ia.prefixes.front().preferred=60;ia.prefixes.front().valid=90;
+        respond(reply);
+        EXPECT(!c.operation&&c.server==server&&!p.find(reply.withdrawn)&&c.ip==reply.ip);
+        EXPECT(c.addressUntil==c.pd.valid&&c.pd.valid==m.e.now()+90*SEC);
+        m.run(2*SEC);EXPECT(p.owns(reply.ip)&&c.pd.live(m.e.now()));
+    }
+}
+static void renumberTogether(){
+    // Both IAs in a Reply describe one WAN transition. Do not assign a LAN
+    // from a block that overlaps the WAN after the IAADDRs are applied.
+    enum Scenario {NewWan,OldWan,RetainedWan,ExistingBlock,FullWan};
+    for(auto scenario:{NewWan,OldWan,RetainedWan,ExistingBlock,FullWan}){
+        Site m(false,v6::Managed);m.run(8*SEC);
+        auto& p=m.edge.ports.at(0);auto& c=p.client;
+        auto& service=m.provider.ports.at(0);
+        EXPECT(p.owns(c.ip)&&c.pd.live(m.e.now())&&service.pool.size()==1);
+        if(service.pool.empty())return;
+        auto old=c.ip;auto block=c.pd;
+        service.cfg.advertise=v6::None;service.cfg.pdPool={};
+        EXPECT(m.edge.renew(0));m.run(20*MS);
+        D d;d.type=7;d.xid=c.xid;d.server=c.server;
+        d.client=service.pool.begin()->first;d.client.resize(d.client.size()-4);
+        d.ia=true;d.iaid=1;d.t1=30;d.t2=45;d.preferred=60;d.valid=90;
+        d.ip=scenario==ExistingBlock?ip("2001:db8:500:1::21"):ip("2001:db8:30::21");
+        if(scenario!=RetainedWan)d.withdrawn=old;
+        auto net=(scenario==NewWan||scenario==ExistingBlock?d.ip:old).network(56);
+        if(scenario==FullWan){
+            for(unsigned n=1;p.addresses.size()<16;++n)
+                p.addresses.push_back({ip("2001:db8:40::"+std::to_string(n)),64,v6::Autoconf,v6::Preferred});
+            d.withdrawn={};net=ip("2001:db8:600::");
+        }
+        d.pd.push_back({1,30,45,0,{{net,56,60,90}}});
+        m.respond(d);
+        if(scenario==FullWan){
+            EXPECT(!c.operation&&c.ip==old&&p.owns(old)&&!p.find(d.ip));
+            EXPECT(c.pd.network==net&&c.pd.valid==m.e.now()+90*SEC&&c.addressUntil==block.valid);
+            continue;
+        }
+        EXPECT(!c.operation&&c.ip==d.ip&&c.addressUntil==m.e.now()+90*SEC);
+        EXPECT(p.owns(old)==(scenario==RetainedWan));
+        if(scenario==OldWan)EXPECT(c.pd.network==net&&c.pd.valid==c.addressUntil);
+        else if(scenario==ExistingBlock)EXPECT(!c.pd.bits);
+        else EXPECT(c.pd.network==block.network&&c.pd.valid==block.valid);
+        m.run(2*SEC);EXPECT(p.owns(d.ip));
+        auto& lan=m.edge.ports.at(1).lan;
+        if(scenario==ExistingBlock)EXPECT(!lan.bits);
+        else EXPECT(lan.bits&&c.pd.network.contains(lan.network,c.pd.bits));
+    }
+}
+static void partialRebindDecline(){
+    // RFC 9915 §18.2.8. The provider that supplied the WAN address can
+    // differ from the one that originally delegated the downstream block.
+    Site m(false,v6::Managed);
+    auto cfg=m.provider.ports.at(0).cfg;
+    cfg.lifetime=180;cfg.dhcpTimers=v6::LeaseTimers{120,60,105};
+    m.provider.configure(0,cfg);m.run(8*SEC);
+    auto& p=m.edge.ports.at(0);auto& c=p.client;auto& service=m.provider.ports.at(0);
+    auto old=c.ip;auto block=c.pd;auto original=c.server;
+    EXPECT(p.owns(old)&&block.live(m.e.now())&&!original.empty());
+    if(original.empty()||c.t2<=m.e.now())return;
+    service.cfg.advertise=v6::None;service.cfg.pdPool={};
+    D rebind,decline;A source;
+    m.cable[0]->observe=[&](const FrameSight& s){
+        m.observe(0,s);auto& f=*s.frame;
+        if(f.size()<66||rd16(f.data()+12)!=ETH_IPV6||f.data()[20]!=v6::UDP)return;
+        auto d=D::parse(f.data()+62,f.size()-62);
+        if(d&&d->type==6)rebind=*d;
+        if(d&&d->type==9){decline=*d;source=A::read(f.data()+22);}
+    };
+    m.run(c.t2-m.e.now()+20*MS);
+    EXPECT(rebind.type==6&&rebind.ia&&rebind.ip==old&&rebind.pd.size()==1&&rebind.server.empty());
+    if(rebind.type!=6)return;
+    D reply=rebind;reply.type=7;reply.server=original;reply.server.back()^=0x40;
+    reply.ip=ip("2001:db8:10::201");reply.pd.clear();
+    reply.preferred=120;reply.valid=180;reply.t1=60;reply.t2=105;
+    service.addresses.push_back({reply.ip,64,v6::Static,v6::Preferred});
+    auto next=c.next;
+    m.respond(reply);
+    EXPECT(c.operation==6&&c.xid==rebind.xid&&c.next==next&&p.owns(old));
+    EXPECT(c.pd.network==block.network&&c.pd.valid==block.valid&&c.pd.preferred==block.preferred);
+    m.run(2*SEC);
+    EXPECT(decline.type==9&&decline.xid!=reply.xid&&decline.client==rebind.client);
+    EXPECT(decline.server==reply.server&&decline.server!=original);
+    EXPECT(decline.ia&&decline.iaid==rebind.iaid&&decline.ip==reply.ip&&decline.pd.empty());
+    EXPECT(source==p.link()&&source!=reply.ip&&!p.owns(reply.ip)&&p.owns(old));
+    D ack;ack.type=7;ack.xid=decline.xid;ack.client=decline.client;ack.server=original;
+    m.respond(ack);EXPECT(c.operation==9);
+    // T2 has passed. Ask all providers again instead of trying to
+    // renew the surviving block with the issuer of the rejected address.
+    rebind={};ack.server=reply.server;m.respond(ack);m.run(20*MS);
+    EXPECT(c.operation==6&&c.ip.empty()&&p.owns(old));
+    EXPECT(rebind.type==6&&rebind.xid!=decline.xid&&rebind.server.empty()&&rebind.ip.empty());
+    EXPECT(rebind.pd.size()==1&&rebind.pd.front().prefixes.size()==1&&
+           rebind.pd.front().prefixes.front().network==block.network);
+    EXPECT(c.pd.network==block.network&&c.pd.valid==block.valid&&c.pd.preferred==block.preferred);
+    EXPECT(m.edge.ports.at(1).lan.valid==block.valid&&m.first.owns(m.left()));
+    m.run(block.valid-m.e.now()+MS);
+    EXPECT(m.deprecated&&!c.pd.bits&&!m.edge.ports.at(1).lan.bits&&!p.find(old));
+}
+static void reissuedAfterDecline(){
+    // A provider can offer the same WAN address again after a Decline.
+    // The failed DAD belongs to the old lease, not to the new assignment.
+    enum Scenario {FreeAgain,StillTaken,StaticConflict,Replacement};
+    for(auto scenario:{FreeAgain,StillTaken,StaticConflict,Replacement}){
+        Site m(false,v6::Managed);m.run(8*SEC);
+        auto& p=m.edge.ports.at(0);auto& c=p.client;
+        auto& service=m.provider.ports.at(0);
+        EXPECT(p.owns(c.ip)&&c.pd.live(m.e.now())&&service.pool.size()==1);
+        if(service.pool.empty())return;
+        auto block=c.pd;
+        service.cfg.advertise=v6::None;service.cfg.pdPool={};
+        EXPECT(m.edge.renew(0));m.run(20*MS);
+        D d;d.type=7;d.xid=c.xid;d.server=c.server;
+        d.client=service.pool.begin()->first;d.client.resize(d.client.size()-4);
+        d.ia=true;d.iaid=1;d.t1=30;d.t2=45;d.preferred=60;d.valid=90;
+        d.withdrawn=c.ip;d.withdrawalFirst=scenario==FreeAgain;d.ip=ip("2001:db8:10::201");
+        auto old=c.ip;auto expires=c.addressUntil;
+        if(scenario==Replacement){
+            d.withdrawn={}; // The previous usable WAN lease must survive.
+            p.addresses.push_back({ip("2001:db8:40::ff"),64,v6::Static,v6::Duplicate});
+        }
+        d.pd.push_back({1,30,45,0,{{block.network,block.bits,60,90}}});
+        if(scenario==StaticConflict){
+            p.addresses.push_back({d.ip,64,v6::Static,v6::Duplicate});
+            m.respond(d);m.run(2*SEC);
+            auto a=p.find(d.ip);
+            EXPECT(a&&a->origin==v6::Static&&a->state==v6::Duplicate&&!a->valid);
+            EXPECT(!p.find(d.withdrawn)&&c.ip.empty()&&c.pd.network==block.network);
+            continue;
+        }
+        service.addresses.push_back({d.ip,64,v6::Static,v6::Preferred});
+        m.respond(d);m.run(2*SEC);
+        EXPECT(c.operation==9&&(scenario==Replacement?p.owns(old):!p.find(old))&&!p.owns(d.ip));
+        EXPECT(p.find(d.ip)&&p.find(d.ip)->state==v6::Duplicate);
+        D ack;ack.type=7;ack.xid=c.xid;ack.server=d.server;ack.client=d.client;
+        m.respond(ack);m.run(20*MS);
+        EXPECT(c.operation==5&&c.ip.empty()&&c.pd.network==block.network);
+        if(scenario==FreeAgain){
+            auto& list=service.addresses;
+            list.erase(std::remove_if(list.begin(),list.end(),[&](auto& a){return a.ip==d.ip;}),list.end());
+        }
+        // A retry must reuse the failed slot even when all slots are taken.
+        for(unsigned n=1;p.addresses.size()<16;++n)
+            p.addresses.push_back({ip("2001:db8:40::"+std::to_string(n)),64,v6::Static,v6::Preferred});
+        d.xid=c.xid;d.withdrawn={};d.withdrawalFirst=false;
+        if(scenario==Replacement){
+            auto declined=d.ip;d.ip=ip("2001:db8:10::202");
+            m.respond(d);
+            EXPECT(p.find(d.ip)&&p.find(d.ip)->state==v6::Tentative&&!p.find(declined));
+            EXPECT(p.addresses.size()==16&&p.find(ip("2001:db8:40::ff")));
+            m.run(2*SEC);
+            EXPECT(!c.operation&&c.ip==d.ip&&p.owns(d.ip)&&p.owns(old));
+            EXPECT(p.find(old)&&p.find(old)->valid==expires&&c.pd.network==block.network);
+            m.run(expires-m.e.now()+MS);
+            EXPECT(!p.find(old)&&p.owns(d.ip)&&c.pd.live(m.e.now()));
+            continue;
+        }
+        m.respond(d);
+        EXPECT(p.find(d.ip)&&p.find(d.ip)->state==v6::Tentative&&!p.owns(d.ip));
+        m.run(2*SEC);
+        EXPECT(p.addresses.size()==16&&c.pd.network==block.network&&m.edge.ports.at(1).lan.bits==64);
+        if(scenario==FreeAgain)EXPECT(!c.operation&&c.ip==d.ip&&p.owns(d.ip));
+        else EXPECT(c.operation==9&&!p.owns(d.ip));
+    }
+}
 int main(){
     codec();crowded(56,3);crowded(55,1);
+    partialRenew();relayStatus();renumberTogether();reissuedAfterDecline();partialRebindDecline();
     for(bool relay:{false,true}){
         path(relay,v6::Automatic);path(relay,v6::Managed);
         renumber(relay);release(relay);

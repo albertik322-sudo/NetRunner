@@ -93,8 +93,12 @@ void Router::vpnChoose(){
         if(!prev.service||bgpBetter(v.best,prev.best))prev=std::move(v);
     }
     using Key=std::pair<std::string,mpls::Prefix>;
+    // Different RDs can collapse into the same IP prefix after RT import
+    // (RFC 4364 §4.3). Reapply the per-neighbor-AS MED step here too:
+    // comparing MED pairwise across an RD-ordered list is not transitive.
+    struct Candidate {VpnBest* row=nullptr;mpls::Stack stack;};
+    std::map<Key,std::map<uint32_t,Candidate>> imports;
     std::map<Key,mpls::Route> next;
-    std::map<Key,VpnBest*> selected;
     for(auto& [key,row]:vpnTable){
         auto& b=row.best;
         if(!b.from.present())continue;
@@ -127,16 +131,20 @@ void Router::vpnChoose(){
                 int i=direct(local.next,local.labels.empty()?name:"");
                 if(i>=0&&ifaces[i].ip!=local.next&&(local.labels.empty()||ifaces[i].mpls))continue;
             }
-            auto& prev=selected[k];
-            if(prev&&!bgpBetter(b,prev->best))continue;
-            prev=&row;
-            auto& entry=next[k];entry={name,prefix,b.next,stack};
-            auto old=labels.vpnRoutes.find(k);
-            if(old!=labels.vpnRoutes.end()&&entry.labels==old->second.labels&&entry.next==old->second.next)
-                entry.hits=old->second.hits;
+            auto& prev=imports[k][neighborAs(b.path)];
+            if(!prev.row||bgpBetter(b,prev.row->best))prev={&row,stack};
         }
     }
-    for(auto& [k,row]:selected)row->active.insert(k.first);
+    for(auto& [k,byAS]:imports){
+        auto& winner=std::min_element(byAS.begin(),byAS.end(),[](const auto& a,const auto& b){
+            return bgpBetter(a.second.row->best,b.second.row->best);
+        })->second;
+        winner.row->active.insert(k.first);
+        auto& entry=next[k];entry={k.first,k.second,winner.row->best.next,std::move(winner.stack)};
+        auto old=labels.vpnRoutes.find(k);
+        if(old!=labels.vpnRoutes.end()&&entry.labels==old->second.labels&&entry.next==old->second.next)
+            entry.hits=old->second.hits;
+    }
     labels.vpnRoutes=std::move(next);
 }
 void Router::vpnExport(Ipv4 address,bgp::Peer& peer,bool force){
@@ -145,15 +153,10 @@ void Router::vpnExport(Ipv4 address,bgp::Peer& peer,bool force){
     std::map<bgp::VpnKey,bgp::VpnPath> desired;
     for(auto& [key,v]:vpnTable){
         auto& best=v.best;
-        if(best.from==address||!bgpPermits(peer,key.prefix,false)||best.path.communities.count(bgp::noAdvertise))continue;
-        auto path=best.path;
-        if(best.from.present()){
-            auto source=bgpPeers.find(best.from);
-            if(!peer.client&&(source==bgpPeers.end()||!source->second.client))continue;
-            if(!path.originator.v)path.originator=best.router;
-            if(path.originator==s.remoteId||path.clusters.size()>=256)continue;
-            path.clusters.insert(path.clusters.begin(),bgpCluster().v);
-        }else path.next=s.local.ip;
+        if(best.from==address||best.path.next==address||!bgpPermits(peer,key.prefix,false))continue;
+        bgp::Path path;bool reflected=false;
+        if(!advertisePath(*this,best,peer,path,reflected))continue;
+        if(!reflected)path.next=s.local.ip;
         desired[key]={std::move(path),v.service};
     }
     const auto now=eng->now();

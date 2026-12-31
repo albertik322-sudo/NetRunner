@@ -207,14 +207,16 @@ void Router::bgpExport(Ipv4 address,bgp::Peer& peer,bool force){
     auto& s=peer.session;
     std::map<Prefix,bgp::Path> desired;
     for(auto& [key,best]:bgpTable){
-        if(best.from==address||!bgpPermits(peer,key,false))continue;
+        // A third-party next hop may itself be a BGP peer on this LAN.
+        // Sending back its route, even with next-hop-self, creates a loop.
+        if(best.from==address||best.path.next==address||!bgpPermits(peer,key,false))continue;
         bgp::Path path;
         bool reflected=false;
         if(!advertisePath(*this,best,peer,path,reflected))continue;
         if(!reflected){
             // An eBGP route learned on this multi-access link can retain a
             // third-party next hop. The neighbor can override this with self.
-            bool shared=!internal&&!best.internal&&best.from.present()&&best.next==best.path.next&&best.next.v&&best.next!=address&&
+            bool shared=!internal&&!best.internal&&best.from.present()&&best.next==best.path.next&&best.next.v&&
                 direct(address)>=0&&direct(address)==direct(best.next);
             if((!internal&&!shared)||peer.nextHopSelf||!best.from.present())path.next=s.local.ip;
         }

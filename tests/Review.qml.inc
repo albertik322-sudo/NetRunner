@@ -23,6 +23,13 @@
                 item.fill()
             }
             item.poll()
+        }else if(name==="ospf6Stub"||name==="ospf6StubDark"){
+            Qt.callLater(()=>sceneItem(inspector,"o6Areas")?.clicked())
+        }else if(name==="bgpClassic"||name==="bgpClassicDark"){
+            Qt.callLater(()=>{
+                const toggle=sceneItem(inspector,"bgpClassic")
+                if(toggle)revealGoal(toggle)
+            })
         }else if(name==="bgpPaths"){
             const item=sceneItem(inspector,"bgpPane")
             if(item)item.page=2
@@ -289,6 +296,14 @@
             if(name==="areaDB"||name==="reflectPath"||name==="reflectList")trySample(sample.steps[name==="reflectList"?3:1])
             return
         }
+        if(name==="bgpClassic"||name==="bgpClassicDark"){
+            Theme.dark=name==="bgpClassicDark"
+            sim.openPreset("07-cities")
+            sim.configure(3,{op:"protocol",kind:"bgp",mode:"neighbor",asn:"64550",address:"192.0.2.2",classic:true})
+            gotoIssue({id:3,section:"protocols",protocol:"bgp",pointer:{id:3,section:"protocols",part:"peer",extra:"192.0.2.2"}})
+            stage.fit();sim.play(true,5)
+            return
+        }
         if(["bgp","bgpForm","bgpPaths","bgpFilter","bgpPolicy","bgpLive"].includes(name)){
             sim.example(37)
             if(name!=="bgpForm"){
@@ -402,6 +417,13 @@
         if(name==="v6Reserve"){
             sim.openPreset("31-ospf6");stage.fit()
             trySample(sample.steps[8]);return
+        }
+        if(name==="ospf6Stub"||name==="ospf6StubDark"){
+            Theme.dark=name==="ospf6StubDark"
+            sim.openPreset("31-ospf6");stage.fit()
+            for(let uid of [3,4])sim.configure(uid,{op:"ipv6",action:"ospf",scope:"process",stubs:{"10":uid===4?17:1}})
+            trySample(["","","ospf6",4,"ports"])
+            sim.play(true,5)
         }
         if(name==="ospf6"){
             sim.openPreset("31-ospf6");stage.fit()

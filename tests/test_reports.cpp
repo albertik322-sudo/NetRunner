@@ -175,6 +175,7 @@ int main(int argc,char** argv){
         QObject::connect(&updates,&UpdateService::changed,&loop,[&](){if(updates.state()!="checking")loop.quit();});
         QTimer::singleShot(900,&loop,&QEventLoop::quit);
         if(updates.state()=="checking")loop.exec();
+        if(updates.state()!=expected)qWarning()<<"Update check expected"<<expected<<"got"<<updates.state();
         expect(updates.state()==expected,"injected check result");
     };
     expect(!s.captureUpdate(true)&&!s.captureUpdate(false)&&!s.deferred(),"no draft without update failure");
@@ -194,7 +195,9 @@ int main(int argc,char** argv){
     expect(s.state()=="sent"&&transport.data()==success&&!s.deferred(),"send exact comparison");
     exportFixture("update-ok");s.discard();
     const auto requests=transport.calls;
-    network.installed(NETTRACER_TEST_VERSION);
+    // The signed fixture always offers 1.10.0. Simulate a previous client
+    // throughout the failure and recovery, independently of the QA build.
+    network.installed("1.9.1");
     UpdateResponse dns;dns.failure=QNetworkReply::HostNotFoundError;
     runCheck(dns);
     expect(s.captureUpdate(false)&&s.canCompare()&&s.summary()["updateOnly"].toBool(),"dedicated update form");
@@ -257,6 +260,7 @@ int main(int argc,char** argv){
             transport.data()["failures"].toArray().last().toObject()["reason"]=="certificateDate","tls and windows comparison");
     s.discard();
     runCheck({updateFixture::good},"available");
+    expect(updates.version()=="1.10.0","recovery offers the signed 1.10.0 update to a 1.9.1 client");
     expect(s.captureUpdate(false)&&s.canCompare(),"check after recovery");
     s.send("Повтор успешен",false);waitForReply(s);
     expect(s.state()=="sent"&&transport.data()["verified"].toObject()["http"]==200&&

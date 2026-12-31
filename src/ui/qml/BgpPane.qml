@@ -1,3 +1,4 @@
+pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Layouts
 Column {
@@ -78,7 +79,8 @@ Column {
         nextSelf6.checked=!!p.self6
         incoming6.currentIndex=Math.max(0,names6.indexOf(p.inList6||""))
         outgoing6.currentIndex=Math.max(0,names6.indexOf(p.outList6||""))
-        transport=!!(p.fromPort||p.multihop||p.gtsm||p.passive||p.skipConnected)
+        transport=!!(p.fromPort||p.multihop||p.gtsm||p.passive||p.skipConnected||p.classic)
+        classic.checked=!!p.classic
         passive.checked=!!p.passive
         skipConnected.checked=!!p.skipConnected
         ttlMode.currentIndex=p.gtsm?2:p.multihop?1:0
@@ -206,10 +208,10 @@ Column {
                     Txt {visible:peerRow.separateAddress;text:modelData.address||"";width:parent.width;strong:true;wrapMode:Text.WrapAnywhere}
                     RowLayout {
                         width:parent.width
-                        Rectangle {width:8;height:8;radius:4;color:modelData.state==="Established"?Theme.green:Theme.amber}
+                        Rectangle {implicitWidth:8;implicitHeight:8;radius:4;color:peerRow.modelData.state==="Established"?Theme.green:Theme.amber}
                         Txt {text:peerRow.separateAddress?"AS "+modelData.asn:modelData.address;strong:!peerRow.separateAddress;small:peerRow.separateAddress;Layout.fillWidth:true;elide:Text.ElideRight}
                         Txt {visible:!peerRow.separateAddress;text:"AS "+modelData.asn;small:true}
-                        Btn {symbol:parent.parent.opened?"caret-down":"caret-right";compact:true;objectName:"bgpDetails-"+modelData.address;help:"Таймеры, число сообщений и обновление маршрутов";onClicked:pane.expanded=pane.expanded===modelData.address?"":modelData.address}
+                        Btn {symbol:peerRow.opened?"caret-down":"caret-right";compact:true;objectName:"bgpDetails-"+peerRow.modelData.address;help:"Таймеры, число сообщений и обновление маршрутов";onClicked:pane.expanded=pane.expanded===peerRow.modelData.address?"":peerRow.modelData.address}
                         Btn {symbol:"pencil-simple";objectName:"editBgp-"+modelData.address;help:"Изменить номер AS или политику соседа";compact:true;onClicked:{pane.expanded="";pane.peerFields(modelData);Qt.callLater(()=>pane.panel.app.revealGoal(editTitle))}}
                         Btn {symbol:"trash";help:"Удалить соседа и полученные от него пути";compact:true;danger:true;onClicked:if(pane.apply({mode:"neighbor",remove:true,address:modelData.address}))pane.peerFields({})}
                     }
@@ -259,9 +261,19 @@ Column {
                     text:"Разрешить адрес вне подсети"
                     help:"Для адреса на другом порту прямого соседа нужен маршрут к этому адресу. При нескольких переходах проверка уже снята."
                 }
+                Check {
+                    id:classic;objectName:"bgpClassic";text:"BGP без расширений";width:parent.width
+                    visible:checked||(!pane.exchange6&&(pane.external||!vpnFamily.checked)&&Number(pane.setup.asn)<65535&&Number(remote.value)<65535)
+                    help:"Режим совместимости со старым оборудованием. При смене режима сеанс перезапустится. В UPDATE ищите номер 23456 и исходный путь AS4_PATH."
+                }
+            }
+            Para {
+                small:true;visible:classic.checked
+                text:"Доступен только IPv4 с двухбайтовыми номерами AS. Для IPv6, VPNv4 или Route Refresh снимите «BGP без расширений» в разделе «Подключение к соседу»."
             }
             Check {
                 id:ip6Family;visible:!pane.native6;objectName:"bgpEnable6";text:"Передавать маршруты IPv6";width:parent.width
+                enabled:!classic.checked
                 help:"MP-BGP. Включите у обоих соседей. Сеанс установится по IPv4. На портах нужны также IPv6-адреса, чтобы передавать данные."
             }
             Column {
@@ -295,6 +307,7 @@ Column {
                 Check {id:nextSelf;visible:!pane.native6;text:"Свой IPv4 в NEXT_HOP";width:parent.width;help:"На общей линии eBGP можно направить соседа через свой адрес. При отражении iBGP сохраняется исходный NEXT_HOP."}
                 Check {
                     id:vpnFamily;objectName:"bgpVpn";visible:!pane.native6&&remote.value===pane.setup.asn;width:parent.width
+                    enabled:!classic.checked
                     text:"Обмен VPNv4"
                     help:"Включите с обеих сторон iBGP. Выберите Loopback в качестве источника и задайте RD и RT для таблиц клиентов в разделе MPLS."
                 }
@@ -322,6 +335,7 @@ Column {
                     onClicked:{
                         const usesV6=pane.native6
                         if(pane.apply({mode:"neighbor",address:address.value,asn:remote.value,pref:pref.value,med:med.value,interval:interval.value,fromPort:fromPort.currentIndex>0?fromPort.currentText:"",
+                        classic:classic.checked,
                         multihop:pane.external&&ttlMode.currentIndex===1?(Number(hops.value)>0?hops.value:-1):0,
                         gtsm:pane.external&&ttlMode.currentIndex===2?(Number(hops.value)>0?hops.value:-1):0,
                         ipv6:pane.exchange6,self6:nextSelf6.checked,inList6:incoming6.currentIndex>0?incoming6.currentText:"",outList6:outgoing6.currentIndex>0?outgoing6.currentText:"",

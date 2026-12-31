@@ -187,7 +187,7 @@ Address Stack::peerAddress(const Stack& peer,int dest,int local)const{
 void Stack::configure(int i,Config cfg){
     if(i<0||i>=int(node.ports.size()))return;
     if(cfg.mode==Off){
-        if(ospf)ospf->disable(i);
+        if(ospf&&!ospf->disable(i))return;
         fragments.clear(i);ports.erase(i);
         if(ports.empty())resetSockets();else arm(MS);
         return;
@@ -220,18 +220,29 @@ void Stack::configure(int i,Config cfg){
 }
 void Stack::add(int i,Address a,int prefix,int origin,Ns pref,Ns valid){
     auto& p=ports.at(i);
-    if(auto old=p.find(a)){
-        if(old->origin==origin){
-            old->preferred=pref;old->valid=valid;
-            if(old->state==Deprecated&&(!pref||pref>now()))old->state=Preferred;
-        }
+    auto old=p.find(a);
+    if(old&&old->origin!=origin)return;
+    if(old&&(origin!=Lease||old->state!=Duplicate)){
+        old->preferred=pref;old->valid=valid;
+        if(old->state==Deprecated&&(!pref||pref>now()))old->state=Preferred;
         return;
     }
-    if(p.addresses.size()>=16)return;
+    if(!old&&p.addresses.size()>=16){
+        // A provider can replace a declined IAADDR with a different one.
+        // Only a failed DHCP lease can give up its slot to the replacement.
+        if(origin==Lease)for(auto& u:p.addresses)if(u.origin==Lease&&u.state==Duplicate){
+            old=&u;break;
+        }
+        if(!old)return;
+    }
     auto m=node.ports[i]->mac;
     uint32_t seed=tunnel(i)?static_cast<Router&>(node).ifaces[i].ip.v:rd32(m.b.data()+2);
     Ns delay=(1+(seed*37u+uint32_t(origin)*23u)%301)*MS;
-    p.addresses.push_back({a,prefix,origin,Tentative,now()+delay,pref,valid});
+    // Reissuing a declined lease needs fresh DAD, including its nonces and
+    // probe budget. Reuse the failed slot even if the interface is full.
+    Unicast candidate{a,prefix,origin,Tentative,now()+delay,pref,valid};
+    if(old)*old=candidate;
+    else p.addresses.push_back(candidate);
     arm(delay);
 }
 void Stack::restart(int i,bool reconfigure){

@@ -58,6 +58,7 @@ inline int length(uint32_t mask){
 inline std::string label(Prefix p){return Ipv4(p.first).str()+"/"+std::to_string(length(p.second));}
 #include "BgpPolicy.inc"
 #include "VpnKeys.inc"
+using Aggregator=std::pair<uint32_t,Ipv4>;
 struct Path {
     Ipv4 next;
     std::vector<uint32_t> as;
@@ -70,9 +71,10 @@ struct Path {
     // the Partial bit on re-advertisement (RFC 4271, section 5).
     std::map<uint8_t,Bytes> extensions{};
     Targets targets{};
+    std::optional<Aggregator> aggregator{};
     bool operator==(const Path& b)const{
-        return std::tie(next,as,localPref,med,origin,communities,originator,clusters,extensions,targets)==
-               std::tie(b.next,b.as,b.localPref,b.med,b.origin,b.communities,b.originator,b.clusters,b.extensions,b.targets);
+        return std::tie(next,as,localPref,med,origin,communities,originator,clusters,extensions,targets,aggregator)==
+               std::tie(b.next,b.as,b.localPref,b.med,b.origin,b.communities,b.originator,b.clusters,b.extensions,b.targets,b.aggregator);
     }
     std::string tags()const{
         std::string text;
@@ -90,11 +92,15 @@ struct Path {
         if(!targets.empty())text+="  RT "+targetList(targets);
         if(originator.v)text+="  ORIGINATOR_ID "+originator.str();
         if(!clusters.empty())text+="  CLUSTER_LIST "+clusterText();
+        if(aggregator)text+="  AGGREGATOR "+std::to_string(aggregator->first)+" "+aggregator->second.str();
         return text;
     }
-    std::string pathText()const{
-        std::string s;for(auto a:as){if(!s.empty())s+=" ";s+=std::to_string(a);}return s;
+    static std::string sequenceText(const std::vector<uint32_t>& numbers,size_t start=0){
+        std::string s;
+        for(size_t i=start;i<numbers.size();++i){if(!s.empty())s+=" ";s+=std::to_string(numbers[i]);}
+        return s;
     }
+    std::string pathText()const{return sequenceText(as);}
 };
 struct Path6 {
     Path path;
@@ -123,6 +129,8 @@ struct Delta{
     bool invalid6=false;
     Path path;
     bool treatAsWithdraw=false,hasLocalPref=false;
+    size_t restoredAs4=0;
+    std::vector<uint32_t> wirePath; // Original AS_PATH, retained only for an inspected transition.
 };
 struct Session {
     uint32_t connection=0;
@@ -156,7 +164,7 @@ struct Peer{
     uint32_t maxPrefixes=4096;
     unsigned interval=0;
     unsigned multihop=0,gtsm=0;
-    bool passive=false,skipConnected=false,vpnv4=false,ipv6=false;
+    bool passive=false,skipConnected=false,vpnv4=false,ipv6=false,noCapabilities=false;
     // RFC 5082 with FRR hop counting. A directly adjacent peer is one hop.
     unsigned minTtl()const{return gtsm?256-gtsm:0;}
     uint8_t ttl(bool internal)const{return internal||gtsm?255:multihop?uint8_t(multihop):1;}
@@ -190,6 +198,10 @@ inline int frameSize(const uint8_t* p,size_t n){
 }
 inline Bytes routeRefresh(bool vpn=false){return record(Refresh,{0,1,0,uint8_t(vpn?128:1)});}
 inline Bytes routeRefresh6(){return record(Refresh,{0,2,0,1});}
+inline Bytes classicOpen(uint16_t asn,Ipv4 id,uint16_t hold){
+    Bytes b{4};u16(b,asn);u16(b,hold);u32(b,id.v);b.push_back(0);
+    return record(Open,b);
+}
 inline Bytes open(uint32_t asn,Ipv4 id,uint16_t hold,bool refresh=true,bool vpn=false,bool ipv6=false,bool ipv4=true){
     Bytes b{4};u16(b,asn>65535?uint16_t(asTrans):uint16_t(asn));u16(b,hold);u32(b,id.v);
     b.insert(b.end(),{uint8_t(refresh?10:8),2,uint8_t(refresh?8:6),65,4});u32(b,asn);
@@ -253,19 +265,16 @@ inline Bytes withdraw(Prefix p){
     Bytes b{0,0};putPrefix(b,p);wr16(b.data(),uint16_t(b.size()-2));u16(b,0);
     return record(Update,b);
 }
+#include "BgpTransition.inc"
 inline bool pathAttributes(Bytes& b,const Path& path,bool internal,bool as4,bool mp){
     if(path.as.size()>128||(!mp&&!unicast(path.next)))return false;
     b.insert(b.end(),{0x40,1,1,path.origin});
-    int len=path.as.empty()?0:int(2+path.as.size()*(as4?4:2));
-    b.push_back(len>255?0x50:0x40);b.push_back(2);
-    if(len>255)u16(b,uint16_t(len));else b.push_back(uint8_t(len));
-    if(len){
-        b.insert(b.end(),{2,uint8_t(path.as.size())});
-        for(auto asn:path.as){
-            if(as4)u32(b,asn);
-            else if(asn<=65535)u16(b,uint16_t(asn));
-            else return {}; // No NEW/OLD path reconstruction in this lab.
-        }
+    putSequence(b,path.as,as4,2);
+    if(!as4&&std::any_of(path.as.begin(),path.as.end(),[](auto n){return n>65535;}))
+        putSequence(b,path.as,true,17);
+    if(path.aggregator){
+        putAggregator(b,*path.aggregator,as4,7);
+        if(!as4&&path.aggregator->first>65535)putAggregator(b,*path.aggregator,true,18);
     }
     if(!mp){b.insert(b.end(),{0x40,3,4});u32(b,path.next.v);}
     if(path.med){b.insert(b.end(),{0x80,4,4});u32(b,path.med);}
@@ -296,7 +305,7 @@ inline bool pathAttributes(Bytes& b,const Path& path,bool internal,bool as4,bool
         b.insert(b.end(),ext.begin(),ext.end());
     }
     for(auto& [code,data]:path.extensions){
-        if(code==16)continue;
+        if(code==7||code==16||code==17||code==18)continue;
         if(data.size()>4096)return {};
         b.push_back(data.size()>255?0xf0:0xe0);b.push_back(code);
         if(data.size()>255)u16(b,uint16_t(data.size()));else b.push_back(uint8_t(data.size()));
@@ -321,6 +330,7 @@ inline bool parseUpdate(const uint8_t* p,size_t n,Delta& d,bool as4=true,bool in
     size_t i=w+4,end=i+rd16(p+w+2);
     if(end>n||!getPrefixes(p+end,n-end,d.announce))return false;
     std::set<int> seen;
+    Transition transition;
     while(i<end){
         if(i+3>end){d.treatAsWithdraw=true;break;}
         int flags=p[i++],code=p[i++];
@@ -339,26 +349,18 @@ inline bool parseUpdate(const uint8_t* p,size_t n,Delta& d,bool as4=true,bool in
         case 1:
             if(size!=1||a[0]>2)d.treatAsWithdraw=true;else d.path.origin=a[0];
             break;
-        case 2:{
-            size_t k=0;
-            while(k<size){
-                if(k+2>size||a[k]!=2||!a[k+1]){d.treatAsWithdraw=true;break;}
-                size_t count=a[k+1],step=as4?4:2;k+=2;
-                if(count*step>size-k||d.path.as.size()+count>128){d.treatAsWithdraw=true;break;}
-                for(size_t j=0;j<count;++j,k+=step){
-                    uint32_t asn=as4?rd32(a+k):rd16(a+k);
-                    if(!validAs(asn))d.treatAsWithdraw=true;
-                    d.path.as.push_back(asn);
-                }
-            }
+        case 2:
+            if(!getSequence(a,size,as4,false,d.path.as))d.treatAsWithdraw=true;
             break;
-        }
         case 3:
             if(size!=4||!unicast(Ipv4(rd32(a))))d.treatAsWithdraw=true;else d.path.next=Ipv4(rd32(a));break;
         case 4:
             if(size==4)d.path.med=rd32(a);else d.treatAsWithdraw=true;break;
         case 5:
             if(size==4){d.hasLocalPref=true;d.path.localPref=rd32(a);}else d.treatAsWithdraw=true;break;
+        case 7:
+            if((flags&0xc0)==0xc0)d.path.aggregator=getAggregator(a,size,as4);
+            break;
         case 8:
             if(!size||size%4||(flags&0xc0)!=0xc0)d.treatAsWithdraw=true;
             else for(size_t k=0;k<size;k+=4)d.path.communities.insert(rd32(a+k));
@@ -388,15 +390,36 @@ inline bool parseUpdate(const uint8_t* p,size_t n,Delta& d,bool as4=true,bool in
                 }
             }
             break;
+        case 17:
+            if(!as4&&(flags&0xc0)==0xc0&&size>=6&&!getSequence(a,size,true,true,transition.path))
+                transition.path.clear();
+            break;
+        case 18:
+            if(!as4&&(flags&0xc0)==0xc0)transition.aggregate=getAggregator(a,size,true);
+            break;
         default:
             if(!(flags&0x80))d.treatAsWithdraw=true;
             else if((flags&0xc0)==0xc0)d.path.extensions[uint8_t(code)]=Bytes(a,a+size);
             break;
         }
     }
+    if(!as4)transition.restore(d,inspect);
     if(!d.announce6.empty()&&(!seen.count(1)||!seen.count(2)||(internal&&!seen.count(5))))d.invalid6=true;
     if(!d.vpnAnnounce.empty()&&(!seen.count(1)||!seen.count(2)||(internal&&!seen.count(5))))d.vpnInvalid=true;
     if(!d.announce.empty()&&(!seen.count(1)||!seen.count(2)||!seen.count(3)||(internal&&!seen.count(5))))d.treatAsWithdraw=true;
+    return true;
+}
+// A standalone captured packet can outlive its TCP session. Only the
+// inspector may infer width. For an empty iBGP AS_PATH a six-byte
+// AGGREGATOR is the only indication that the peer used two-byte ASNs.
+inline bool inspectUpdate(const uint8_t* p,size_t n,Delta& d){
+    if(!parseUpdate(p,n,d,true,false,true))return false;
+    if(d.treatAsWithdraw||(!d.announce.empty()&&d.path.as.empty()&&!d.path.aggregator)){
+        Delta legacy;
+        if(parseUpdate(p,n,legacy,false,false,true)&&!legacy.treatAsWithdraw&&
+           (d.treatAsWithdraw||legacy.path.aggregator))
+            d=std::move(legacy);
+    }
     return true;
 }
 } // namespace net::bgp

@@ -53,10 +53,44 @@ bool Ospf6::start(int number,uint32_t routerId){
 }
 void Ospf6::stop(){
     for(auto& key:owned)flush(key);
-    reset();process=0;rid=0;lines.clear();policy.clear();
+    reset();process=0;rid=0;lines.clear();policy.clear();stubAreas.clear();
+}
+bool Ospf6::setStubs(StubAreas settings){
+    return setAreaPolicy(std::move(settings),policy);
+}
+bool Ospf6::allowsRedistribution(const StubAreas& zones,int replace,const Config* replacement)const{
+    // RFC 2328 §3.6. An ABR may still redistribute into normal areas.
+    // It is also valid to configure a process before adding its first port.
+    if(replacement&&!zones.count(replacement->area))return true;
+    bool any=replacement!=nullptr;
+    for(const auto& [i,l]:lines)if(i!=replace){
+        if(!zones.count(l.cfg.area))return true;
+        any=true;
+    }
+    return !any;
+}
+bool Ospf6::setAreaPolicy(StubAreas settings,Policies sources){
+    if(!process||settings.size()>limit)return false;
+    for(auto [area,cost]:settings)if(!area||!cost||cost>=infinity)return false;
+    for(const auto& [key,entry]:sources)if(!entry.valid(key))return false;
+    if(!sources.empty()&&!allowsRedistribution(settings))return false;
+    if(settings==stubAreas){policy=std::move(sources);ribChanged();return true;}
+    // A type change invalidates DD, retransmission and area-local LSDB
+    // state, but must not flap unrelated areas or cost-only edits.
+    std::set<uint32_t> restart;
+    for(auto [a,c]:settings)if(!isStub(a))restart.insert(a);
+    for(auto [a,c]:stubAreas)if(!settings.count(a))restart.insert(a);
+    for(auto& [i,line]:lines)if(restart.count(line.cfg.area))down(i);
+    if(!restart.empty())for(auto it=database.begin();it!=database.end();){
+        if(restart.count(it->first.area))it=database.erase(it);
+        else ++it;
+    }
+    stubAreas=std::move(settings);policy=std::move(sources);
+    changed();schedule();return true;
 }
 bool Ospf6::configure(int i,Config cfg){
     if(!process||!cfg.valid()||!ip.enabled(i))return false;
+    if(!policy.empty()&&!allowsRedistribution(stubAreas,i,&cfg))return false;
     if(ip.loopback(i)){cfg.passive=true;cfg.point=false;}
     if(ip.tunnel(i))cfg.point=!cfg.passive;
     auto& line=lines[i];auto& old=line.cfg;
@@ -81,9 +115,14 @@ void Ospf6::down(int i){
     routes.erase(std::remove_if(routes.begin(),routes.end(),[i](auto& r){return r.port==i;}),routes.end());
     schedule();
 }
-void Ospf6::disable(int i){
-    if(!lines.count(i))return;
-    down(i);lines.erase(i);
+bool Ospf6::disable(int i){
+    if(!lines.count(i))return true;
+    // Validate before removing an explicit OSPF or IPv6 configuration.
+    // A vanished interface must still release its state. A lost carrier
+    // only calls down() and leaves the configured role intact.
+    const bool present=i>=0&&i<int(ip.node.ports.size())&&ip.node.ports[i]&&ip.enabled(i);
+    if(present&&!policy.empty()&&!allowsRedistribution(stubAreas,i))return false;
+    down(i);lines.erase(i);return true;
 }
 void Ospf6::changed(){
     if(!process)return;

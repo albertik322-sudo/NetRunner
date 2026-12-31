@@ -279,6 +279,10 @@ QString Device::configure6(const Map& o){
     if(idx<0)return "Выберите существующий порт.";
     if(mode=="interface"){
         v6::Config cfg;auto err=decompose6(o,cfg,bool(router()));if(!err.isEmpty())return err;
+        if(cfg.mode==v6::Off&&ipv6&&ipv6->ospf){
+            const auto& p=*ipv6->ospf;
+            if(p.lines.count(idx)&&!p.sources().empty()&&!p.allowsRedistribution(p.stubs(),idx))return stubConflict6();
+        }
         if(auto r=router();r&&r->ifaces[idx].loopback&&cfg.mode&&
            (cfg.mode!=v6::Manual||cfg.prefix!=128||cfg.advertise))return "Для Loopback задайте один адрес IPv6 /128 без объявлений RA.";
         if(ipv6&&!cfg.ip.empty())for(auto& [j,p]:ipv6->ports){
@@ -361,6 +365,10 @@ QString Device::restore6(const Map& o){
         if(settings.value("lines").typeId()!=QMetaType::QVariantList||settings.contains("remove")||
            !settings.contains("process")||!settings.contains("routerId"))return bad;
         settings["scope"]="process";
+        // An ABR may list its stub ports first. Validate redistribution
+        // against the complete interface set, independent of file order.
+        const bool deferExports=settings.contains("stubs")&&settings.contains("exports");
+        const auto exports=deferExports?settings.take("exports"):QVariant{};
         auto err=applyOspf6(*this,settings,-1);
         if(!err.isEmpty())return err;
         std::set<int> enabled;
@@ -371,6 +379,10 @@ QString Device::restore6(const Map& o){
             if(!seen.count(idx)||!enabled.insert(idx).second||item.contains("remove")||!item.contains("area"))return bad;
             item["scope"]="port";err=applyOspf6(*this,item,idx);
             if(!err.isEmpty())return err;
+        }
+        if(deferExports){
+            settings["exports"]=exports;
+            err=applyOspf6(*this,settings,-1);if(!err.isEmpty())return err;
         }
     }
     return {};

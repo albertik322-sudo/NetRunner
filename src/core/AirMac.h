@@ -62,7 +62,9 @@ inline Access category(const uint8_t* frame,size_t bytes,bool trust=true){
 struct AirFormat {
     int band=50,streams=1,guardNs=800;
     unsigned phyMbps=0;
-    uint32_t bits6=0; // negotiated payload per symbol, in sixths of a bit
+    // Keep the modulation index for both DATA and ACK. A synthetic link
+    // without a negotiated mode has only its bit rate.
+    int width=20,mcs=-1;
     unsigned rtsThreshold[2]={2347,2347}; // transmitter's MPDU threshold in octets
     bool he=false,protectedData=false,trustDscp=true,mixed24=false;
     double share=1;
@@ -91,15 +93,27 @@ struct AirFormat {
         const auto rate=serviceRate500();
         return rate==2?dsss(psdu,rate):basic(psdu,rate/2)+(band==24?6*US:0);
     }
-    size_t psduBytes(size_t octets,bool management)const{
+    // CF-End: FC, Duration, receiver, BSSID and FCS, at the broadcast basic rate.
+    Ns cfEndDuration()const{return service(2+2+6+6+4);}
+    uint32_t bits6()const{return dataSixths(he,width,streams,mcs);}
+    size_t mpduBytes(size_t octets,bool management)const{
         return (octets>=14?octets-14:octets)+26+8+4+(protectedData&&!management?16:0);
+    }
+    size_t psduBytes(size_t octets,bool management,bool group=false)const{
+        // VHT and HE carry even one MPDU in an A-MPDU subframe. Its
+        // delimiter is outside the MPDU. Group and service use legacy rates.
+        const bool single=!group&&!management&&(he||band==50);
+        return mpduBytes(octets,management)+(single?4:0);
     }
     Ns preamble()const;
     Ns duration(size_t octets,uint64_t bps,bool group,bool management)const;
     Ns response(bool group,bool management,Ns propagation)const{
         if(group)return 0;
         if(management)return sifs()+service(14)+2*propagation;
-        const unsigned basicRate=phyMbps<12?6:phyMbps<24?12:24;
+        // IEEE 802.11 non-HT reference rate, reduced to the OFDM basic
+        // set (6/12/24). More tones or spatial streams do not raise it.
+        const unsigned basicRate=bits6()?(mcs==0?6:mcs<=2?12:24)
+                                        :(phyMbps<12?6:phyMbps<24?12:24);
         return sifs()+basic(14,basicRate)+(band==24?6*US:0)+2*propagation;
     }
     // A planning approximation, NOT a measured packet-error curve. At the
@@ -146,10 +160,12 @@ public:
     struct Job {
         std::vector<Recipient> recipients;
         Ns difs=0,duration=0,ack=0;
+        Ns cfEnd=AirFormat{}.cfEndDuration();
         Ns request=0,protection=0;
         double handshakeLoss=0,ackLoss=0,ctsLoss=0;
         unsigned rtsTries=0,rtsFailures=0,longFailures=0,hidden=0;
         void protect(const AirFormat& format,Ns propagation,double loss=0){
+            cfEnd=format.cfEndDuration();
             sifs=format.sifs();this->propagation=propagation;
             Ns extension=format.band==24?6*US:0;
             request=AirFormat::basic(20,6)+extension+format.sifs()+propagation;
@@ -209,8 +225,12 @@ private:
         Key key;
         Job job;
         Ns start=0,check=0,release=0;
+        // Absolute end of this EDCA grant, anchored at the first RTS or
+        // DATA. Background utilization is billed once the grant ends.
+        Ns txopEnd=0,loadWait=0;
+        Ns releaseAt(Ns period);
         bool requesting=false,failed=false,overlap=false,blind=false;
-        bool waitingCts=false,waitingAck=false;
+        bool waitingCts=false,waitingAck=false,waitingNext=false,ending=false;
         std::shared_ptr<Reception> control;
     };
     struct Station {
@@ -239,6 +259,8 @@ private:
     void reserve(Engine&,uint64_t sender,Ns until);
     void cover(Ns start,Ns until);
     void interference(Ns now);
+    void startAttempt(Engine&,Key,Station&,Ns txopEnd=0,Ns loadWait=0);
+    static bool fitsTxop(const Attempt&,const Station&,Ns start);
     void waitResult(Engine&,const std::shared_ptr<Attempt>&);
     void finish(Engine&,const std::shared_ptr<Attempt>&);
     void beginRadio(Engine&,Attempt&);
@@ -246,6 +268,6 @@ private:
     void deliver(Attempt&,Recipient&);
     void notify(Attempt&);
     bool disrupted(const std::shared_ptr<Reception>& signal,Recipient& recipient,double per,double draw);
-    void release(Engine&,Station&,Attempt&,bool retry);
+    void release(Engine&,Station&,Attempt&,bool retry,Ns idle=0);
 };
 } // namespace net::phy

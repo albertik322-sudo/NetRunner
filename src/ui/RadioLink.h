@@ -12,7 +12,7 @@ inline void tuneWirelessLink(Link& link,const rf::Site& site,const Radio& access
     mac.band=mode.band.ghz;mac.guardNs=mode.guardNs;mac.phyMbps=unsigned(best.phy);
     mac.streams=best.usedStreams;mac.he=mode.wifi6;
     mac.mixed24=access.mixed24&&mac.band==24;
-    mac.bits6=phy::dataSixths(mac.he,mode.band.width,mac.streams,best.mcs);
+    mac.width=mode.band.width;mac.mcs=best.mcs;
     mac.protectedData=access.security()!="open";
     mac.share=best.airtime;mac.trustDscp=access.trustDscp;
     mac.rtsThreshold[0]=unsigned(access.rtsThreshold);mac.rtsThreshold[1]=unsigned(local.rtsThreshold);

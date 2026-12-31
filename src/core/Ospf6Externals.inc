@@ -2,8 +2,9 @@
 // the external prefix. The ID in the body is authoritative (RFC 5340).
 if(border)for(auto& [destination,choice]:exits){
     for(auto target:areas){
-        if(target==choice.area||(!target&&choice.inter))continue;
-        Bytes body;add32(body,options);add32(body,choice.path.cost);add32(body,destination);
+        if(target==choice.area||(!target&&choice.inter)||isStub(target))continue;
+        // RFC 5340 §4.4.3.5. Advertise the destination's capabilities.
+        Bytes body;add32(body,choice.asbrOptions);add32(body,choice.path.cost);add32(body,destination);
         originate({target,-1,asbrType,destination,rid},body);
     }
 }
@@ -18,9 +19,15 @@ auto forwarding=[&](Address address){
         via=it->second;
         if(!via.inter){
             Hops paths;
-            for(auto& [port,line]:lines)if(line.active&&line.cfg.area==via.area&&line.local.count(it->first))
-                paths.emplace(port,address);
-            if(!paths.empty())via.path.via=std::move(paths);
+            // RFC 5340 §4.8.2. A prefix attached to a directly connected
+            // network vertex has an outgoing link but no gateway. Resolve
+            // the forwarding address on that link, not the external host.
+            for(const auto& [port,gw]:via.path.via)paths.emplace(port,gw.empty()?address:gw);
+            // A stub prefix advertised by the SPF root has no parent hop.
+            if(paths.empty())for(auto& [port,line]:lines)
+                if(line.active&&line.cfg.area==via.area&&line.local.count(it->first)&&line.cost==via.path.cost)
+                    paths.emplace(port,address);
+            via.path.via=std::move(paths);
         }
         break;
     }

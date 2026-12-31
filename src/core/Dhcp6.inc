@@ -74,7 +74,7 @@ std::optional<Dhcp> Stack::makeLease(int i,const Dhcp& d,Bindings& p,const Confi
     }
     if(d.type==4){
         if(d.ip.empty())return {};
-        reply.ia=false;reply.status=cfg.ip.contains(d.ip,64)?0:4;return reply;
+        reply.ia=false;reply.messageStatus=cfg.ip.contains(d.ip,64)?0:4;return reply;
     }
     if(d.type!=1&&d.type!=3&&d.type!=5&&d.type!=6)return {};
     auto existing=pool.find(key);
@@ -114,8 +114,9 @@ std::optional<Dhcp> Stack::makeLease(int i,const Dhcp& d,Bindings& p,const Confi
         }
         if(offered.empty())reply.status=2;
         else{
-            reply.ip=offered;reply.valid=cfg.lifetime;reply.preferred=cfg.lifetime*4/5;
-            reply.t1=reply.preferred/2;reply.t2=reply.preferred*4/5;
+            const auto times=cfg.leaseTimers();
+            reply.ip=offered;reply.valid=cfg.lifetime;reply.preferred=times.preferred;
+            reply.t1=times.t1;reply.t2=times.t2;
             if(d.type!=1||existing==pool.end()||existing->second.offered)
                 pool[key]={offered,now()+seconds(d.type==1?60:reply.valid),d.type==1};
         }
@@ -191,15 +192,45 @@ void Stack::clientTick(int i){
     }
     delayUntil(c.t1);delayUntil(c.t2);delayUntil(c.expires);delayUntil(c.infoRefresh);delayUntil(c.next);
 }
+void Stack::applyLeaseAddress(int i,const Dhcp& d){
+    auto& p=ports.at(i);auto& c=p.client;
+    // RFC 9915 §18.2.10.1. Only a zero lifetime for this exact IAADDR
+    // withdraws it. An omitted or unrelated address keeps its lifetime.
+    auto revoked=d.valid?d.withdrawn:d.ip;
+    if(!revoked.empty()){
+        auto& list=p.addresses;
+        list.erase(std::remove_if(list.begin(),list.end(),[&](auto& a){return a.origin==Lease&&a.ip==revoked;}),list.end());
+        if(c.ip==revoked){c.ip={};c.addressUntil=0;}
+    }
+    if(d.valid){
+        // A retained address may fill the last slot. Stack::add also
+        // leaves static and SLAAC entries alone. Commit only a real lease.
+        auto valid=until(now(),d.valid);
+        add(i,d.ip,128,Lease,until(now(),d.preferred),valid);
+        auto installed=p.find(d.ip);
+        if(!installed||installed->origin!=Lease){
+            if(c.ip==d.ip){c.ip={};c.addressUntil=0;} // Advertise candidate
+            p.note=installed?"DHCPv6 · адрес уже настроен на порту.":"DHCPv6 · на порту нет места для нового адреса.";
+            return;
+        }
+        c.ip=d.ip;c.addressUntil=valid;
+    }
+}
 void Stack::clientResponse(int i,const Dhcp& d){
     auto& p=ports.at(i);auto& c=p.client;
     if(!c.operation||!c.tries||d.xid!=c.xid||d.server.empty())return;
+    if(d.type!=(c.operation==1?2:7))return;
+    if(c.operation!=1&&c.operation!=6&&!c.server.empty()&&d.server!=c.server)return;
+    // RFC 9915 §§18.2.9–10. Valid RT options apply even in a negative
+    // Advertise/Reply. A failed operation keeps its current retry schedule.
+    if(d.solMax)c.solMax=d.solMax;
+    if(d.infoMax)c.infoMax=d.infoMax;
+    if(d.messageStatus==1&&c.operation!=8&&c.operation!=9)return;
     if(!p.cfg.pdName.empty()&&c.operation!=8&&c.operation!=9&&c.operation!=11)return delegatedReply(i,d);
     if(d.ia&&d.iaid!=uint32_t(i+1))return;
-    if(c.operation==1&&d.type==2){
-        if(d.solMax)c.solMax=d.solMax;
-        if(d.status==2){p.note="В пуле DHCPv6 нет свободных адресов.";return;}
-        if(!d.status&&d.ia&&!d.ip.empty()&&d.valid){
+    if(c.operation==1){
+        if(d.status==2||d.messageStatus==2){p.note="В пуле DHCPv6 нет свободных адресов.";return;}
+        if(!d.messageStatus&&!d.status&&!d.addressStatus&&d.ia&&!d.ip.empty()&&d.valid){
             auto preference=std::max(0,d.preference);
             if(preference<=c.preference)return;
             c.server=d.server;c.ip=d.ip;c.preference=preference;
@@ -208,31 +239,28 @@ void Stack::clientResponse(int i,const Dhcp& d){
         }
         return;
     }
-    if(d.type!=7||c.operation==1||(!c.server.empty()&&d.server!=c.server&&c.operation!=6))return;
     if(c.operation==8||c.operation==9){
         bool restart=c.operation==9;
         if(restart&&c.pd.live(now())){
+            // After T2 the issuer of a declined WAN address need not
+            // own the surviving IA_PD. Resume Rebind without a Server ID.
+            bool rebind=c.t2&&c.t2<=now();
             c.ip={};c.addressUntil=0;c.expires=c.pd.valid;c.t1=c.t2=0;
-            start(i,5);return;
+            start(i,rebind?6:5);return;
         }
         c=Client{};c.released=!restart;arm(MS);
         if(restart)start(i,1);
         return;
     }
-    // dnsmasq can report NoAddrsAvail for the exchange while also
-    // invalidating a specific IAADDR. The old address is still withdrawn
-    // (RFC 9915 §§18.2.10, 18.3.5). The message status alone is not enough.
-    bool revoked=d.messageStatus==2&&(c.operation==5||c.operation==6)&&
-                 d.ia&&!d.ip.empty()&&d.ip==c.ip&&!d.valid;
-    if(d.status&&!revoked){
-        p.note="DHCPv6 · сервер не подтвердил адрес, код "+std::to_string(d.status)+".";
-        if(d.status==3&&(c.operation==5||c.operation==6)){
-            // NoBinding in Renew or Rebind: recover with a Request to
-            // this server, not a new Solicit for an unrelated address.
-            c.server=d.server;c.t1=c.t2=0;start(i,3);
-            return;
-        }
-        if(d.status==3||d.status==4){
+    // NoBinding triggers a Request only when it belongs to the IA. A
+    // top-level status cannot revoke an address on its own (§18.2.10.1).
+    if(d.ia&&d.status==3&&(c.operation==5||c.operation==6)){
+        c.server=d.server;c.t1=c.t2=0;start(i,3);return;
+    }
+    if(d.status||d.addressStatus||(d.messageStatus==4&&c.operation==3)){
+        auto code=d.status?d.status:d.addressStatus?d.addressStatus:d.messageStatus;
+        p.note="DHCPv6 · сервер не подтвердил адрес, код "+std::to_string(code)+".";
+        if(c.operation==3&&(d.status==4||d.messageStatus==4)){
             p.addresses.erase(std::remove_if(p.addresses.begin(),p.addresses.end(),[](auto& a){return a.origin==Lease;}),p.addresses.end());
             c=Client{};start(i,1);
         }
@@ -240,28 +268,26 @@ void Stack::clientResponse(int i,const Dhcp& d){
     }
     if(c.operation==11){
         if(d.ia)return;
-        if(d.infoMax)c.infoMax=d.infoMax;
         c.infoRefresh=until(now(),d.refresh?d.refresh:86400);
     }else{
         if(!d.ia||d.ip.empty()||d.ip.local()||!d.ip.usable())return;
-        auto& list=p.addresses;
-        // RFC 9915 §18.2.10.1: only an explicit zero for this IAADDR
-        // revokes it. An omitted or unrelated address keeps its lifetime.
-        if(!d.valid){
-            if(d.ip!=c.ip)return;
-            list.erase(std::remove_if(list.begin(),list.end(),[&](auto& a){return a.origin==Lease&&a.ip==d.ip;}),list.end());
-            c.ip={};c.server.clear();c.expires=c.t1=c.t2=0;c.dns=d.dns;
-            p.note="Сервер отозвал адрес "+d.ip.str()+". Идёт поиск DHCPv6.";
+        auto revoked=d.valid?d.withdrawn:d.ip;
+        bool current=!revoked.empty()&&revoked==c.ip;
+        applyLeaseAddress(i,d);
+        if(!d.valid||c.ip!=d.ip){
+            if(!current)return;
+            c.server.clear();c.expires=c.t1=c.t2=0;c.dns=d.dns;
+            p.note="Сервер отозвал адрес "+revoked.str()+". Идёт поиск DHCPv6.";
             node.decision="DHCPv6 · "+p.note;
             start(i,1);return;
         }
-        list.erase(std::remove_if(list.begin(),list.end(),[&](auto& a){return a.origin==Lease&&a.ip!=d.ip;}),list.end());
-        c.ip=d.ip;c.server=d.server;
+        c.server=d.server;
         auto pref=d.preferred?d.preferred:d.valid;
         c.t1=until(now(),d.t1?d.t1:std::max(1u,pref/2));
         c.t2=until(now(),d.t2?d.t2:std::max(1u,uint32_t(uint64_t(pref)*4/5)));
-        c.expires=until(now(),d.valid);
-        add(i,d.ip,128,Lease,until(now(),d.preferred),c.expires);
+        // Address records use zero for infinity. On the DHCP client zero
+        // means no lease, which would disable Renew, Rebind and Release.
+        c.expires=c.addressUntil?c.addressUntil:std::numeric_limits<Ns>::max();
     }
     c.dns=d.dns;c.operation=0;c.next=0;p.note.clear();arm(MS);
     node.decision=d.ia?"DHCPv6 · клиент получил аренду "+d.ip.str()+".":"DHCPv6 · получены параметры DNS.";

@@ -98,13 +98,13 @@ struct Dcf {
         // A 4096-octet HT20 PSDU at MCS 0 uses 26 data bits per 4 us
         // symbol. Rounding 6.5 to 7 Mbit/s on screen must not speed it up.
         radio.phyMbps=7;
-        radio.bits6=phy::dataSixths(false,20,1,0);
-        EXPECT(radio.bits6==156&&phy::rateMbps(false,20,1,0,800)==6.5);
+        radio.width=20;radio.mcs=0;
+        EXPECT(radio.bits6()==156&&phy::rateMbps(false,20,1,0,800)==6.5);
         EXPECT(radio.psduBytes(4072,false)==4096);
         EXPECT(radio.duration(4072,7'000'000,false,false)==5090*US);
         // HE SU, 2x LTF + 0.8 us GI, a single symbol at MCS 11.
         radio.he=true;radio.band=60;radio.phyMbps=143;radio.guardNs=800;
-        radio.bits6=phy::dataSixths(true,20,1,11);
+        radio.mcs=11;
         EXPECT(radio.duration(40,143'000'000,false,false)==56800);
         EXPECT(radio.preamble()==43200);
         radio.guardNs=1600;EXPECT(radio.preamble()==44000);
@@ -152,10 +152,10 @@ static void vhtSymbolBoundaries(){
     phy::AirFormat mac;
     mac.band=50;
     for(auto c:cases){
-        mac.bits6=phy::dataSixths(false,160,1,c.mcs);
+        mac.width=160;mac.mcs=c.mcs;
         for(bool secured:{false,true}){
             mac.protectedData=secured;
-            const auto eth=c.last-24-(secured?16:0);
+            const auto eth=c.last-28-(secured?16:0);
             EXPECT(mac.psduBytes(eth,management)==c.last);
             const auto last=(40+4*c.symbols)*US;
             EXPECT(mac.duration(eth,0,group,management)==last);
@@ -166,16 +166,73 @@ static void vhtSymbolBoundaries(){
     // At 80 MHz, MCS 9 still uses one encoder. Crossing the same
     // bit boundary must not add another symbol to this 192-byte PSDU.
     mac.protectedData=false;
-    mac.bits6=phy::dataSixths(false,80,1,9);
-    EXPECT(mac.duration(192-24,0,group,management)==44*US);
+    mac.width=80;mac.mcs=9;
+    EXPECT(mac.duration(192-28,0,group,management)==44*US);
     // Independent WLAN Toolbox field offsets for VHT SU at MCS 5.
-    mac.bits6=phy::dataSixths(false,80,1,5);
+    mac.mcs=5;
     EXPECT(mac.preamble()==40*US);
-    EXPECT(mac.duration(3200-24,0,group,management)==152*US);
+    EXPECT(mac.duration(3200-28,0,group,management)==152*US);
     // HE SU, 4x HE-LTF and 3.2 us GI, one stream at MCS 7.
     mac.he=true;mac.guardNs=3200;
-    mac.bits6=phy::dataSixths(true,20,1,7);
-    EXPECT(mac.duration(1536-24,0,group,management)==228*US);
+    mac.width=20;mac.mcs=7;
+    EXPECT(mac.duration(1536-28,0,group,management)==228*US);
+}
+static void singleMpdu(){
+    Engine clock;
+    Station ap(clock,1),client(clock,2);
+    auto line=connect(ap.eth(),client.eth());line->air=std::make_shared<Air>();
+    auto& mac=line->wifi;
+    mac.band=50;mac.phyMbps=390;mac.width=80;mac.mcs=9;
+    mac.rtsThreshold[0]=mac.rtsThreshold[1]=192;
+    EXPECT(mac.mpduBytes(168,false)==192&&mac.psduBytes(168,false)==196);
+    EXPECT(mac.psduBytes(168,true)==192&&mac.psduBytes(168,false,true)==192);
+    mac.protectedData=true;
+    EXPECT(mac.mpduBytes(168,false)==208&&mac.psduBytes(168,false)==212);
+    EXPECT(mac.psduBytes(168,true)==192&&mac.psduBytes(168,false,true)==208);
+    mac.protectedData=false;
+    std::vector<FrameSight> seen;
+    line->observe=[&](FrameSight e){
+        EXPECT(e.frame&&e.frame->size()==(seen.size()==1?169u:168u));
+        e.frame=nullptr;seen.push_back(e);
+    };
+    // VHT80 MCS 9: 168 B Ethernet -> 192 B QoS MPDU -> 196 B PSDU.
+    // The four-octet delimiter costs a second symbol, but does not trigger RTS.
+    Frame voice;voice.bytes.resize(168);
+    EthHdr{client.eth()->mac,ap.eth()->mac,ETH_IPV4}.write(voice.data());
+    voice.data()[14]=0x45;voice.data()[15]=46<<2;
+    ap.sendFrame(clock,*ap.eth(),std::move(voice));clock.runIdle();
+    ap.send(169,client.eth()->mac);clock.runIdle();
+    ap.send(168);clock.runIdle();
+    // The same group destination in the uplink is sent to one AP.
+    client.send(168);clock.runIdle();
+    EXPECT(seen.size()==4&&client.arrivals.size()==3&&ap.arrivals.size()==1);
+    if(seen.size()==4){
+        EXPECT(seen[0].access==phy::Access::Voice&&!seen[0].requests);
+        EXPECT(seen[0].serialization==48*US&&seen[0].ack==44*US+2*seen[0].propagation);
+        EXPECT(seen[1].requests==1&&seen[1].serialization==48*US);
+        EXPECT(seen[2].group&&!seen[2].ack&&!seen[2].requests&&seen[2].serialization==280*US);
+        EXPECT(!seen[3].group&&!seen[3].requests&&seen[3].serialization==48*US);
+    }
+    // HE20 MCS 0 carries 117 data bits/symbol. Six symbols would fit
+    // 84 bytes, seven are needed for 88 bytes (including the delimiter).
+    mac.band=60;mac.he=true;mac.phyMbps=9;mac.width=20;mac.mcs=0;
+    EXPECT(mac.duration(60,0,false,false)==138400);
+    // HE160 MCS 0's 72 Mbps needs an ACK at the 6 Mbps BPSK reference.
+    mac.phyMbps=72;mac.width=160;
+    EXPECT(mac.response(false,false,0)==60*US);
+    for(int width:{20,40,80,160})for(int streams:{1,2,3,4})for(int mcs=0;mcs<=11;++mcs){
+        mac.width=width;mac.streams=streams;mac.mcs=mcs;
+        mac.phyMbps=unsigned(std::lround(phy::rateMbps(true,width,streams,mcs,800)));
+        const Ns exchange=(mcs==0?60:mcs<=2?48:44)*US;
+        EXPECT(mac.response(false,false,120)==exchange+240);
+    }
+    // Dropping back to non-aggregated HT removes the delimiter. The ERP
+    // extension offsets the shorter SIFS in the OFDM ACK exchange.
+    mac.he=false;mac.band=24;mac.width=40;mac.streams=1;mac.mcs=0;
+    mac.phyMbps=14;
+    EXPECT(mac.psduBytes(168,false)==192&&mac.response(false,false,0)==60*US);
+    mac.mcs=-1;
+    EXPECT(mac.response(false,false,0)==48*US); // synthetic bitrate only
 }
 static void priority(){
     using phy::Access;
@@ -208,6 +265,192 @@ static void priority(){
     EXPECT(ap->internalCollisions>=2&&!ap->drops&&ap->pending()==0);
     for(auto& d:f.done)EXPECT(d.second.attempt==1&&d.second.collisions==0&&!d.second.lost);
 }
+static void txop(){
+    using phy::Access;
+    const auto zero=Dcf::choose(0);
+    // At 5 GHz the first packet starts after AIFS. 4 * (320 + 44)
+    // + 3 * 16 = 1504 us for voice, 9 * (276 + 44) + 8 * 16 = 3008 us
+    // for video. Each new opportunity starts a fresh contention window.
+    for(auto ac:{Access::Dcf,Access::Background,Access::Best,Access::Management,Access::Voice,Access::Video}){
+        Dcf f;auto ap=std::make_shared<Air>();
+        auto j=f.job(zero);j.access=ac;j.difs=phy::AirFormat{}.aifs(ac);
+        j.duration=(ac==Access::Video?276:320)*US;
+        const unsigned count=ac==Access::Video?9:ac==Access::Voice?4:1;
+        for(unsigned n=0;n<2*count+1;++n)EXPECT(ap->submit(f.e,1,j,32));
+        f.e.runIdle();
+        EXPECT(f.done.size()==2*count+1&&ap->sent==f.done.size()&&!ap->pending());
+        Ns prev=0;
+        for(size_t n=0;n<f.done.size();++n){
+            EXPECT(f.done[n].first==prev+(n%count?j.sifs:j.difs));
+            prev=f.done[n].first+j.duration+j.ack;
+        }
+    }
+    // Every RTS, CTS, propagation leg and ACK must fit. One extra
+    // nanosecond forces a new contention, even when the data alone fits.
+    for(bool protect:{false,true})for(unsigned extra:{0,1}){
+        Dcf f;auto ap=std::make_shared<Air>();
+        auto j=f.job(zero);j.access=Access::Voice;j.duration=700*US;
+        EXPECT(ap->submit(f.e,1,j,2));
+        if(protect)j.protect({},125);
+        j.duration-=j.protection;
+        j.duration-=2*j.propagation;j.ack+=2*j.propagation+extra;
+        EXPECT(ap->submit(f.e,1,j,2));f.e.runIdle();
+        EXPECT(f.done.size()==2&&ap->rtsSent==unsigned(protect)&&ap->ctsSent==unsigned(protect));
+        // A truncated grant also fits SIFS + CF-End (6 Mb/s, 20 octets).
+        if(f.done.size()==2)EXPECT(f.done[1].first==(34+744+(extra?16+52+34:16))*US+j.protection);
+    }
+    // The second frame is received but unconfirmed. Retries must back
+    // off, the receiver discards duplicates and the next job recontends.
+    Dcf f;auto ap=std::make_shared<Air>();
+    auto j=f.job(zero);j.access=Access::Voice;
+    EXPECT(ap->submit(f.e,1,j,3));j.ackLoss=1.;
+    EXPECT(ap->submit(f.e,1,j,3));j.ackLoss=0.;
+    EXPECT(ap->submit(f.e,1,j,3));f.e.runIdle();
+    Ns last=(34+164+16)*US;
+    EXPECT(f.done.size()==3&&f.done[1].first==last);
+    for(unsigned retry=1;retry<7;++retry)
+        last+=j.duration+j.ack+j.difs+Air::draw(zero,retry,j.access)*9*US;
+    EXPECT(f.done.size()==3&&f.done[2].first==last+j.duration+j.ack+j.difs);
+    EXPECT(ap->unconfirmed==1&&ap->ackLoss==7&&ap->duplicates==6&&ap->retries==6);
+}
+static void downlinkTxop(){
+    using phy::Access;
+    const auto zero=Dcf::choose(0);
+    // ns-3.43, 5 GHz, 24 Mb/s OFDM, QoS AP alternating two stations.
+    // A one-byte increase at a symbol boundary reduces each burst.
+    for(auto ac:{Access::Voice,Access::Video})for(unsigned extra:{0,1}){
+        Dcf f;auto ap=std::make_shared<Air>();
+        auto j=f.job(zero);j.access=ac;
+        const auto payload=(ac==Access::Voice?859:727)+extra;
+        j.duration=phy::AirFormat::basic(payload+26+8+4,24);
+        const unsigned count=(ac==Access::Voice?4:9)-extra;
+        for(unsigned n=0;n<2*count+1;++n){
+            j.recipients.front().station=1+n%2;
+            EXPECT(ap->submit(f.e,0,j,20));
+        }
+        f.e.runIdle();
+        EXPECT(f.done.size()==2*count+1&&!ap->pending()&&!ap->retries);
+        for(size_t n=1;n<f.done.size();++n){
+            const auto gap=f.done[n].first-(f.done[n-1].first+j.duration+j.ack);
+            EXPECT(gap==(n%count?16:extra?16+52+34:34)*US);
+        }
+    }
+    // A different AC, another transmitter or an unacknowledged group
+    // frame cannot borrow the grant. Queue the contender during DATA.
+    for(int mode=0;mode<3;++mode){
+        Dcf f;auto ap=std::make_shared<Air>();
+        auto j=f.job(zero);j.access=Access::Video;j.recipients.front().station=1;
+        EXPECT(ap->submit(f.e,0,j,2));
+        f.e.runUntil(35*US);
+        if(mode==0){j.group=true;j.ack=0;}
+        if(mode==1)j.access=Access::Voice;
+        if(mode==2)j.recipients.front().station=0;
+        EXPECT(ap->submit(f.e,mode==2?1:0,j,2));f.e.runIdle();
+        EXPECT(f.done.size()==2&&f.done[1].first==(34+164+16+52+34)*US);
+    }
+    // A departing client invalidates its SIFS continuation. Another
+    // client may still transmit, but must first contend in its own right.
+    for(bool replace:{false,true}){
+        Dcf f;auto ap=std::make_shared<Air>();auto peer=std::make_shared<unsigned>();
+        auto j=f.job(zero);j.access=Access::Voice;j.recipients.front().station=1;
+        auto next=j;next.recipients.front().station=2;next.recipients.front().lifetime=peer;
+        EXPECT(ap->submit(f.e,0,j,3)&&ap->submit(f.e,0,next,3));
+        if(!replace)EXPECT(ap->submit(f.e,0,j,3));
+        f.e.runUntil((34+164+8)*US);
+        peer.reset();
+        if(replace)EXPECT(ap->submit(f.e,0,j,3));
+        f.e.runIdle();
+        EXPECT(!ap->pending()&&ap->sent==2&&f.done.size()==2);
+        EXPECT(f.done.size()==2&&f.done[1].first>=(34+164+34)*US);
+    }
+}
+static void txopQueue(){
+    // ns-3.43 checks the queue at SIFS, so an arrival halfway through the
+    // gap can use the grant unless the link or the waiting head was flushed.
+    for(int cancel=0;cancel<3;++cancel){
+        Dcf f;auto ap=std::make_shared<Air>();
+        auto j=f.job(Dcf::choose(0));j.access=phy::Access::Voice;
+        EXPECT(ap->submit(f.e,1,j,3));
+        auto token=std::make_shared<unsigned>();
+        if(cancel){
+            auto next=j;
+            if(cancel==2)next.recipients.front().lifetime=token;
+            EXPECT(ap->submit(f.e,1,next,3));
+        }
+        f.e.runUntil((34+164+8)*US);
+        if(cancel==1){f.life=std::make_shared<unsigned>();j.recipients.front().lifetime=f.life;}
+        if(cancel==2)token.reset(); // only the queued frame is cancelled
+        EXPECT(ap->submit(f.e,1,j,3));f.e.runIdle();
+        EXPECT(f.done.size()==2&&ap->sent==2&&!ap->pending());
+        if(f.done.size()==2)EXPECT(f.done[1].first==(34+164+16+(cancel?34:0))*US);
+    }
+    // An actual DSCP EF Ethernet stream uses the same scheduler. The
+    // planner's background load is charged after the burst, not in SIFS.
+    Engine e;Station a(e,1),b(e,2);
+    auto line=connect(a.eth(),b.eth());line->air=std::make_shared<Air>();
+    auto& mac=line->wifi;mac.width=80;mac.mcs=9;mac.phyMbps=390;mac.share=.5;
+    std::vector<Ns> starts;
+    line->observe=[&](const FrameSight& s){
+        EXPECT(s.access==phy::Access::Voice&&s.serialization==48*US);starts.push_back(s.time);
+    };
+    for(int n=0;n<3;++n){
+        Frame frame;frame.bytes.resize(168);
+        EthHdr{b.eth()->mac,a.eth()->mac,ETH_IPV4}.write(frame.data());
+        frame.data()[14]=0x45;frame.data()[15]=46<<2;
+        a.sendFrame(e,*a.eth(),std::move(frame));
+    }
+    e.runIdle();
+    const auto exchange=92*US+2*line->propDelay();
+    EXPECT(starts.size()==3&&b.arrivals.size()==3);
+    if(starts.size()==3){
+        EXPECT(starts[1]-starts[0]==exchange+16*US&&starts[2]-starts[1]==exchange+16*US);
+        EXPECT(line->air->airtime==3*exchange+(32+16+52)*US);
+        EXPECT(line->air->busy-starts[0]==2*line->air->airtime);
+    }
+}
+static void truncation(){
+    // ns-3.43 SendCfEndIfNeeded compares strictly after SIFS. Probe
+    // one ns below / at / above that boundary, with and without RTS.
+    for(unsigned room:{0,1,2})for(bool rts:{false,true}){
+        Dcf f;auto ap=std::make_shared<Air>();
+        auto j=f.job(Dcf::choose(0));j.access=phy::Access::Voice;
+        if(rts)j.protect({},25);
+        j.ack+=2*j.propagation;
+        const Ns remaining=(16+52)*US-1+room;
+        const Ns exchange=1504*US-remaining;
+        j.duration=exchange-j.ack-j.protection;
+        EXPECT(ap->submit(f.e,1,j,2)&&ap->submit(f.e,1,j,2));f.e.runIdle();
+        const auto period=exchange+(room==2?(16+52)*US:0);
+        EXPECT(f.done.size()==2&&ap->sent==2&&ap->rtsSent==2*unsigned(rts));
+        if(f.done.size()==2)EXPECT(f.done[1].first-f.done[0].first==period+34*US);
+        EXPECT(!ap->pending()&&ap->airtime==2*period&&ap->busy==2*(period+34*US));
+    }
+    // A short DATA + ACK fits even when the mixed-mode 1 Mb/s CF-End
+    // does not. Re-evaluate the head at SIFS, not at ACK completion.
+    {
+        Dcf f;auto ap=std::make_shared<Air>();
+        phy::AirFormat mixed;mixed.band=24;mixed.mixed24=true;mixed.phyMbps=24;
+        auto j=f.job(Dcf::choose(0));j.access=phy::Access::Voice;
+        j.sifs=mixed.sifs();j.difs=mixed.aifs(j.access);j.cfEnd=mixed.cfEndDuration();
+        j.ack=mixed.response(false,false,0);j.duration=1250*US;
+        EXPECT(ap->submit(f.e,1,j,2));
+        const Ns end=j.difs+j.duration+j.ack;f.e.runUntil(end+5*US);
+        j.duration=120*US;EXPECT(ap->submit(f.e,1,j,2));f.e.runIdle();
+        EXPECT(f.done.size()==2&&f.done[1].first==end+10*US);
+        EXPECT(ap->busy==end+10*US+j.duration+j.ack&&!ap->pending());
+    }
+    // A hidden uplink cannot sense the closing PPDU, but the AP hears
+    // both signals. The control frame gets no ACK and is never retried.
+    {
+        Dcf f;auto ap=std::make_shared<Air>();ap->hidden.emplace(2,1);
+        auto j=f.job(Dcf::choose(0));j.access=phy::Access::Voice;
+        EXPECT(ap->submit(f.e,1,j,2));
+        f.e.runUntil((34+164+1)*US);
+        EXPECT(ap->submit(f.e,2,f.job(Dcf::choose(0)),1));f.e.runIdle();
+        EXPECT(f.done.size()==2&&ap->sent==3&&ap->hiddenHits==1&&ap->retries==1);
+        EXPECT(f.done.size()==2&&f.done.back().second.attempt==2&&!ap->pending());
+    }
+}
 static void broadcast(){
     Engine e;Station lan(e,1),a(e,2),b(e,3),c(e,4);
     SwitchL2 ap;ap.eng=&e;ap.stpEnabled=false;
@@ -234,6 +477,31 @@ static void broadcast(){
     EXPECT(medium->sent==4&&medium->groups==2&&a.arrivals.size()==2&&b.arrivals.size()==2);
     a.send();links[0]->flush();e.runIdle();
     EXPECT(medium->sent==4&&!medium->pending());
+    // Drop one of the receivers after the group PPDU has started.
+    trace.clear();lan.send();
+    while(medium->groups<3&&e.step()){}
+    links[0]->detach(1);e.runIdle();
+    EXPECT(medium->groups==3&&trace.size()==2&&!medium->pending());
+    EXPECT(a.arrivals.size()==2&&b.arrivals.size()==3&&b.arrivals==c.arrivals);
+}
+static void detachRadio(){
+    // Detaching either receiver invalidates the active PPDU and the
+    // queued frame. Another station on the same medium must still work.
+    for(int receiver:{0,1}){
+        Engine e;Station ap(e,1),a(e,2),b(e,3);
+        auto medium=std::make_shared<Air>();
+        auto cut=connect(ap.eth(),a.eth()),live=connect(ap.addPort("radio2"),b.eth());
+        cut->air=live->air=medium;
+        int stale=0;
+        cut->observe=[&](const FrameSight&){++stale;};
+        for(unsigned size:{1514,60}){
+            if(receiver)ap.send(size,a.eth()->mac);else a.send(size);
+        }
+        EXPECT(e.step()&&medium->sent==1&&medium->pending()==2);
+        b.send();cut->detach(receiver);e.runIdle();
+        EXPECT(!stale&&a.arrivals.empty()&&ap.arrivals.size()==1);
+        EXPECT(!e.pending()&&!medium->pending()&&medium->sent==2);
+    }
 }
 static std::vector<Ns> crowd(){
     Dcf f;auto ap=std::make_shared<Air>();
@@ -358,9 +626,16 @@ static void discovery(){
     EXPECT(q.bytes().empty()); // No wildcard DA + BSSID + SSID on 6 GHz.
     EXPECT(!q.probes(ap,5,"Cafe"));
     q.bssid=ap;
-    read=Frame::read(q.bytes());
+    packet=q.bytes();read=Frame::read(packet);
     EXPECT(read&&read->ssid.empty()&&read->bssid==ap&&read->band==60);
     EXPECT(read&&read->probes(ap,5,"Cafe")&&!read->probes(q.from,5,"Cafe"));
+    // A captured wildcard request can still be decoded, but the AP must
+    // not respond to a blind broadcast on a 6 GHz PSC.
+    if(packet.size()>=24){
+        std::fill(packet.begin()+16,packet.begin()+22,0xff);
+        read=Frame::read(packet,60);
+        EXPECT(read&&read->ssid.empty()&&!read->probes(ap,5,"Cafe"));
+    }
     q.bssid=Mac::broadcast();q.ssid="Cafe";
     packet=q.bytes();read=Frame::read(packet);
     EXPECT(read&&read->ssid=="Cafe"&&read->band==60&&read->bssid.isBroadcast());
@@ -434,6 +709,9 @@ static void mixedBasicRates(){
     wlan::Octets rates;
     auto packet=frame.bytes();
     EXPECT(wlan::Frame::read(packet,24,&rates)&&rates==ap);
+    // AC_VI and AC_VO TXOP limits in the AP's WMM parameter element.
+    const wlan::Octets grants{0x42,0x43,94,0,0x62,0x32,47,0};
+    EXPECT(std::search(packet.begin(),packet.end(),grants.begin(),grants.end())!=packet.end());
     const wlan::Octets erp{42,1,4,50,4,48,72,96,108};
     EXPECT(std::search(packet.begin(),packet.end(),erp.begin(),erp.end())!=packet.end());
     packet.insert(packet.end(),{50,1,108});
@@ -495,7 +773,7 @@ int main(){
     discovery();management();mixedBasicRates();vhtSymbolBoundaries();copper();priority();hiddenStations();
     auto shortFrame=errors(true,60),full=errors(false,1514);
     EXPECT(shortFrame==errors(false,60)&&full==errors(true,1514)&&full>shortFrame);
-    Dcf{}.test();broadcast();EXPECT(crowd()==crowd());
+    Dcf{}.test();broadcast();detachRadio();singleMpdu();txop();downlinkTxop();txopQueue();truncation();EXPECT(crowd()==crowd());
     std::cout<<"BER 1e-4, lost "<<shortFrame<<"/10000 short, "<<full<<"/10000 full\n";
     std::cout<<"Medium: "<<checks<<" checks, "<<failures<<" failures\n";
     return failures?1:0;

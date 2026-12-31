@@ -185,6 +185,64 @@ static void nssa(){
     }
     for(QString filter:{"4","7/-1/10","8/0","7/0/4294967296","no/0","5/0/0/5","7/1.5"})EXPECT(b.routingInfo(4,"ospf-db/"+filter).isEmpty());
 }
+static void vpnProcessGuard(){
+    Bridge b(nullptr,true);
+    EXPECT(b.example(37));
+    Map process{{"op","protocol"},{"kind","bgp"},{"mode","process"},{"asn","65001"}};
+    EXPECT(b.configure(3,process));
+    Map neighbor{{"op","protocol"},{"kind","bgp"},{"mode","neighbor"},{"address","192.0.2.2"},
+                 {"asn","65001"},{"vpnv4",true}};
+    EXPECT(b.configure(3,neighbor));
+    auto active=[&]{return flag(b.info(3)["bgp"].toMap()["peers"].toList().value(0).toMap(),"vpnv4");};
+    EXPECT(active());
+    auto saved=b.snapshot();
+    process["asn"]="65002";process["requirePolicy"]=true;
+    EXPECT(!b.configure(3,process));
+    EXPECT(b.snapshot()==saved);
+    EXPECT(b.load(saved)&&active()&&b.snapshot()==saved);
+    neighbor["vpnv4"]=false;
+    EXPECT(b.configure(3,neighbor)&&!active());
+    EXPECT(b.configure(3,process)&&str(b.info(3)["bgp"].toMap(),"asn")=="65002");
+}
+static void transition(){
+    Bridge b(nullptr,true);
+    EXPECT(b.example(37));
+    b.execute(3,"enable\nconf t\nrouter bgp 65001\nneighbor 192.0.2.2 remote-as 64550\nneighbor 192.0.2.2 dont-capability-negotiate\nnetwork 10.37.1.0 mask 255.255.255.0\nend");
+    b.execute(4,"enable\nconf t\nrouter bgp 64550\nneighbor 198.51.100.2 remote-as 4200000111\nend");
+    b.execute(5,"enable\nconf t\nno router bgp 65002\nrouter bgp 4200000111\nneighbor 198.51.100.1 remote-as 64550\nnetwork 10.37.2.0 mask 255.255.255.0\nend");
+    auto saved=b.snapshot();
+    EXPECT(b.load(saved));b.advance(8*SEC);
+    auto peer=[&](){return b.info(3)["bgp"].toMap()["peers"].toList().value(0).toMap();};
+    EXPECT(str(peer(),"state")=="Established"&&!flag(peer(),"refresh")&&flag(peer(),"classic"));
+    EXPECT(!b.configure(3,{{"op","protocol"},{"kind","bgp"},{"mode","neighbor"},{"address","192.0.2.2"},{"asn","64550"},{"ipv6",true}}));
+    EXPECT(!b.configure(3,{{"op","protocol"},{"kind","bgp"},{"mode","process"},{"asn","4200000100"}}));
+    EXPECT(b.snapshot()==saved);
+    bool restored=false;
+    for(auto raw:b.events("BGP",0)){
+        for(auto layer:b.details(num(raw.toMap(),"serial"))["layers"].toList()){
+            const auto fields=str(layer.toMap(),"fields");
+            if(fields.contains("AS_PATH 64550 23456")&&fields.contains("AS4_PATH 64550 4200000111")&&
+               fields.contains("Путь после восстановления   64550 4200000111"))restored=true;
+        }
+    }
+    EXPECT(restored);
+    EXPECT(b.probe(1,2));b.advance(SEC);EXPECT(num(b.probeStatus(),"received")==1);
+    b.execute(3,"enable\nconf t\nrouter bgp 65001\nno neighbor 192.0.2.2 dont-capability-negotiate\nend");
+    b.advance(10*SEC);
+    EXPECT(str(peer(),"state")=="Established"&&flag(peer(),"refresh")&&flag(peer(),"as4"));
+    Map legacy{{"op","protocol"},{"kind","bgp"},{"mode","neighbor"},{"address","192.0.2.2"},{"asn","64550"},{"classic",true}};
+    auto wide=b.snapshot();
+    auto conflict=legacy;conflict["ipv6"]=true;
+    EXPECT(!b.configure(3,conflict)&&b.snapshot()==wide);
+    conflict=legacy;conflict["asn"]="4200000111";
+    EXPECT(!b.configure(3,conflict)&&b.snapshot()==wide);
+    EXPECT(b.configure(3,legacy));b.advance(10*SEC);
+    EXPECT(flag(peer(),"classic")&&!flag(peer(),"as4")&&!flag(peer(),"refresh")&&str(peer(),"state")=="Established");
+    legacy["classic"]=false;
+    EXPECT(b.configure(3,legacy));b.advance(10*SEC);
+    EXPECT(!flag(peer(),"classic")&&flag(peer(),"as4")&&flag(peer(),"refresh")&&b.snapshot()==wide);
+    EXPECT(b.probe(1,2));b.advance(SEC);EXPECT(num(b.probeStatus(),"received")==1);
+}
 static void mp6(){
     Bridge b(nullptr,true);
     EXPECT(b.openPreset("38-mp6"));b.advance(7*SEC);
@@ -538,7 +596,7 @@ int main(int argc,char** argv){
     QCoreApplication app(argc,argv);
     gre();dhcp();provider();
     access();
-    ospfDetail();nssa();mp6();
+    ospfDetail();nssa();mp6();transition();vpnProcessGuard();
     variance();
     for(QString k:{"eigrp","ospf","rip"})check(k);
     std::cout<<checks<<" checks, "<<failures<<" failures\n";

@@ -149,34 +149,73 @@ void ip6(const uint8_t* b,size_t n){
             }else if(m.pd.front().status==6)summary+="  NoPrefixAvail";
         }
         if(!full)return;
-        QString fields=summary+"\nТранзакция  "+hexNum(m.xid)+"\nDUID клиента  "+raw(m.client);
+        auto duration=[](uint32_t seconds){
+            return seconds==0xffffffffu?QString("без ограничения"):number(seconds)+" с";
+        };
+        auto status=[](uint16_t code){
+            auto text=number(code);
+            switch(code){
+            case 1:return text+" · UnspecFail · сервер не выполнил запрос";
+            case 2:return text+" · NoAddrsAvail · нет свободных адресов";
+            case 3:return text+" · NoBinding · сервер не нашёл аренду";
+            case 4:return text+" · NotOnLink · адрес из другой сети";
+            case 6:return text+" · NoPrefixAvail · нет свободного блока";
+            default:return text;
+            }
+        };
+        const bool response=m.type==2||m.type==7;
+        const bool changed=!m.withdrawn.empty()&&m.messageStatus!=1&&!m.status;
+        const bool lost=m.status==3||std::any_of(m.pd.begin(),m.pd.end(),[](auto& ia){return ia.status==3;});
+        QString explanation;
+        if(m.messageStatus==1)explanation="Сервер не обработал запрос. Клиент подождёт до следующей попытки.";
+        else if(m.type==7&&lost)explanation="Сервер не нашёл запись об аренде. Если это ответ на Renew или Rebind, клиент повторно запросит аренду через Request.";
+        else if(changed)explanation="Сервер отозвал прежний адрес и выдал новый. Перед использованием клиент проверит его на дубликаты.";
+        else if(m.type==7&&!m.ip.empty()&&!m.valid&&!m.status&&!m.addressStatus)
+            explanation="Сервер отозвал этот адрес. Клиент перестанет им пользоваться.";
+        QString fields=summary+"\nТранзакция  "+hexNum(m.xid);
+        if(!m.client.empty())fields+="\nDUID клиента  "+raw(m.client);
         if(!m.server.empty())fields+="\nDUID сервера  "+raw(m.server);
-        if(m.ia)fields+="\nIAID  "+number(m.iaid);
-        if(m.valid)fields+="\nT1  "+number(m.t1)+" с    T2  "+number(m.t2)+" с\nАдрес действует  "+number(m.valid)+" с";
+        if(m.messageStatus)fields+="\nСтатус сообщения  "+status(m.messageStatus);
+        if(m.ia){
+            fields+="\nIA_NA    IAID "+number(m.iaid);
+            if(response&&(m.t1||m.t2))fields+="    T1 "+duration(m.t1)+"    T2 "+duration(m.t2);
+            if(m.status)fields+="\nСтатус IA_NA  "+status(m.status);
+            if(m.addressStatus)fields+="\nСтатус IAADDR  "+status(m.addressStatus);
+            if(!m.withdrawn.empty()){
+                fields+="\nIAADDR  "+qs(m.withdrawn.str())+"    Срок действия 0 с";
+                fields+=changed?"\nНовый IAADDR  ":"\nIAADDR  ";
+                fields+=qs(m.ip.str());
+            }
+            if(response&&!m.ip.empty()){
+                if(m.valid)fields+="\nПредпочтителен "+duration(m.preferred)+"    Адрес действует  "+duration(m.valid);
+                else if(m.type==7)fields+="\nСрок действия адреса  0 с";
+            }
+        }
         if(!m.dns.empty())fields+="\nDNS  "+qs(m.dns.str());
         if(m.preference>=0)fields+="\nПриоритет сервера  "+number(m.preference);
         if(m.elapsed>=0)fields+="\nС начала обмена  "+number(m.elapsed*10)+" мс";
-        if(m.solMax||m.infoMax)fields+="\nМаксимальный интервал повтора  "+number(m.solMax?m.solMax:m.infoMax)+" с";
-        if(m.status)fields+="\nКод ошибки  "+number(m.status);
+        if(m.solMax)fields+="\nМаксимальный интервал Solicit  "+duration(m.solMax);
+        if(m.infoMax)fields+="\nМаксимальный интервал Information-request  "+duration(m.infoMax);
         if(!m.pd.empty()){
             for(auto& ia:m.pd){
                 fields+="\nIA_PD    IAID "+number(ia.iaid);
-                if(ia.t1||ia.t2)fields+="    T1 "+number(ia.t1)+" с    T2 "+number(ia.t2)+" с";
-                if(ia.status)fields+=ia.status==6?"\nNoPrefixAvail · нет свободного блока":
-                    ia.status==3?"\nNoBinding · сервер не нашёл аренду":"\nСтатус IA_PD   "+number(ia.status);
+                if(response&&(ia.t1||ia.t2))fields+="    T1 "+duration(ia.t1)+"    T2 "+duration(ia.t2);
+                if(ia.status)fields+="\nСтатус IA_PD  "+status(ia.status);
                 for(auto& net:ia.prefixes){
                     fields+="\nIA Prefix    "+qs(net.str());
-                    if(m.type==2||m.type==7)fields+=net.valid?
-                        "\nПредпочтителен "+number(net.preferred)+" с    Действует "+number(net.valid)+" с":"    Отозван";
+                    if(response&&net.valid)fields+="\nПредпочтителен "+duration(net.preferred)+"    Действует "+duration(net.valid);
+                    else if(m.type==7&&!net.valid)fields+="    Срок действия 0 с";
                 }
             }
-            layer("7 · DHCPv6-PD",fields,m.type==1?"Роутер запрашивает блок для своих внутренних сетей. Сервер может предложить другую длину.":
+            layer("7 · DHCPv6-PD",fields,!explanation.isEmpty()?explanation:
+                m.type==1?"Роутер запрашивает блок для своих внутренних сетей. Сервер может предложить другую длину.":
                 m.type==2?"Предложение ещё не даёт права раздавать адреса. Дождитесь Request и Reply.":
                 m.type==5?"Маршрутизатор продлевает срок у прежнего сервера.":m.type==6?"Срок T2 истёк или связь восстановилась. Запрос может принять другой сервер.":
                 m.type==8?"Маршрутизатор возвращает блок провайдеру.":"Из полученного блока роутер выделяет по /64 для своих портов. Шлюз определяется отдельно по RA.");
             return;
         }
-        layer("7 · DHCPv6",fields,m.type==1?"Клиент ищет сервер, который выдаёт адреса.":m.type==2?"Сервер предлагает свободный адрес. Клиенту ещё предстоит запросить его.":
+        layer("7 · DHCPv6",fields,!explanation.isEmpty()?explanation:
+              m.type==1?"Клиент ищет сервер, который выдаёт адреса.":m.type==2?"Сервер предлагает свободный адрес. Клиенту ещё предстоит запросить его.":
               m.type==3?"Клиент выбрал предложение. Теперь сервер может закрепить адрес.":m.type==9?"Проверка DAD обнаружила конфликт. Клиент отклоняет адрес.":
               m.type==11?"У клиента уже есть адрес. Он запрашивает дополнительные сведения.":"Обмен настройками IPv6. Шлюз по умолчанию клиент узнаёт отдельно из объявления RA.");
     }

@@ -81,6 +81,11 @@ Column {
             let tick=panel.app.heartbeat
             return pane.page===1?sim.treeInfo(panel.uid,selectedVlan):({})
         }
+        // A new device snapshot can carry identical settings. Keep the pending
+        // edits until the corresponding stored value actually changes.
+        readonly property int basePriority:pane.cfg.priority||0
+        readonly property bool savedPerVlan:!!pane.cfg.perVlan
+        readonly property bool savedRapid:!!pane.cfg.rapid
         readonly property bool waiting:separate.checked!==!!pane.state.perVlan
         function loadPriority(){
             const current=sim.treeInfo(panel.uid,selectedVlan)
@@ -88,7 +93,7 @@ Column {
         }
         Check {
             id:separate;objectName:"perVlanTree";width:parent.width
-            text:"Дерево для каждой VLAN";checked:!!pane.cfg.perVlan
+            text:"Дерево для каждой VLAN";checked:stpPanel.savedPerVlan
             help:"PVST+ позволяет разным VLAN выбирать собственный корень и резерв. Включите этот режим на коммутаторах кольца."
             onClicked:{treeVlan.currentIndex=0;Qt.callLater(stpPanel.loadPriority)}
         }
@@ -101,15 +106,15 @@ Column {
         Check {
             id:rapid;objectName:"rapidTree";width:parent.width
             text:separate.checked?"Быстрый режим Rapid PVST+":"Быстрый режим RSTP"
-            checked:!!pane.cfg.rapid
+            checked:stpPanel.savedRapid
             help:"Соседи согласуют безопасное включение резерва. При обычном STP действуют таймеры ожидания и обучения."
         }
         Para {text:"Приоритет моста · меньшее число побеждает";small:true}
         Choice {
             id:priority;objectName:"stpPriority";width:parent.width
             property var levels:Array.from({length:16},(_,i)=>String(i*4096))
-            model:stpPanel.selectedVlan?["Общий · "+pane.cfg.priority].concat(levels):levels
-            currentIndex:Math.floor((pane.cfg.priority||0)/4096)
+            model:stpPanel.selectedVlan?["Общий · "+stpPanel.basePriority].concat(levels):levels
+            currentIndex:Math.floor(stpPanel.basePriority/4096)
             help:"При равных значениях сравниваются MAC-адреса. В PVST+ к числу добавляется номер VLAN."
         }
         Btn {

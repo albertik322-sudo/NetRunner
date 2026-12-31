@@ -210,6 +210,25 @@ static void reflected(){
         EXPECT(l.east.labels.vpnBindings.count(v.service));
     }
     EXPECT(l.ping(l.a,l.b.ip)&&l.ping(l.c,l.d.ip));
+    // The reflector is allowed to keep a path but must not send it to
+    // the very PE named by NEXT_HOP or to anyone under NO_ADVERTISE.
+    auto& inbound=p.bgpPeers.at(l.lo3);
+    auto& outbound=p.bgpPeers.at(l.lo1).session;
+    EXPECT(!inbound.session.vpnReceived.empty());
+    if(inbound.session.vpnReceived.empty())return;
+    const auto key=*inbound.session.vpnReceived.begin();
+    const auto rejected=s.rejected;
+    auto inject=[&](bgp::VpnPath v){
+        const auto bytes=bgp::vpnUpdate(key.first,&v,inbound.session.as4);
+        p.bgpMessage(l.lo3,inbound,bgp::Update,bytes.data()+19,bytes.size()-19);l.run();
+        EXPECT(p.vpnTable.count(key.first)&&s.rejected==rejected);
+    };
+    auto alt=key.second;alt.path.next=l.lo1;inject(alt);
+    EXPECT(!outbound.vpnSent.count(key.first)&&!s.vpnReceived.count(key.first));
+    alt=key.second;alt.path.communities.insert(bgp::noAdvertise);inject(alt);
+    EXPECT(!outbound.vpnSent.count(key.first)&&!s.vpnReceived.count(key.first));
+    inject(key.second);
+    EXPECT(s.vpnReceived.count(key.first)&&s.vpnReceived.at(key.first).path.originator==l.lo3);
     // A plain iBGP split horizon forbids re-advertisement to another non-client.
     for(auto& [addr,nb]:p.bgpPeers)nb.client=false;
     l.run();
@@ -225,6 +244,42 @@ static void reflected(){
     l.cable(2,false);l.run();
     EXPECT(w.tableLookup("Blue",ip("203.0.113.5")).out<0&&s.vpnReceived.size()==1);
     l.cable(2,true);l.run();EXPECT(w.tableLookup("Blue",ip("203.0.113.5")).rule);
+}
+// Three distinct RDs become a single IPv4 prefix after RT import.
+// The lowest originator ID (A) loses on MED to C within AS 65101.
+// Only then may B (AS 65102) beat C on originator ID, regardless of RD.
+static void importMed(){
+    Lab l(false,true);
+    auto& w=l.west;
+    auto& peer=w.bgpPeers.at(l.lo3);
+    const auto subnet=*bgp::parsePrefix("203.0.113.0/24");
+    const auto dst=ip("203.0.113.9");
+    std::array<int,3> rd{1,2,3};
+    do{
+        auto key=[&](int i){return bgp::VpnKey{tag("65100:"+std::to_string(rd[i])),subnet};};
+        auto update=[&](int i,bool withdraw=false){
+            bgp::VpnPath v;
+            v.service=24001+i;v.path.next=l.lo3;
+            v.path.as={i==1?65102u:65101u};v.path.med=i==0?200:i==1?300:10;
+            v.path.originator=ip("10.91.0."+std::to_string(i+1));
+            v.path.clusters={l.lo3.v};v.path.targets={tag("65000:100")};
+            const auto bytes=bgp::vpnUpdate(key(i),withdraw?nullptr:&v,peer.session.as4);
+            EXPECT(bgp::frameSize(bytes.data(),bytes.size())==int(bytes.size()));
+            w.bgpMessage(l.lo3,peer,bgp::Update,bytes.data()+19,bytes.size()-19);
+            w.vpnChoose();
+            EXPECT(peer.session.vpnReceived.count(key(i))==size_t(!withdraw));
+        };
+        auto chosen=[&](int i){
+            auto t=w.tableLookup("Blue",dst);
+            EXPECT(t.rule&&t.rule->labels.size()==1&&t.rule->labels.front()==uint32_t(24001+i));
+            EXPECT(w.vpnTable.count(key(i))&&w.vpnTable.at(key(i)).active.count("Blue"));
+            EXPECT(!w.tableLookup("Red",dst).rule);
+        };
+        update(0);update(1);update(2);chosen(1);
+        update(1,true);chosen(2);
+        update(2,true);chosen(0);
+        update(0,true);EXPECT(!w.tableLookup("Blue",dst).rule);
+    }while(std::next_permutation(rd.begin(),rd.end()));
 }
 static void adjacent(){
     Lab l(false,true);
@@ -282,6 +337,6 @@ static void commands(){
     EXPECT(!copy.labels.known("Red")&&copy.vpnPolicies.size()==1);
 }
 int main(){
-    wire();sameTuple();simulation();reflected();adjacent();commands();
+    wire();sameTuple();simulation();reflected();importMed();adjacent();commands();
     std::cout<<checks<<" VPNv4 checks, "<<failures<<" failures\n";return failures?1:0;
 }

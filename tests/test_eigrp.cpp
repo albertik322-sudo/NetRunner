@@ -283,10 +283,63 @@ static void holdDeadline(bool update){
     EXPECT(a.eigrpPeers.at(peer).ready()&&a.lookup(lan.ip,route));
 }
 #include "EigrpConvergence.inc"
+static void siaRecovery(bool overflow){
+    // Let a half-time fall between routing ticks. This is the only ACTIVE
+    // prefix: no unrelated SIA wake-up can accidentally restart its timer.
+    struct Paused:Router {
+        bool pause=false;
+        uint32_t held=0;
+        void onFrame(Port& p,const Frame& f)override{
+            auto pkt=eigrpPacket(f);
+            if(pause&&pkt&&pkt->opcode==eigrp::update){held=pkt->sequence;return;}
+            Router::onFrame(p,f);
+        }
+    } b;
+    Lab l;Router a;
+    l.router(a,{"10.19.0.1"});l.router(b,{"10.19.0.2"});
+    l.wire(a,0,b,0);a.refreshRoutingLinks();b.refreshRoutingLinks();l.run(2*SEC+125*MS);
+    const Router::EigrpKey key{0,b.ifaces[0].ip};
+    const Router::Prefix dest{ip("172.29.2.0").v,maskBits(24)};
+    const auto first=a.eigrpPeers.at(key).first;
+    EXPECT(a.eigrpPeers.at(key).ready()&&a.eigrpPeers.at(key).pending.empty());
+    auto& t=a.eigrpTable[dest];t.active=true;t.awaiting.insert(key);t.sia[key]={};
+    a.eigrpSetActive(1);l.run(30*SEC-200*US);
+    if(overflow){
+        b.pause=true;
+        for(unsigned n=0;n<1024;++n)a.eigrpSend(key,eigrp::update,{},eigrp::end);
+        l.run(400*US);
+        EXPECT(b.held&&a.eigrpPeers.at(key).pending.size()==1024);
+        EXPECT(a.eigrpPeers.at(key).dueProbes.count(dest)&&!a.eigrpSiaQueries);
+        // The extra UPDATE is lost. An ACK and a fresh HELLO arrive before
+        // the next routing tick. They cannot restore the lost vector.
+        a.eigrpSend(key,eigrp::update,{},eigrp::end);
+        b.pause=false;b.eigrpAck({0,a.ifaces[0].ip},b.held);l.run(100*US);
+        b.eigrpHello(0);l.run(2*SEC);
+        EXPECT(!a.eigrpTable.count(dest));
+        l.run(10*SEC);
+        EXPECT(a.eigrpPeers.count(key)&&a.eigrpPeers.at(key).ready()&&a.eigrpPeers.at(key).first>first);
+        EXPECT(!a.eigrpSiaQueries&&!a.eigrpSiaResets);
+    }else{
+        // The cable comes back before the deferred link refresh. The
+        // original adjacency survives and the unsent probe is still due.
+        l.cut(0,true);l.run(400*US);
+        EXPECT(!a.eigrpSiaQueries&&a.eigrpPeers.count(key)&&a.eigrpTable.at(dest).active);
+        l.cut(0,false);l.run(2*SEC);
+        EXPECT(a.eigrpSiaQueries==1&&!a.eigrpTable.count(dest));
+        EXPECT(a.eigrpPeers.count(key)&&a.eigrpPeers.at(key).first==first&&!a.eigrpSiaResets);
+    }
+}
 int main(){
+    siaRecovery(false);siaRecovery(true);
     holdDeadline(false);holdDeadline(true);
     encoding();chain();diamond();reliability();commands();stub();largeUpdate();
-    stuck(0);stuck(1);stuck(2);retryLimit();
+    stuck(0);stuck(1);stuck(2);independentProbes();retryLimit();
+    crowdedProbes(false);crowdedProbes(true);
+    crowdedAnswers(false);crowdedAnswers(true);
+    continuousUpdates(2);continuousUpdates(1024);
+    for(auto mode:{ProbeCase::Passive,ProbeCase::NotReady,ProbeCase::Disabled})continuousUpdates(3,mode);
+    for(auto mode:{ProbeCase::ReplyWithAck,ProbeCase::RepeatWithAck,ProbeCase::OtherWithAck,ProbeCase::EarlySia})
+        continuousUpdates(3,mode);
     std::cout<<checks<<" checks, "<<failures<<" failures\n";
     return failures?1:0;
 }

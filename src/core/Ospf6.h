@@ -33,6 +33,12 @@ public:
         }
     };
     using Policies=std::map<char,Policy>;
+    using StubAreas=std::map<uint32_t,uint32_t>; // Area ID -> Type 3 default cost.
+    const StubAreas& stubs()const{return stubAreas;}
+    bool isStub(uint32_t area)const{return stubAreas.count(area)!=0;}
+    bool setStubs(StubAreas settings);
+    bool setAreaPolicy(StubAreas settings,Policies sources);
+    bool allowsRedistribution(const StubAreas&,int replace=-1,const Config* replacement=nullptr)const;
     const Policies& sources()const{return policy;}
     bool redistribute(Policies settings);
     void ribChanged();
@@ -80,7 +86,7 @@ public:
     Ospf6(const Ospf6&)=delete;
     bool start(int number,uint32_t routerId);
     bool configure(int i,Config cfg);
-    void disable(int i);
+    bool disable(int i);
     void stop();
     void changed();
     bool joined(int i,Address group)const;
@@ -101,6 +107,11 @@ private:
     std::set<uint32_t> areas;
     bool border=false;
     Policies policy;
+    StubAreas stubAreas;
+    uint32_t areaOptions(uint32_t area)const{return isStub(area)?(o6::options&~2u):o6::options;}
+    bool allows(uint32_t area,uint16_t type)const{
+        return (type!=o6::externalType&&type!=o6::asbrType)||!isStub(area);
+    }
     std::map<Destination,Bytes> localExternals;
     void checkExports();
     void note(int i,const std::string& msg);

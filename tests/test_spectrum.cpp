@@ -218,6 +218,139 @@ static void lastBit(){
         }
     }
 }
+static void txop(){
+    // Passive observation in a second cell. Each downlink has its own
+    // returning emitter and propagation time within the AP's opportunity.
+    {
+        Room r;r.ap(1,{0,0});r.client(1,1,{30,0});r.client(1,2,{90,0});
+        r.ap(2,{0,0});r.client(2,1,{0,0});r.floor->connect();
+        auto trace=r.floor->watch(2,1,0,0,MS,1,false);
+        auto a=r.cells[1];
+        for(unsigned k:{1u,2u}){
+            auto flight=r.floor->path(2,0,1,k,true).propagation;
+            auto j=r.data(1,Room::choose(0),false,flight);
+            j.access=Access::Voice;j.recipients.front().station=k;
+            EXPECT(a->submit(r.clock,0,std::move(j),2));
+        }
+        r.wait();
+        EXPECT(trace&&trace->sources.size()==5&&r.delivered.size()==2&&!a->retries);
+        if(trace&&trace->sources.size()==5){
+            auto& w=trace->sources;
+            EXPECT(w[0].tx==1&&w[1].tx==101&&w[2].tx==1&&w[3].tx==102);
+            EXPECT(w[1].start==w[0].end+16*US+2*10);
+            EXPECT(w[2].start==w[1].end+16*US);
+            EXPECT(w[3].start==w[2].end+16*US+2*30);
+            EXPECT(w[4].tx==1&&w[4].start==w[3].end+16*US&&w[4].end==w[4].start+52*US);
+        }
+    }
+    // Each PPDU and ACK must be visible to the other cell, even inside
+    // a burst. New activity during SIFS still invalidates the next grant.
+    for(int mode=0;mode<3;++mode){
+        Room r;r.ap(1,{0,0});r.client(1,1,{100,0});
+        r.ap(2,{100,0});r.client(2,1,{110,0});r.floor->connect();
+        auto a=r.cells[1],b=r.cells[2];
+        auto first=r.data(1,Room::choose(0),true,33);first.access=Access::Voice;
+        EXPECT(a->submit(r.clock,1,first,2)&&a->submit(r.clock,1,first,2));
+        const auto end=34*US+first.duration+first.ack,next=end+16*US;
+        if(mode==0){
+            EXPECT(b->submit(r.clock,1,r.data(2,Room::choose(4),true,3),1));
+            r.clock.runUntil(next+8*US);
+            EXPECT(r.floor->available(2,0,r.clock.now())>=next+first.duration+first.ack);
+        }else{
+            const auto when=mode==1?end+2*US:next+first.duration+16*US;
+            r.clock.schedule(when,[&]{
+                const auto t=r.clock.now();r.floor->send(r.clock,2,0,t,22*US,t+22*US,true);
+            });
+        }
+        r.wait();
+        EXPECT(r.delivered.size()==(mode?2u:3u));
+        if(r.delivered.size()<2)continue;
+        const auto second=r.delivered[1].second.start;
+        EXPECT(r.delivered[1].first==1&&second==(mode==1?end+(2+22+34)*US:next));
+        if(mode==0)EXPECT(r.delivered.back().first==2&&b->deferred&&
+            r.delivered.back().second.start>=next+first.duration+first.ack+34*US);
+        if(mode==2)EXPECT(a->ackLoss==1&&a->duplicates==1&&a->retries==1&&a->sent==3);
+        else EXPECT(!a->retries&&a->sent==2&&!a->foreignLosses);
+    }
+}
+static void truncation(){
+    // A passive receiver sees the holder, not the last ACK's sender.
+    // Basic rates: long DSSS at 1 Mb/s, ERP at 6 Mb/s, OFDM at 6 Mb/s.
+    for(unsigned profile=0;profile<4;++profile)for(bool up:{false,true}){
+        const rf::Band band=profile<2?rf::Band{24,1,20}:profile==2?rf::Band{50,36,20}:rf::Band{60,5,20};
+        Room r;
+        for(int cell:{1,2}){r.ap(cell,{0,0},15,band);r.client(cell,1,{0,0});}
+        r.floor->connect();
+        auto trace=r.floor->watch(2,1,0,0,MS,1,false);
+        auto a=r.cells[1];auto j=r.data(1,Room::choose(0),up);
+        AirFormat fmt;fmt.band=profile<2?24:profile==2?50:60;fmt.mixed24=!profile;fmt.phyMbps=24;
+        j.access=Access::Video;j.difs=fmt.aifs(j.access);j.sifs=fmt.sifs();
+        j.ack=fmt.response(false,false,0);j.cfEnd=fmt.cfEndDuration();
+        const auto start=j.difs+j.duration+j.ack+j.sifs;
+        const auto end=start+(profile==0?352:profile==1?58:52)*US;
+        EXPECT(a->submit(r.clock,up?1:0,j,1));
+        r.clock.runUntil(start+8*US);
+        EXPECT(a->pending()==1&&a->busy==end&&r.floor->available(2,0,r.clock.now())==end);
+        r.wait();
+        EXPECT(r.floor->available(2,0,end)==end&&a->airtime==end-j.difs);
+        EXPECT(r.delivered.size()==1&&a->sent==1&&!a->retries&&trace&&trace->sources.size()==3);
+        if(trace&&trace->sources.size()==3){
+            const auto& w=trace->sources.back();
+            EXPECT(w.tx==(up?101:1)&&w.start==start&&w.end==end);
+        }
+    }
+    // At 50% share the rest of the planner load is virtual. A neighbour
+    // waits for the real PPDU only. A cancellation in SIFS prevents it,
+    // but detaching once the control frame is on air cannot shorten it.
+    for(unsigned mode=0;mode<4;++mode){
+        Room r;
+        for(int cell:{1,2}){r.ap(cell,{0,0});r.client(cell,1,{0,0});}
+        r.floor->connect();
+        auto trace=r.floor->watch(2,1,0,0,MS,1,false);
+        auto a=r.cells[1];auto j=r.data(1,Room::choose(0),false);
+        j.access=Access::Voice;j.share=.5;
+        const auto ack=j.difs+j.duration+j.ack,end=ack+(16+52)*US;
+        EXPECT(a->submit(r.clock,0,j,2));
+        auto token=std::make_shared<unsigned>();
+        if(mode==0){
+            j.recipients.front().lifetime=token;
+            EXPECT(a->submit(r.clock,0,j,2));
+        }
+        r.clock.runUntil(ack+(mode%2?24:8)*US);
+        if(mode==0)token.reset();
+        else if(mode==1)r.life.reset();
+        else EXPECT(r.cells[2]->submit(r.clock,0,r.data(2,Room::choose(0),false),1));
+        r.wait();
+        EXPECT(trace&&trace->sources.size()==(mode?3u:2u));
+        EXPECT(a->airtime==(mode?end:ack)-j.difs&&a->busy==j.difs+2*a->airtime);
+        if(mode>=2)EXPECT(r.delivered.size()==2&&r.delivered.back().second.start==end+34*US);
+    }
+    // No CF-End for zero-limit ACs, group DATA, missing responses,
+    // cancellation or an occupied carrier at the end of SIFS.
+    for(unsigned mode=0;mode<10;++mode){
+        Room r;
+        for(int cell:{1,2}){r.ap(cell,{0,0});r.client(cell,1,{0,0});}
+        r.floor->connect();
+        auto trace=r.floor->watch(2,1,0,0,10*MS,1,false);
+        auto a=r.cells[1];auto j=r.data(1,Room::choose(0),false);
+        const auto ac={Access::Dcf,Access::Best,Access::Background,Access::Management};
+        j.access=mode<ac.size()?*(ac.begin()+mode):Access::Voice;
+        if(mode==4){j.group=true;j.ack=0;}
+        if(mode==5)j.ackLoss=1.;
+        if(mode==6){j.protect({},0);j.ctsLoss=1.;}
+        if(mode==7)j.recipients.front().per=1.;
+        EXPECT(a->submit(r.clock,0,j,1));
+        if(mode>=8){
+            r.clock.runUntil(j.difs+j.duration+j.ack+2*US);
+            if(mode==8)r.life.reset();
+            else r.floor->send(r.clock,2,0,r.clock.now(),48*US,r.clock.now()+48*US,true);
+        }
+        r.wait();
+        const unsigned expected=mode==4?1:mode==5||mode==6?14:mode==7?7:2;
+        EXPECT(trace&&trace->sources.size()==expected);
+        EXPECT(a->retries==(mode>=5&&mode<=7?6u:0u));
+    }
+}
 static void controlErrors(){
     // A weak returning control signal is independent of the forward
     // direction even on an otherwise empty channel.
@@ -288,7 +421,7 @@ static void basicSpectrum(){
 }
 int main(){
     basicSpectrum();
-    chunks();paths();ack();group();concurrent();lastBit();controlErrors();offices();
+    chunks();paths();ack();group();concurrent();lastBit();controlErrors();txop();truncation();offices();
     std::cout<<checks<<" shared Wi-Fi checks, "<<failures<<" failures\n";
     return failures?1:0;
 }

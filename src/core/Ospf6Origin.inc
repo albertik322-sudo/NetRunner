@@ -1,9 +1,7 @@
 // OSPFv3 redistribution is a projection of active local routes. It never
 // reads a peer's tables or exports an OSPF route back into the domain.
 bool Ospf6::redistribute(Policies settings){
-    if(!process)return false;
-    for(auto& [key,entry]:settings)if(!entry.valid(key))return false;
-    policy=std::move(settings);ribChanged();return true;
+    return setAreaPolicy(stubAreas,std::move(settings));
 }
 void Ospf6::ribChanged(){
     if(process&&ip.node.powered&&ip.forwarding&&(!policy.empty()||!localExternals.empty()))checkExports();
@@ -11,7 +9,10 @@ void Ospf6::ribChanged(){
 void Ospf6::checkExports(){
     std::map<Destination,Bytes> next;
     std::map<Destination,Route> selected;
-    if(!policy.empty())for(auto& r:ip.routes()){
+    const bool normal=std::any_of(lines.begin(),lines.end(),[&](const auto& entry){
+        return entry.second.active&&!isStub(entry.second.cfg.area);
+    });
+    if(normal&&!policy.empty())for(auto& r:ip.routes()){
         if(r.network.local()||r.network.loop()||r.network.multicast()||r.origin=='L')continue;
         Destination key{r.network,r.bits};
         auto [it,created]=selected.emplace(key,r);
@@ -41,12 +42,12 @@ void Ospf6::checkExports(){
         // A shared broadcast segment lets the receiver bypass the ASBR.
         // Never put a link-local address in an AS-scoped advertisement.
         if(auto it=lines.find(r.port);it!=lines.end()&&it->second.active&&
-           !it->second.cfg.point&&!it->second.cfg.passive&&r.gateway.usable()&&!r.gateway.local())
+           !it->second.cfg.point&&!it->second.cfg.passive&&!isStub(it->second.cfg.area)&&r.gateway.usable()&&!r.gateway.local())
             for(auto& prefix:it->second.local)if(prefix.first.contains(r.gateway,prefix.second))fa=r.gateway;
         publish(d,entry,fa);
     }
     auto def=policy.find('D');
-    if(def!=policy.end()){
+    if(normal&&def!=policy.end()){
         auto it=selected.find({{},0});
         if(def->second.always||(it!=selected.end()&&
            (it->second.origin=='S'||(it->second.origin=='B'&&it->second.distance==20))))

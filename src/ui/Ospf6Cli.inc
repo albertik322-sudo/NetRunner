@@ -7,8 +7,9 @@ if(router()&&cli){
     auto reject=[&](QString why){append("% "+why);return true;};
     if(text=="ipv6 ospf ?"||text=="show ipv6 ospf ?"||
        ((text=="?"||text=="help")&&cli->mode==Mode::Ospf6)){
-        append("show ipv6 ospf [neighbor|database [external|inter-area-router]|interface]\nshow ipv6 route ospf\n"
+        append("show ipv6 ospf [neighbor|database [external|inter-area-router|inter-area-prefix]|interface]\nshow ipv6 route ospf\n"
                "ipv6 router ospf <процесс>\n router-id <A.B.C.D>\n passive-interface <порт>\n"
+               " area <область> stub\n area <область> default-cost <1–16777214>\n"
                " redistribute connected|static|bgp <AS> [metric <число>] [metric-type 1|2] [tag <число>]\n"
                " default-information originate [always] [metric <число>] [metric-type 1|2] [tag <число>]\n"
                "interface <порт>\n ipv6 enable\n ipv6 ospf <процесс> area <область> [instance <0–31>]\n"
@@ -34,17 +35,19 @@ if(router()&&cli){
                 auto v=raw.toMap();
                 result<<str(v,"port")+"   "+str(v,"role")+"   Area "+str(v,"area")+"   Cost "+str(v,"actualCost")+
                         "   Instance "+str(v,"instance")+"\n  Hello "+str(v,"hello")+"   Dead "+str(v,"dead")+"   "+str(v,"address");
+                if(flag(v,"stub"))result<<"  Stub   default-cost "+str(v,"defaultCost");
                 if(!str(v,"dr").isEmpty())result<<"  DR "+str(v,"dr")+"   BDR "+str(v,"bdr");
                 if(!str(v,"note").isEmpty())result<<"  "+str(v,"note");
             }
         }else if(part=="database"){
             auto filter=words.value(4);
-            if(words.size()>5||(!filter.isEmpty()&&filter!="external"&&filter!="inter-area-router"))
-                return reject("Введите show ipv6 ospf database [external|inter-area-router].");
+            if(words.size()>5||(!filter.isEmpty()&&filter!="external"&&filter!="inter-area-router"&&filter!="inter-area-prefix"))
+                return reject("Введите show ipv6 ospf database [external|inter-area-router|inter-area-prefix].");
             int matches=0;
             for(auto& [key,lsa]:proc->database){
                 if(filter=="external"&&key.type!=v6::o6::externalType)continue;
                 if(filter=="inter-area-router"&&key.type!=v6::o6::asbrType)continue;
+                if(filter=="inter-area-prefix"&&key.type!=v6::o6::interType)continue;
                 if(++matches>256)continue;
                 auto v=databaseRow6(*proc,key,lsa,*this);
                 result<<str(v,"area")+"   "+str(v,"type")+"   "+str(v,"id")+"   "+str(v,"router")+"   0x"+
@@ -54,6 +57,10 @@ if(router()&&cli){
             result.insert(1,"LSA   "+QString::number(matches)+"   Область  Тип  ID  Источник  Seq  Возраст");
             if(matches>256)result<<"Показаны первые 256 записей.";
         }else if(part.isEmpty()){
+            for(auto [area,cost]:proc->stubs()){
+                auto name="  area "+QString::number(area);
+                result<<name+" stub"<<name+" default-cost "+QString::number(cost);
+            }
             auto current=exportsView6(*proc);
             for(auto it=current.begin();it!=current.end();++it){
                 auto row=it.value().toMap();auto asn=str(row,"asn");
@@ -82,6 +89,20 @@ if(router()&&cli){
             if(!running)return reject("Сначала запустите процесс OSPFv3.");
             if(w.size()!=2||undo)return reject("Укажите уникальный Router ID, например 1.1.1.1.");
             return apply({{"action","ospf"},{"scope","process"},{"routerId",w[1]}});
+        }
+        if(cli->mode==Mode::Ospf6&&w.value(0)=="area"){
+            if(!running)return reject("Сначала запустите процесс OSPFv3.");
+            auto area=Router::parseArea(w.value(1).toStdString());
+            if(!area)return reject("Укажите номер области, например 10 или 0.0.0.10.");
+            if(!*area)return reject("Магистральную область 0 нельзя сделать тупиковой.");
+            auto values=stubsView6(*proc);auto key=QString::number(*area);
+            if((undo&&w.size()==2)||(w.size()==3&&w[2]=="stub")){
+                if(undo)values.remove(key);else if(!values.contains(key))values[key]=1;
+            }else if(w.value(2)=="default-cost"&&w.size()==(undo?3:4)){
+                if(!values.contains(key))return reject("Сначала задайте area "+key+" stub.");
+                if(undo)values[key]=1;else values[key]=w[3];
+            }else return reject("Введите area "+key+" stub или area "+key+" default-cost <1–16777214>.");
+            return apply({{"action","ospf"},{"scope","process"},{"stubs",values}});
         }
         if(cli->mode==Mode::Ospf6&&(w.value(0)=="redistribute"||w.value(0)=="default-information")){
             if(!running)return reject("Сначала запустите процесс OSPFv3.");

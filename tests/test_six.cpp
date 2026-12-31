@@ -73,6 +73,7 @@ int main(int argc,char** argv){
     for(int round=0;round<6;++round){
         EXPECT(b.configure(ap,listen));b.advance(230*MS);
         EXPECT(str(station(),"state")=="Подключено");
+        EXPECT(num(station(),"frequency")==5975); // primary 5, now 20 MHz
         if(history().contains("Probe Request")){
             ++directed;
             bool waited=false;
@@ -92,6 +93,7 @@ int main(int argc,char** argv){
     EXPECT(directed>0&&passive>0);
     listen["channel"]=1;
     EXPECT(b.configure(ap,listen));b.advance(320*MS);
+    EXPECT(num(station(),"frequency")==5955);
     EXPECT(str(station(),"state")=="Подключено"&&!history().contains("Probe Request"));
     EXPECT(!flag(b.info(ap)["radio"].toMap(),"unsolicited"));
     auto document=b.snapshot();EXPECT(b.load(document));b.advance(SEC);

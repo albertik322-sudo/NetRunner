@@ -25,7 +25,7 @@ void Ospf6::ack(Peer key,const uint8_t* p,size_t n){
 void Ospf6::flood(Key k,const Bytes& b,Peer from){
     auto body=oneUpdate(b);
     for(auto& [i,l]:lines){
-        if(!l.active||!k.scope(l.cfg.area,i)||l.cfg.passive)continue;
+        if(!l.active||!k.scope(l.cfg.area,i)||!allows(l.cfg.area,k.type)||l.cfg.passive)continue;
         if(i==from.first&&(l.cfg.point||l.dr!=rid||from.second==l.bdr))continue;
         bool needed=false;
         for(auto& [key,neighbor]:neighbors){
@@ -101,6 +101,9 @@ void Ospf6::update(Peer source,const uint8_t* p,size_t n){
             note(i,"Неверная длина, структура или контрольная сумма LSA.");continue;
         }
         auto k=o6::key(area,i,h);
+        // Check the receiving area before the database lookup. AS-scoped
+        // keys have area 0 even when the packet arrived from a stub.
+        if(!allows(area,k.type)){++stats.badArea;continue;}
         auto wanted=peer.wanted.find(k);
         if(wanted!=peer.wanted.end()&&compare(h,wanted->second.data())<0){
             transition(source,ExStart);return;

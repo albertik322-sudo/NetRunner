@@ -5,6 +5,7 @@
 #include "Node.h"
 #include <array>
 #include <deque>
+#include <optional>
 namespace net::v6 {
 enum Mode {Off,Automatic,Manual,Managed,Local};
 enum Advertise {None,Slaac,Stateful,Stateless};
@@ -24,6 +25,12 @@ struct PrefixPool {
         return valid()&&len==length&&network.contains(a,bits)&&a.network(len)==a;
     }
 };
+struct LeaseTimers {
+    uint32_t preferred=0,t1=0,t2=0;
+    bool fits(uint32_t valid)const{
+        return t1&&t1<t2&&t2<preferred&&preferred<=valid;
+    }
+};
 struct Config {
     int mode=Off,prefix=64,advertise=None;
     Address ip,gateway,dns;
@@ -37,6 +44,13 @@ struct Config {
     int pdHint=56;                      // requested length, 0 to omit
     uint32_t pdIndex=0;                 // subnet number within that block
     bool pdGuard=false;
+    std::optional<LeaseTimers> dhcpTimers{};
+    LeaseTimers leaseTimers()const{
+        if(dhcpTimers)return *dhcpTimers;
+        // Default renewal policy for both IA_NA and IA_PD (RFC 9915 §§21.4, 21.21).
+        auto preferred=uint32_t(uint64_t(lifetime)*4/5);
+        return {preferred,preferred/2,uint32_t(uint64_t(preferred)*4/5)};
+    }
 };
 struct Unicast {
     Address ip;
@@ -211,6 +225,7 @@ class Stack {
     void relayReturn(const Header& h,const Relay& message);
     bool sendRelay(Address dst,Address src,const Bytes& data,bool client=false,int port=-1);
     void relayDrop(const std::string& reason);
+    void applyLeaseAddress(int i,const Dhcp& d);
     void clientResponse(int i,const Dhcp& d);
 public:
     std::unique_ptr<Ospf6> ospf;

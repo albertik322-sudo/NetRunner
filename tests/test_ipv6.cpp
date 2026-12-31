@@ -40,6 +40,14 @@ struct Lan {
         };
     }
     void run(Ns d=SEC){EXPECT(engine.runUntil(engine.now()+d,50000));}
+    void deliver(const v6::Dhcp& d){deliver(d.encode(true));}
+    void deliver(const v6::Bytes& msg){
+        v6::Bytes udp(8);
+        wr16(udp.data(),547);wr16(udp.data()+2,546);wr16(udp.data()+4,uint16_t(msg.size()+8));
+        udp.insert(udp.end(),msg.begin(),msg.end());
+        auto packet=v6::Header{router.ports[0].link(),left.ports[0].link(),v6::UDP,64}.packet(udp);
+        a.receive6(0,packet.data(),packet.size(),r.ports[0]->mac);
+    }
     void setup(int adv=v6::Slaac){
         v6::Config cfg;cfg.mode=v6::Automatic;
         left.configure(0,cfg);right.configure(0,cfg);
@@ -354,6 +362,169 @@ static void preferences(){
     EXPECT(best&&best->gateway==second&&port.routers.count(first)==0);
     EXPECT(port.owns(ip("2001:db8:a::200")));
 }
+static void leaseTimers(){
+    Lan m;m.setup(v6::Stateful);
+    auto cfg=m.router.ports.at(0).cfg;
+    cfg.lifetime=120;cfg.dhcpTimers=v6::LeaseTimers{120,60,105};
+    m.router.configure(0,cfg);
+    for(auto invalid:{v6::LeaseTimers{121,60,105},{120,0,105},{120,60,60},{120,90,60},{90,60,105}}){
+        auto bad=cfg;bad.dhcpTimers=invalid;
+        m.router.configure(0,bad);
+        bad.ip=bad.ip.network(64);EXPECT(!m.router.configurePool(bad));
+    }
+    int observed=0;
+    m.onDhcp=[&](const v6::Dhcp& d){
+        if(d.type==2||d.type==7){
+            ++observed;
+            EXPECT(d.valid==120&&d.preferred==120&&d.t1==60&&d.t2==105);
+        }
+    };
+    m.run(8*SEC);
+    auto& p=m.left.ports[0];auto& c=p.client;
+    EXPECT(observed==2&&p.owns(c.ip)&&c.expires>m.engine.now());
+    EXPECT(c.t1+60*SEC==c.expires&&c.t2+15*SEC==c.expires);
+    EXPECT(p.find(c.ip)&&p.find(c.ip)->preferred==c.expires);
+}
+static void renewalRules(){
+    // Both message and IA_NA statuses can occur in one Reply. Only NoBinding
+    // in the IA requests recovery. UnspecFail still carries valid RT options.
+    for(int scenario=0;scenario<3;++scenario){
+        Lan m;m.setup(v6::Stateful);m.run(8*SEC);
+        auto& p=m.left.ports[0];auto& c=p.client;
+        auto old=c.ip;auto expires=c.expires;
+        m.router.ports[0].cfg.advertise=v6::None;
+        v6::Dhcp d;
+        m.onDhcp=[&](const v6::Dhcp& msg){if(msg.type==5)d=msg;};
+        EXPECT(m.left.renew(0));m.run(20*MS);
+        EXPECT(d.type==5&&d.ip==old);if(d.type!=5)return;
+        d.type=7;
+        if(scenario==0){
+            d.ip={};d.messageStatus=1;d.solMax=701;d.infoMax=702;
+            m.deliver(d);
+            EXPECT(c.solMax==701&&c.infoMax==702&&c.operation==5);
+            d.messageStatus=3;d.ia=false;m.deliver(d);
+            EXPECT(c.operation==5&&p.owns(old)&&c.expires==expires);
+            d.ia=true;d.messageStatus=2;d.ip=old;d.addressStatus=3;
+            m.deliver(d);
+            EXPECT(c.operation==5&&p.owns(old)&&c.expires==expires);
+            d.status=3;d.addressStatus=1;
+            auto wire=d.encode(true);auto decoded=v6::Dhcp::parse(wire.data(),wire.size());
+            EXPECT(decoded&&decoded->status==3&&decoded->messageStatus==2&&decoded->addressStatus==1);
+            d.ip={};d.addressStatus=0;
+            m.deliver(d);
+            EXPECT(c.operation==3&&p.owns(old)&&c.expires==expires);
+        }else if(scenario==1){
+            // Infinite validity does not suppress finite IA timers or Release.
+            d.valid=0xffffffffu;d.preferred=120;d.t1=5;d.t2=10;
+            m.deliver(d);
+            EXPECT(!c.operation&&p.find(old)&&!p.find(old)->valid);
+            m.run(5*SEC+20*MS);EXPECT(c.operation==5);
+            m.run(5*SEC);EXPECT(c.operation==6&&p.owns(old));
+            EXPECT(m.left.renew(0,true)&&!p.owns(old));
+        }else{
+            // A new address with no zero-lifetime IAADDR for the old address
+            // leaves the latter usable until its original expiry.
+            d.ip=ip("2001:db8:1::777");d.valid=180;d.preferred=160;d.t1=90;d.t2=140;
+            m.deliver(d);m.run(3*SEC);
+            EXPECT(c.ip==d.ip&&p.owns(d.ip)&&p.owns(old));
+            EXPECT(p.find(old)&&p.find(old)->valid==expires);
+            m.run(expires-m.engine.now()+MS);
+            EXPECT(p.owns(d.ip)&&!p.owns(old));
+        }
+    }
+    // RFC 9915 §§21.4 and 21.21: the server ignores client IA timers.
+    v6::Dhcp request;request.type=5;request.ia=true;request.iaid=3;
+    request.t1=100;request.t2=8;request.pd.push_back({1,101,9,0,{}});
+    auto wire=request.encode();auto decoded=v6::Dhcp::parse(wire.data(),wire.size());
+    EXPECT(decoded&&decoded->ia&&decoded->pd.size()==1);
+    wire[0]=7;decoded=v6::Dhcp::parse(wire.data(),wire.size());
+    EXPECT(decoded&&!decoded->ia&&decoded->pd.empty());
+    request.t1=request.t2=0;request.pd.front().t1=request.pd.front().t2=0;
+    request.ip=ip("2001:db8:1::222");request.preferred=120;request.valid=90;
+    request.pd.front().prefixes.push_back({ip("2001:db8:5::"),56,120,90});
+    wire=request.encode();decoded=v6::Dhcp::parse(wire.data(),wire.size());
+    EXPECT(decoded&&decoded->ip==request.ip&&decoded->pd.size()==1&&decoded->pd[0].prefixes.size()==1);
+    wire[0]=7;decoded=v6::Dhcp::parse(wire.data(),wire.size());
+    EXPECT(decoded&&decoded->ia&&decoded->ip.empty()&&decoded->pd.size()==1&&decoded->pd[0].prefixes.empty());
+}
+static void leaseCapacity(){
+    Lan m;m.setup(v6::Stateful);m.run(8*SEC);
+    auto& p=m.left.ports[0];auto& c=p.client;
+    m.router.ports[0].cfg.advertise=v6::None;
+    auto slaac=ip("2001:db8:5::10");
+    p.addresses.push_back({slaac,64,v6::Autoconf,v6::Preferred});
+    v6::Dhcp d;
+    m.onDhcp=[&](const v6::Dhcp& msg){if(msg.type==5)d=msg;};
+    auto offer=[&](A addr){
+        EXPECT(m.left.renew(0));m.run(20*MS);
+        EXPECT(d.type==5&&d.ip==c.ip&&d.xid==c.xid);
+        d.type=7;d.ip=addr;d.valid=180;d.preferred=160;d.t1=90;d.t2=140;
+    };
+    // Omitted addresses keep their own lifetimes and fill the interface.
+    for(int n=0;n<16&&p.addresses.size()<16;++n){
+        offer(ip("2001:db8:4::"+std::to_string(n+1)));m.deliver(d);
+        EXPECT(!c.operation&&c.ip==d.ip&&p.find(d.ip));
+    }
+    m.run(2*SEC);
+    auto old=c.ip;auto expires=c.expires;
+    EXPECT(p.addresses.size()==16&&p.owns(old));
+    offer(ip("2001:db8:4::777"));m.deliver(d);
+    EXPECT(c.operation==5&&c.ip==old&&c.expires==expires&&!p.find(d.ip));
+    EXPECT(p.owns(slaac)&&p.owns(old)&&p.addresses.size()==16);
+    // A replacement in the same Reply frees exactly one slot.
+    d.withdrawn=old;m.deliver(d);m.run(2*SEC);
+    EXPECT(!c.operation&&c.ip==d.ip&&p.owns(c.ip)&&!p.find(old)&&p.addresses.size()==16);
+    auto current=c.ip;
+    offer(current);m.deliver(d);
+    EXPECT(!c.operation&&c.ip==current&&c.expires==m.engine.now()+180*SEC);
+    offer(slaac);m.deliver(d);
+    EXPECT(c.operation==5&&c.ip==current&&p.find(slaac)&&p.find(slaac)->origin==v6::Autoconf);
+    d.withdrawn=current;m.deliver(d);
+    EXPECT(c.operation==1&&c.ip.empty()&&!p.find(current)&&p.owns(slaac));
+}
+static void replaceAddress(){
+    // Both IAADDR orders occur on the wire. Construct the IA independently
+    // of the codec so a symmetric encoder/decoder mistake cannot pass.
+    for(bool oldFirst:{true,false}){
+        Lan m;m.setup(v6::Stateful);m.run(8*SEC);
+        auto& p=m.left.ports[0];auto& c=p.client;
+        auto old=c.ip,other=ip("2001:db8:3::100");auto expires=c.expires;
+        m.router.ports[0].cfg.advertise=v6::None;
+        v6::Dhcp reply;
+        m.onDhcp=[&](const v6::Dhcp& msg){if(msg.type==5)reply=msg;};
+        EXPECT(m.left.renew(0));m.run(20*MS);
+        EXPECT(reply.ia&&reply.ip==old);if(!reply.ia)return;
+        reply.type=7;reply.ia=false;
+        auto wire=[&](A prior,uint32_t before,uint32_t after){
+            auto msg=reply.encode(true);v6::Bytes ia;
+            v6::add32(ia,reply.iaid);v6::add32(ia,50);v6::add32(ia,80);
+            auto append=[&](A address,uint32_t life){
+                v6::Bytes body(address.b.begin(),address.b.end());
+                v6::add32(body,life);v6::add32(body,life);v6::option(ia,5,body);
+            };
+            if(oldFirst)append(prior,before);
+            append(other,after);
+            if(!oldFirst)append(prior,before);
+            v6::option(msg,3,ia);return msg;
+        };
+        for(auto invalid:{wire(other,0,120),wire(old,90,120),wire(old,0,0)}){
+            EXPECT(!v6::Dhcp::parse(invalid.data(),invalid.size()));
+            m.deliver(invalid);
+            EXPECT(c.operation==5&&c.ip==old&&p.owns(old)&&!p.find(other)&&c.expires==expires);
+        }
+        auto bytes=wire(old,0,120);
+        auto parsed=v6::Dhcp::parse(bytes.data(),bytes.size());
+        EXPECT(parsed&&parsed->ip==other&&parsed->valid==120&&parsed->withdrawn==old&&parsed->encode(true)==bytes);
+        if(parsed){
+            parsed->withdrawn=other;
+            EXPECT(parsed->encode(true).empty());
+        }
+        m.deliver(bytes);
+        EXPECT(!p.find(old)&&c.ip==other&&!c.operation&&c.expires==m.engine.now()+120*SEC);
+        EXPECT(p.find(other)&&p.find(other)->state==v6::Tentative&&!p.owns(other));
+        m.run(2*SEC);EXPECT(p.owns(other)&&!p.owns(old));
+    }
+}
 static void withdrawnAddress(){
     auto old=ip("2001:db8:1::100");
     for(bool rebind:{false,true}){
@@ -369,14 +540,7 @@ static void withdrawnAddress(){
         EXPECT(!reply.server.empty()&&!reply.client.empty());
         if(reply.server.empty()||reply.client.empty())return;
         reply.type=7;
-        auto deliver=[&](const v6::Dhcp& d){
-            auto msg=d.encode(true);
-            v6::Bytes udp(8);
-            wr16(udp.data(),547);wr16(udp.data()+2,546);wr16(udp.data()+4,uint16_t(msg.size()+8));
-            udp.insert(udp.end(),msg.begin(),msg.end());
-            auto packet=v6::Header{r.link(),p.link(),v6::UDP,64}.packet(udp);
-            m.a.receive6(0,packet.data(),packet.size(),m.r.ports[0]->mac);
-        };
+        auto deliver=[&](const v6::Dhcp& d){m.deliver(d);};
         // A missing IAADDR or an unrelated Reply must not revoke the current lease.
         auto wrong=reply;wrong.ip={};deliver(wrong);
         wrong=reply;wrong.ip=ip("2001:db8:1::101");deliver(wrong);
@@ -572,6 +736,10 @@ int main(){
     unicastValidation();
     trafficClass();
     enhancedDad();
+    leaseTimers();
+    renewalRules();
+    leaseCapacity();
+    replaceAddress();
     withdrawnAddress();
     loopback();
     fragmentation();extensionHeaders();pathMtu();preferences();

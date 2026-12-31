@@ -299,9 +299,22 @@ void tunnelWire(vpn::Tunnel& t,int op,const uint8_t* data=nullptr,size_t n=0,uin
     if(!tunnelKeys||!s.create(*tunnelKeys,t.cfg,eng->now())){tunnelDrop(t,"Не удалось открыть учебный сеанс WireGuard.");return;}
     // BoringTun can release multiple queued packets upon receipt of a reply.
     // Always drain with an empty input, never resubmit a datagram.
-    for(int count=0;count<=256;++count){
+    // Must track MAX_QUEUE_DEPTH in the pinned BoringTun 0.7.1. Excess
+    // packets are dropped there without an error code. Record the loss
+    // locally without displacing an older packet's ECN tag.
+    constexpr size_t wireQueueDepth=256;
+    Bytes confirmation,received;
+    for(size_t count=0;count<=wireQueueDepth;++count){
         Bytes output;
         int code=s.event(eng->now(),op,data,n,output);
+        const bool packet=code==1&&output.size()>32&&vpn::wireType(output.data(),output.size())==4;
+        if(!confirmation.empty()){
+            // The first queued transport packet confirms the new session.
+            // Keep the original confirmation if the queue produced no data.
+            // Never modify an authenticated message or reuse its counter.
+            if(!packet)tunnelTransport(t,std::move(confirmation),ecn::NotEct);
+            confirmation.clear();
+        }
         if(code<0){
             if(op==2||code==-2)s.pendingDs.clear();
             tunnelDrop(t,code==-2?"Сеанс прерван. Перезапустите туннель.":"WireGuard не принял сообщение. Проверьте номер пары, адрес соседа и ответ второго конца.");
@@ -310,18 +323,33 @@ void tunnelWire(vpn::Tunnel& t,int op,const uint8_t* data=nullptr,size_t n=0,uin
         if(op==1&&observedPort&&n&&vpn::wireType(data,n)!=3&&
            (s.ready||(data[0]==1&&code==1&&vpn::wireType(output.data(),output.size())==2)))
             s.peerPort=observedPort;
-        if(code==2){tunnelDeliver(t,output.data(),output.size(),outer);return;}
-        bool packet=code==1&&output.size()>32&&vpn::wireType(output.data(),output.size())==4;
-        auto sent=ecn::NotEct;
-        if(op==0&&n>=20){
-            if(packet)sent=ecn::get(data[1]);
-            else if(s.pendingDs.size()<256)s.pendingDs.push_back(data[1]);
-        }else if(packet)sent=ecn::get(s.nextDs());
-        if(!code)return;
-        tunnelTransport(t,std::move(output),sent);
-        if(op!=1)return;
+        // A crossed type 1 only asks us to respond. Polling BoringTun before
+        // the session is confirmed requeues the oldest packet at the tail,
+        // separating it from its ECN tag. Flush only on an accepted response
+        // (type 2) or transport packet (type 4, including keepalive).
+        const bool drain=op==1&&s.ready&&!s.pendingDs.empty()&&
+            (n?(data[0]==2||data[0]==4):packet);
+        if(code==2){
+            // Older outbound packets must precede any synchronous reply.
+            received=std::move(output);
+        }else if(drain&&n&&data[0]==2&&code==1&&output.size()==32&&
+                 vpn::wireType(output.data(),output.size())==4){
+            // BoringTun prepares an empty keepalive before it drains data.
+            // As in Linux, transmit it only if there is no data to send.
+            confirmation=std::move(output);
+        }else{
+            auto sent=ecn::NotEct;
+            if(op==0&&n>=20){
+                if(packet)sent=ecn::get(data[1]);
+                else if(s.pendingDs.size()<wireQueueDepth)s.pendingDs.push_back(data[1]);
+                else tunnelDrop(t,"Переполнена очередь ожидания сеанса WireGuard. Пакет отброшен.");
+            }else if(packet)sent=ecn::get(s.nextDs());
+            if(code)tunnelTransport(t,std::move(output),sent);
+        }
+        if(!drain||s.pendingDs.empty())break;
         data=nullptr;n=0;
     }
+    if(!received.empty())tunnelDeliver(t,received.data(),received.size(),outer);
 }
 bool tunnelInput(const Ipv4Hdr& h,const uint8_t* data,size_t n){
     if(tunnels.empty()||!eng)return false;

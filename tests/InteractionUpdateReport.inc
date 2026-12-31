@@ -70,7 +70,9 @@ if(QCoreApplication::arguments().contains("--update-report-check")||
         expect(diagnose()&&checked["failures"].toArray().isEmpty()&&checked["verified"].toObject()["target"]=="1.10.0"&&
                r->canCompare()&&fake.calls==0&&!checked.contains("diagram"),"portable supports earlier issue without inventing a failure");
         photo("verified");escape();click("laterUpdate");settle(160);
-        mock.reset();mock.installed(QCoreApplication::applicationVersion());
+        // The signed synthetic manifest is frozen at 1.10.0. Exercise the
+        // retry from a previous client regardless of the QA build version.
+        mock.reset();mock.installed("1.9.1");
     }
     if(live){
         if(QSslSocket::supportsSsl())return 7;
@@ -136,7 +138,8 @@ if(QCoreApplication::arguments().contains("--update-report-check")||
     photo("saved");click("postponedDone");settle(140);
     expect(prop("modal")=="updates"&&u->state()=="error"&&r->state()=="idle","close preserves failure");
     mock.manifest();click("applyUpdate");settle(175);
-    expect(u->state()=="available"&&fake.calls==1,"retry can work, report not sent automatically");
+    expect(u->state()=="available"&&u->version()=="1.10.0"&&fake.calls==1,
+           "retry finds 1.10.0 from 1.9.1, report not sent automatically");
     click("laterUpdate");settle(150);
     expect(prop("modal")=="settings"&&item("lastUpdateIssue")&&item("pendingUpdateIssue"),"both settings actions");
     photo("settings");

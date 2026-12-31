@@ -18,6 +18,7 @@ void ospf6(const v6::Header& h,const uint8_t* p,size_t n){
         "Сосед подтверждает полученные версии. Если ответ потеряется, отправитель повторит объявление."};
     if(type==1&&n>=20){
         info+="\nID порта "+number(rd32(p))+"    Приоритет "+number(p[4]);
+        info+=(p[7]&2)?"\nE = 1   Внешние объявления разрешены":"\nE = 0   Внешние объявления не принимаются";
         info+="\nHello "+number(rd16(p+8))+" с    Dead "+number(rd16(p+10))+" с";
         info+="\nDR "+identifier(rd32(p+12))+"    BDR "+identifier(rd32(p+16));
         QStringList heard;
@@ -73,5 +74,7 @@ void ospf6(const v6::Header& h,const uint8_t* p,size_t n){
             p+=len;n-=len;
         }
     }
-    layer("3 · OSPFv3",info,explain[type]);
+    layer("3 · OSPFv3",info,type==1&&n>=20&&!(p[7]&2)?
+          "В тупиковой области у всех соседей бит E равен нулю. Через границу приходит маршрут ::/0. Если значения E различаются, соседство не установится.":
+          explain[type]);
 }

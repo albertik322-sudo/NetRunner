@@ -10,6 +10,31 @@ Map line6(const O6::Config& c,int i){
     return {{"index",i},{"area",QString::number(c.area)},{"cost",c.cost},{"priority",c.priority},
         {"hello",c.hello},{"dead",c.dead},{"retry",c.retry},{"point",c.point},{"passive",c.passive},{"instance",c.instance}};
 }
+Map stubsView6(const O6& proc){
+    Map values;
+    for(auto [area,cost]:proc.stubs())values[QString::number(area)]=int(cost);
+    return values;
+}
+QString readStubs6(const QVariant& raw,O6::StubAreas& result){
+    if(raw.typeId()!=QMetaType::QVariantMap)return "Проверьте список тупиковых областей OSPFv3.";
+    const auto values=raw.toMap();
+    if(values.size()>8192)return "Слишком много областей OSPFv3.";
+    for(auto it=values.cbegin();it!=values.cend();++it){
+        auto area=Router::parseArea(it.key().toStdString());
+        if(!area)return "Укажите номер области, например 10 или 0.0.0.10.";
+        if(!*area)return "Магистральную область 0 нельзя сделать тупиковой.";
+        const auto text=it.value().toString();
+        bool ok=false;auto cost=text.toUInt(&ok);
+        if(!ok||!cost||cost>=v6::o6::infinity||text.size()>8||
+           std::any_of(text.begin(),text.end(),[](auto c){return c<'0'||c>'9';}))
+            return "Для default-cost укажите целое число от 1 до 16 777 214.";
+        if(!result.emplace(*area,cost).second)return "В списке дважды указана одна и та же область.";
+    }
+    return {};
+}
+QString stubConflict6(){
+    return "Из тупиковой области нельзя объявлять внешние маршруты. Отключите перераспределение и default-information или добавьте порт в обычной области.";
+}
 QString exportName6(char key){
     switch(key){
     case 'B':return "bgp";
@@ -71,6 +96,11 @@ Map databaseRow6(const O6& proc,const O6::Key& k,const O6::Advertisement& l,cons
         if(x.tagged)info+="  Tag "+QString::number(x.tag);
         if(!x.forward.empty())info+="  Через "+v6str(x.forward);
         row["description"]=info;
+    }else if(k.type==interType&&l.wire.size()>=28){
+        prefixes(l.wire.data()+24,l.wire.size()-24,1,[&](const v6::o6::Prefix& prefix){
+            row["description"]=qs(prefix.net.str())+"/"+QString::number(prefix.bits)+
+                "   Стоимость "+QString::number(rd32(l.wire.data()+20)&infinity);
+        });
     }else if(k.type==asbrType&&l.wire.size()==32)
         row["description"]="К ASBR "+ipText(Ipv4(rd32(l.wire.data()+28)))+"   Стоимость "+QString::number(rd32(l.wire.data()+24)&infinity);
     return row;
@@ -85,6 +115,9 @@ Map process6(const Device& d,bool detail){
     for(auto& [i,l]:proc->lines){
         auto cfg=line6(l.cfg,i);
         if(detail){
+            auto stub=proc->stubs().find(l.cfg.area);
+            cfg["stub"]=stub!=proc->stubs().end();
+            cfg["defaultCost"]=stub==proc->stubs().end()?1:int(stub->second);
             cfg["role"]=qs(proc->role(i));cfg["port"]=qs(d.node->ports.at(i)->name);
             cfg["dr"]=ipText(Ipv4(l.dr));cfg["bdr"]=ipText(Ipv4(l.bdr));
             cfg["id"]=i+1;cfg["next"]=until(l.hello);cfg["wait"]=until(l.wait);
@@ -93,6 +126,7 @@ Map process6(const Device& d,bool detail){
         lines<<cfg;
     }
     m["lines"]=lines;
+    if(detail||!proc->stubs().empty())m["stubs"]=stubsView6(*proc);
     if(!proc->sources().empty())m["exports"]=exportsView6(*proc);
     if(detail&&d.router()->bgpAs)m["asn"]=QString::number(d.router()->bgpAs);
     if(!detail)return m;
@@ -121,7 +155,7 @@ QString applyOspf6(Device& d,const Map& o,int i){
     if(!global&&(str(o,"scope")!="port"||i<0))return "Выберите интерфейс OSPFv3.";
     if(flag(o,"remove")){
         if(!current||!current->process)return "OSPFv3 уже выключен.";
-        if(global)current->stop();else current->disable(i);
+        if(global)current->stop();else if(!current->disable(i))return stubConflict6();
         return {};
     }
     int process=o.contains("process")?num(o,"process",-1):current&&current->process?current->process:1;
@@ -130,11 +164,18 @@ QString applyOspf6(Device& d,const Map& o,int i){
     if(!rid.v||rid.v==0xffffffffu)return "Введите уникальный Router ID, например 1.1.1.1.";
     if(global){
         O6::Policies policies;
+        O6::StubAreas areas;
+        if(o.contains("stubs")){
+            auto error=readStubs6(o.value("stubs"),areas);if(!error.isEmpty())return error;
+        }else if(current)areas=current->stubs();
         if(o.contains("exports")){
             auto error=readExports6(o.value("exports"),policies);if(!error.isEmpty())return error;
-        }
-        auto& p=d.attach6()->routing();p.start(process,rid.v);
-        if(o.contains("exports"))p.redistribute(std::move(policies));
+        }else if(current)policies=current->sources();
+        // Check the final pair before changing the router ID or neighbors.
+        if(current&&!policies.empty()&&!current->allowsRedistribution(areas))return stubConflict6();
+        auto& p=d.attach6()->routing();
+        if(!p.start(process,rid.v)||!p.setAreaPolicy(std::move(areas),std::move(policies)))
+            return "Проверьте параметры процесса OSPFv3.";
         return {};
     }
     if(!d.ipv6||!d.ipv6->enabled(i))return "Сначала включите IPv6 на этом порту. Для связи маршрутизаторов достаточно link-local.";
@@ -153,6 +194,7 @@ QString applyOspf6(Device& d,const Map& o,int i){
     if(cfg.instance<0||cfg.instance>31)return "Instance ID для IPv6 Unicast от 0 до 31.";
     if(!cfg.valid())return "Задайте интервалы от 1 до 65535 секунд. Dead должен быть больше Hello.";
     auto& p=d.ipv6->routing();
+    if(!p.sources().empty()&&!p.allowsRedistribution(p.stubs(),i,&cfg))return stubConflict6();
     if(!p.start(process,rid.v)||!p.configure(i,cfg))return "Не удалось запустить OSPFv3 на этом порту.";
     return {};
 }

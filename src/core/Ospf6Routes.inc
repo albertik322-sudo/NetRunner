@@ -18,8 +18,10 @@ void Ospf6::refresh(){
     owned.clear();areas.clear();
     for(auto& [i,l]:lines)if(l.active)areas.insert(l.cfg.area);
     border=areas.size()>1&&areas.count(0);
+    const bool normal=std::any_of(areas.begin(),areas.end(),[&](uint32_t a){return !isStub(a);});
     for(auto area:areas){
-        uint32_t routerOptions=options|(border?0x01000000u:0)|(localExternals.empty()?0:0x02000000u);
+        const auto opts=areaOptions(area);
+        uint32_t routerOptions=opts|(border?0x01000000u:0)|(isStub(area)||localExternals.empty()?0:0x02000000u);
         Bytes links;add32(links,routerOptions);
         uint32_t part=0;
         auto edge=[&](uint8_t type,unsigned metric,uint32_t local,uint32_t other,uint32_t owner){
@@ -35,7 +37,7 @@ void Ospf6::refresh(){
             auto& cfg=line.cfg;
             auto id=interfaceId(i);bool transit=false;
             if(!cfg.passive){
-                Bytes link;add32(link,(uint32_t(cfg.priority)<<24)|options);
+                Bytes link;add32(link,(uint32_t(cfg.priority)<<24)|opts);
                 link.insert(link.end(),line.address.b.begin(),line.address.b.end());
                 add32(link,uint32_t(line.local.size()));
                 for(auto& d:line.local)o6::append(link,{d.first,uint8_t(d.second)});
@@ -44,7 +46,7 @@ void Ospf6::refresh(){
                     for(auto& [k,r]:neighbors)if(k.first==i&&r.state==Full)
                         edge(1,line.cost,id,r.interfaceId,k.second);
                 }else if(line.dr==rid){
-                    Bytes net;add32(net,options);add32(net,rid);
+                    Bytes net;add32(net,opts);add32(net,rid);
                     std::map<Destination,o6::Prefix> common;
                     for(auto& d:line.local)common[d]={d.first,uint8_t(d.second)};
                     for(auto& [k,r]:neighbors)if(k.first==i&&r.state==Full){
@@ -80,7 +82,7 @@ void Ospf6::refresh(){
         originate({area,-1,routerType,part,rid},links);
         intra(area,0,stubs);
     }
-    if(!areas.empty())for(auto& [d,body]:localExternals){
+    if(normal)for(auto& [d,body]:localExternals){
         auto [it,created]=ids.try_emplace(d,0);
         if(created)it->second=++summaryId;
         originate({0,-1,externalType,it->second,rid},body);
@@ -88,7 +90,7 @@ void Ospf6::refresh(){
     auto summary=[](uint16_t t){return t==interType||t==asbrType;};
     std::vector<Key> expired;
     for(auto& [key,entry]:database){
-        bool removed=key.type==externalType?areas.empty():!areas.count(key.area);
+        bool removed=key.type==externalType?!normal:!areas.count(key.area)||!allows(key.area,key.type);
         // Never prematurely age another router's advertisements when
         // leaving an area. Other areas can still have a live copy.
         if(removed||(key.adv==rid&&!summary(key.type)&&!owned.count(key)))expired.push_back(key);
@@ -107,7 +109,7 @@ void Ospf6::spf(){
     using Hop=std::pair<int,Address>;
     using Hops=std::set<Hop>;
     struct Path {unsigned cost=infinity;Hops via;};
-    struct Choice {bool inter=false;uint32_t area=0;Path path;};
+    struct Choice {bool inter=false;uint32_t area=0;Path path;uint32_t asbrOptions=0;};
     struct Edge {Vertex next;unsigned cost;uint32_t local,remote;};
     struct Description {uint8_t kind;unsigned cost;uint32_t local,remote,peer;};
     const Vertex root{rid,0};
@@ -118,13 +120,19 @@ void Ospf6::spf(){
     };
     for(auto area:areas){
         std::map<uint32_t,std::vector<Description>> routers;
+        std::map<uint32_t,uint32_t> capabilities;
         std::map<Vertex,std::set<uint32_t>> networks;
         std::set<uint32_t> abr,asbr;
         for(auto& [key,lsa]:database)if(key.area==area){
             auto& w=lsa.wire;
-            if(key.type==routerType&&(w[23]&0x11)==0x11){
-                if(w[20]&1)abr.insert(key.adv);
-                if(w[20]&2)asbr.insert(key.adv);
+            if(key.type==routerType){
+                // RFC 5340 §4.8.1. Keys visit Router-LSAs in ascending
+                // Link State ID. Only the first fragment supplies flags
+                // and options. All fragments contribute their links.
+                const auto [cap,first]=capabilities.try_emplace(key.adv,rd32(w.data()+20));
+                if((cap->second&0x11)!=0x11)continue;
+                if(first&&(w[20]&1))abr.insert(key.adv);
+                if(first&&!isStub(area)&&(w[20]&2))asbr.insert(key.adv);
                 auto& edges=routers[key.adv];
                 for(size_t offset=24;offset<w.size();offset+=16){
                     auto p=w.data()+offset;
@@ -195,7 +203,15 @@ void Ospf6::spf(){
                 if(shorter||size!=path.via.size())queue.emplace(cost,e.next);
             }
         }
-        auto learnExit=[&](uint32_t id,uint32_t source,unsigned metric,bool inter){
+        auto learnExit=[&](uint32_t id,uint32_t source,unsigned metric,bool inter,uint32_t flags){
+            // RFC 2328 §16.2 (5-7) applies before selecting among areas
+            // in §16.4. A cheaper Type 4 cannot replace a reachable
+            // intra-area ASBR in this same area.
+            if(inter){
+                if(id==source)return; // A summary cannot point back to its own ABR.
+                auto direct=dist.find({id,0});
+                if(asbr.count(id)&&direct!=dist.end()&&direct->second.cost<infinity)return;
+            }
             auto route=dist.find({source,0});
             if(id==rid||route==dist.end()||route->second.via.empty()||route->second.cost>=infinity)return;
             unsigned cost=route->second.cost+metric;
@@ -203,13 +219,13 @@ void Ospf6::spf(){
             auto& current=exits[id];
             auto rank=std::tuple{inter||!area,cost,~area};
             auto previous=std::tuple{current.inter||!current.area,current.path.cost,~current.area};
-            if(rank<previous)current={inter,area,{cost,route->second.via}};
+            if(rank<previous)current={inter,area,{cost,route->second.via},flags&0x00ffffffu};
             else if(rank==previous)merge(current.path.via,route->second.via);
         };
-        for(auto id:asbr)learnExit(id,id,0,false);
-        if(!border||!area)for(auto& [k,l]:database)if(k.area==area&&k.type==asbrType&&k.adv!=rid&&abr.count(k.adv)){
+        for(auto id:asbr)learnExit(id,id,0,false,capabilities.at(id));
+        if(!isStub(area)&&(!border||!area))for(auto& [k,l]:database)if(k.area==area&&k.type==asbrType&&k.adv!=rid&&abr.count(k.adv)){
             auto b=l.wire.data();
-            if((b[23]&0x11)==0x11)learnExit(rd32(b+28),k.adv,rd32(b+24)&infinity,true);
+            if((b[23]&0x11)==0x11)learnExit(rd32(b+28),k.adv,rd32(b+24)&infinity,true,rd32(b+20));
         }
         for(auto& [k,l]:database)if(k.area==area&&(k.type==intraType||k.type==interType)){
             auto& w=l.wire;auto b=w.data();
@@ -232,6 +248,13 @@ void Ospf6::spf(){
             });
         }
     }
+    // RFC 2328 §12.4.3.1, RFC 5340 §4.4.3.4. A per-area Type 3 default
+    // replaces Type 5 in a stub. Regular summaries still cross the ABR.
+    // LSID 0 is reserved here; other summary IDs start at 1.
+    if(border)for(auto [area,cost]:stubAreas)if(areas.count(area)){
+        Bytes body;add32(body,cost);o6::append(body,{});
+        originate({area,-1,interType,0,rid},body);
+    }
     for(auto& [dest,choice]:best){
         auto& [network,bits]=dest;
         bool direct=false;
@@ -242,7 +265,7 @@ void Ospf6::spf(){
         // An ABR consumes summaries only from the backbone. A summary is
         // never sent into its source area or returned to the backbone.
         for(auto target:areas){
-            if(target==choice.area||(!target&&choice.inter))continue;
+            if(target==choice.area||(!target&&choice.inter)||(!bits&&isStub(target)))continue;
             auto [it,created]=ids.try_emplace(dest,0);if(created)it->second=++summaryId;
             Bytes body;add32(body,choice.path.cost);
             o6::append(body,{network,uint8_t(bits)});

@@ -56,6 +56,8 @@
     c.add({"neighbor","<IP>","activate"},"включить обмен выбранным семейством с соседом",[&r](Args& a,Cli& cl)->std::string{
         auto ip=bgp::Endpoint::parse(a[a.size()-2]);
         if(!ip||!r.bgpPeers.count(*ip))return "% Сначала настройте соседа в router bgp.\n";
+        if(a.front()!="no"&&r.bgpPeers.at(*ip).noCapabilities)
+            return "% Сначала верните обмен возможностями командой no neighbor "+ip->str()+" dont-capability-negotiate.\n";
         if(cl.mode==Mode::Bgp6){r.bgp6Activate(r.bgpPeers.at(*ip),a.front()!="no");return {};}
         if(ip->native())return "% Для VPNv4 выберите соединение по IPv4.\n";
         return r.vpnActivate(r.bgpPeers.at(*ip),a.front()!="no")?"":"% Для VPNv4 выберите соседа в своей AS.\n";
@@ -81,6 +83,12 @@
         auto& p=peer->second;
         if(addr->native()&&cl.mode!=Mode::Bgp6&&(op=="next-hop-self"||op=="prefix-list"))
             return "% Сначала выберите address-family ipv6 unicast.\n";
+        if(op=="dont-capability-negotiate"){
+            if(!off&&(addr->native()||p.vpnv4||p.ipv6||r.bgpAs>65535||p.asn>65535))
+                return "% Режим совместимости доступен для IPv4 unicast с двухбайтовыми номерами обеих AS.\n";
+            r.bgpClassic(p,!off);
+            return {};
+        }
         if(op=="next-hop-self")(cl.mode==Mode::Bgp6?p.self6:p.nextHopSelf)=!off;
         else if(op=="ebgp-multihop"||op=="ttl-security"||op=="transport"||op=="disable-connected-check"){
             if(op!="transport"&&p.asn==r.bgpAs&&!off)return "% Эта настройка нужна для eBGP.\n";
@@ -140,6 +148,7 @@
     };
     c.add({"neighbor","<IP>"},"удалить соседа с помощью no neighbor",neighbor,true,only);
     c.add({"neighbor","<IP>","remote-as","<AS>"},"номер автономной системы соседа",neighbor,true,only);
+    c.add({"neighbor","<IP>","dont-capability-negotiate"},"отправлять OPEN без расширений для старого соседа IPv4",neighbor,true,only);
     c.add({"neighbor","<IP>","ebgp-multihop"},"разрешить удалённого соседа с TTL 255, через no вернуть обычную проверку",neighbor,true,only);
     c.add({"neighbor","<IP>","ebgp-multihop","<TTL>"},"разрешить eBGP через несколько сетей, TTL 1–255",neighbor,true,only);
     c.add({"neighbor","<IP>","ttl-security","hops","<число>"},"GTSM, отправлять с TTL 255 и проверять удалённость",neighbor,true,only);
@@ -193,6 +202,7 @@
             auto& s=p.session;
             o<<addr.str()<<"  "<<(p.asn==r.bgpAs?"iBGP":"eBGP")<<" AS "<<p.asn<<"  "<<bgp::stageName(s.state)<<"\n"
              <<"  Router ID "<<s.remoteId.str()<<"  Hold "<<s.hold<<"  AS4 "<<(s.as4?"да":"нет")<<"\n";
+            if(p.noCapabilities)o<<"  Режим совместимости, OPEN без расширений\n";
             o<<"  UPDATE "<<s.updateCount<<"  MRAI "<<p.interval<<" с  Отложено "<<s.deferred<<"\n";
             o<<"  TCP "<<(p.passive?"пассивный":s.connection?(s.initiated?"исходящий":"входящий"):"ожидание")
              <<(addr.native()?"  IPv6 · Hop Limit ":"  TTL ")<<int(p.ttl(p.asn==r.bgpAs))<<"  Встречных открытий "<<p.collisions<<"\n";

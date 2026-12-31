@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(nettracer VERSION 1.9.1 LANGUAGES CXX)
+project(nettracer VERSION 2.0.0 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -232,7 +232,15 @@ if(NETTRACER_GUI)
         set_source_files_properties("${file}" PROPERTIES QT_RESOURCE_ALIAS "${name}")
     endforeach()
     set_source_files_properties(src/ui/qml/Theme.qml PROPERTIES QT_QML_SINGLETON_TYPE TRUE)
-    qt_add_qml_module(nettracer URI NetTracer VERSION 1.0 NO_CACHEGEN QML_FILES ${views})
+    # Windows QA runs against the installed shared Qt, with no deployment.
+    # Scanning the repository root also walks every previous build under
+    # .work. Keep Qt's import scan for packaged and statically linked apps.
+    get_target_property(nt_qt_core_type Qt6::Core TYPE)
+    set(nt_qml_test_options)
+    if(WIN32 AND BUILD_TESTING AND nt_qt_core_type STREQUAL "SHARED_LIBRARY")
+        set(nt_qml_test_options NO_IMPORT_SCAN)
+    endif()
+    qt_add_qml_module(nettracer URI NetTracer VERSION 1.0 NO_CACHEGEN ${nt_qml_test_options} QML_FILES ${views})
     file(GLOB_RECURSE art CONFIGURE_DEPENDS RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}" src/ui/assets/*)
     qt_add_resources(nettracer icon PREFIX "/app" BASE "packaging" FILES packaging/NetTracer.ico packaging/nettracer.png)
     if(UNIX AND NOT APPLE)

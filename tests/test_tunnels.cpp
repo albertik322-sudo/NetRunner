@@ -57,6 +57,7 @@ static void tunnels(vpn::Kind kind){
     }
     Route temp;EXPECT(!m.lookup(a.ip,temp)&&!m.lookup(b.ip,temp));
     int plain=0,request=0,response=0,transport=0,awg=0,gre=0,brokenUdp=0,tooLong=0;
+    int emptyConfirmations=0;
     lab.cables[1]->observe=[&](const FrameSight& s){
         auto& f=*s.frame;auto h=Ipv4Hdr::parse(f.data()+14,f.size()-14);if(!h)return;
         if(h->src==a.ip||h->src==b.ip||h->dst==a.ip||h->dst==b.ip)++plain;
@@ -77,6 +78,7 @@ static void tunnels(vpn::Kind kind){
         p+=8;n-=8;
         if(auto off=vpn::modelOffset(p,n)){++awg;p+=off;n-=off;}
         int type=vpn::wireType(p,n);request+=type==1;response+=type==2;transport+=type==4;
+        if(type==4&&n==32)++emptyConfirmations;
     };
     EXPECT(lab.reaches(a,b.ip));EXPECT(lab.reaches(b,a.ip));
     auto& left=l.tunnels.at(1).state;auto& right=r.tunnels.at(2).state;
@@ -87,7 +89,10 @@ static void tunnels(vpn::Kind kind){
         EXPECT(left.sa.inbound()==2&&left.sa.outbound()==2&&right.sa.inbound()==2);
     }else if(kind==vpn::Kind::Gre)EXPECT(gre==4&&!request);
     else{
-        EXPECT(request==1&&response==1&&transport>=5);EXPECT(!gre&&!brokenUdp);
+        // The queued request itself confirms the key. An extra empty packet
+        // would consume link capacity and delay data on a slow underlay.
+        EXPECT(request==1&&response==1&&transport==4&&emptyConfirmations==0);
+        EXPECT(!gre&&!brokenUdp);
         EXPECT((kind==vpn::Kind::AwgModel)==bool(awg));
         EXPECT(left.publicTag==right.remoteTag&&left.remoteTag==right.publicTag);
     }
@@ -113,7 +118,17 @@ static void tunnels(vpn::Kind kind){
         auto wrong=d;wrong.pair=341;EXPECT(r.setTunnel(wrong).empty());
         EXPECT(!lab.reaches(a,b.ip));EXPECT(r.tunnels.at(2).state.drops>0);
         if(ipsec)EXPECT(r.tunnels.at(2).state.issue.find("IKE_AUTH")!=std::string::npos);
-        EXPECT(r.setTunnel(d).empty());EXPECT(l.setTunnel(c).empty());EXPECT(lab.reaches(a,b.ip));
+        EXPECT(r.setTunnel(d).empty());EXPECT(l.setTunnel(c).empty());
+        if(!ipsec){
+            // Initiation without traffic still requires one empty confirmation.
+            const int emptyBefore=emptyConfirmations;
+            const int framesBefore=transport;
+            l.tunnelWire(l.tunnels.at(1),3);
+            advance();
+            EXPECT(emptyConfirmations==emptyBefore+1&&transport==framesBefore+1);
+            EXPECT(r.tunnels.at(2).state.ready&&r.tunnels.at(2).state.ipReceived==0);
+        }
+        EXPECT(lab.reaches(a,b.ip));
     }
     auto other=d;other.remote={ip("10.0.9.0"),24};EXPECT(r.setTunnel(other).empty());
     if(kind!=vpn::Kind::Gre)EXPECT(l.setTunnel(c).empty());
@@ -170,7 +185,13 @@ static void throughNat(vpn::Kind kind) {
         auto port=rd16(p+(fromProvider?2:0)),outside=rd16(p+(fromProvider?0:2));
         EXPECT(outside>=1024);
         p+=8;n-=8;
-        if(!ipsec){EXPECT(port==51820);if(vpn::wireType(p,n))++wire;mapped=outside;return;}
+        if(!ipsec){
+            const auto type=vpn::wireType(p,n);
+            EXPECT(port==51820&&type!=0);
+            if(type==4&&n==32)++keep;
+            if(type==4&&n>32)++wire;
+            init+=type==1;auth+=type==2;mapped=outside;return;
+        }
         if(port==500){EXPECT(n>28&&p[18]==34);++init;return;}
         EXPECT(port==4500);mapped=outside;
         if(n==1){EXPECT(p[0]==0xff&&fromProvider);++keep;return;}
@@ -189,14 +210,14 @@ static void throughNat(vpn::Kind kind) {
         EXPECT(left.sa.inbound()==2&&right.sa.inbound()==2);
         Cli status;setupRouterCli(status,r);status.execute("en");
         EXPECT(status.execute("show crypto ikev2 sa").find("NAT-T")!=std::string::npos);
-    }else EXPECT(wire>=7&&!esp);
+    }else EXPECT(init==1&&auth==1&&wire==4&&!keep&&!esp);
     auto advance=[&](int seconds){auto until=lab.e.now()+seconds*SEC;lab.e.runUntil(until,100000);EXPECT(lab.e.now()==until);};
     auto first=mapped;
     advance(68);
     if(ipsec){
         EXPECT(keep==3&&left.natSent==3&&right.natReceived==3&&right.natSent==0);
         EXPECT(left.sa.inbound()==2&&right.sa.inbound()==2);
-    }
+    }else EXPECT(keep>0&&wire==4);
     EXPECT(lab.reaches(b,a.ip));EXPECT(first==mapped);
     m.nat.table.clear(); // provider expired the bindings, configuration stays in place
     EXPECT(lab.reaches(a,b.ip));
@@ -283,8 +304,29 @@ static void mtuScenario(vpn::Kind kind){
     EXPECT(r.tunnels.at(2).state.innerFragments==reverse+2);
     EXPECT(!broken&&frames>8);
 }
-static void marking(vpn::Kind kind,bool nat,int outer=-1){
-    Lab lab;Host a,b;Router l,m,r;
+enum class StartTraffic {OneWay,FullQueue,BothWays,DataFirst,KeepaliveFirst};
+// Drop exactly one response on the way into the left peer. The opposite
+// direction stays live, so a transport frame can confirm the session first.
+struct CrossingPeer : Router {
+    bool loseReply=false;
+    int replies=0,firstTransport=0;
+    void onFrame(Port& port,const Frame& f) override{
+        if(loseReply&&f.size()>=74&&rd16(f.data()+12)==ETH_IPV4){
+            auto p=f.data()+14;
+            auto h=Ipv4Hdr::parse(p,f.size()-14);
+            if(h&&h->proto==17&&rd16(p+22)==51820&&h->totalLen>=60&&h->totalLen<=f.size()-14){
+                auto type=vpn::wireType(p+28,h->totalLen-28);
+                if(type==2&&++replies==1)return;
+                if(type==4&&!firstTransport)firstTransport=h->totalLen-28;
+            }
+        }
+        Router::onFrame(port,f);
+    }
+};
+static void marking(vpn::Kind kind,bool nat,int outer=-1,StartTraffic start=StartTraffic::OneWay){
+    Lab lab;Host a,b;CrossingPeer l;Router m,r;
+    const bool keepalive=start==StartTraffic::KeepaliveFirst;
+    l.loseReply=start==StartTraffic::DataFirst||keepalive;
     l.tunnelKeys=r.tunnelKeys=std::make_shared<vpn::Keyring>();
     lab.pc(a,"10.0.0.5","10.0.0.1");lab.pc(b,"10.0.3.5","10.0.3.1");
     lab.router(l,"10.0.0.1","192.0.2.1");lab.router(m,"192.0.2.2","198.51.100.1");lab.router(r,"198.51.100.2","10.0.3.1");
@@ -302,9 +344,16 @@ static void marking(vpn::Kind kind,bool nat,int outer=-1){
     if(kind==vpn::Kind::Ipsec)c.listen=c.port=500;
     auto d=c.mirror(2);EXPECT(l.setTunnel(c).empty());EXPECT(r.setTunnel(d).empty());
     auto& t=l.tunnels.at(1);auto& u=r.tunnels.at(2);
+    if(start!=StartTraffic::OneWay){
+        // Keep downstream ARP and Ethernet buffer limits out of this test.
+        for(auto& cable:lab.cables)cable->profile.queueLimit=512;
+        EXPECT(lab.reaches(b,r.ifaces[1].ip));
+        if(start!=StartTraffic::FullQueue)EXPECT(lab.reaches(a,l.ifaces[0].ip));
+    }
     // Data before the first handshake. A service packet must never borrow
     // the mark of a queued datagram. Vary all six DSCP bits independently.
     std::vector<uint8_t> in,out;
+    int dataPackets=0,emptyPackets=0;
     lab.cables[2]->observe=[&](const FrameSight& s){
         auto ip=s.frame->data()+14;
         if(!s.dir&&rd16(ip-2)==ETH_IPV4){
@@ -312,6 +361,10 @@ static void marking(vpn::Kind kind,bool nat,int outer=-1){
             EXPECT(h.has_value());if(!h)return;
             bool body=h->proto==47||h->proto==50||
                 (kind==vpn::Kind::Ipsec&&h->proto==17&&rd16(ip+22)==4500&&h->totalLen>=36&&rd32(ip+28));
+            if(kind==vpn::Kind::WireGuard&&h->proto==17&&h->totalLen>=60&&
+               vpn::wireType(ip+28,h->totalLen-28)==4){
+                if(h->totalLen==60)++emptyPackets;else ++dataPackets;
+            }
             if(!body)EXPECT(!(h->tos>>2));
             if(c.diffserv()?body:h->tos!=0)out.push_back(h->tos);
         }
@@ -325,14 +378,68 @@ static void marking(vpn::Kind kind,bool nat,int outer=-1){
         }
     };
     EXPECT(b.udp.bind(3137,b.ip));
-    auto make=[&](int i){
-        auto pl=Router::udpPacket(a.ip,b.ip,25314,3137,{uint8_t(i),12,33});
+    auto make=[&](int i,bool reverse=false){
+        auto src=reverse?b.ip:a.ip,dst=reverse?a.ip:b.ip;
+        auto pl=Router::udpPacket(src,dst,25314,3137,{uint8_t(i),12,33});
         Router::Bytes all(20);all.insert(all.end(),pl.begin(),pl.end());
-        Ipv4Hdr h;h.src=a.ip;h.dst=b.ip;h.proto=17;h.tos=uint8_t((46-i*9)*4+i);h.id=uint16_t(i+1);
+        Ipv4Hdr h;h.src=src;h.dst=dst;h.proto=17;h.tos=uint8_t((46-i*9)*4+i);h.id=uint16_t(i+1);
         h.totalLen=uint16_t(all.size());h.write(all.data());return all;
     };
+    if(start==StartTraffic::BothWays||l.loseReply){
+        // Both peers initiate before either can receive the first datagram.
+        // An early drain can rotate packets but leave ECN tags in place.
+        EXPECT(a.udp.bind(3137,a.ip));
+        std::vector<uint8_t> reverse,expected;
+        lab.cables[0]->observe=[&](const FrameSight& s){
+            auto ip=s.frame->data()+14;
+            if(!s.dir||rd16(ip-2)!=ETH_IPV4)return;
+            auto h=Ipv4Hdr::parse(ip,s.frame->size()-14);
+            EXPECT(h&&h->src==b.ip&&h->dst==a.ip);
+            if(h)reverse.push_back(h->tos);
+        };
+        for(int i:{0,1,2,3}){
+            auto packet=make(i);expected.push_back(packet[1]);
+            l.tunnelSend(t,std::move(packet));
+            if(!keepalive)r.tunnelSend(u,make(i,true));
+        }
+        if(keepalive)r.tunnelWire(u,3);
+        EXPECT(lab.e.runUntil(lab.e.now()+SEC,100000));
+        if(l.loseReply)EXPECT(l.replies==1&&(keepalive?l.firstTransport==32:l.firstTransport>32));
+        EXPECT(in==expected&&(keepalive?reverse.empty():reverse==expected));
+        EXPECT(out==std::vector<uint8_t>({1,2,3})&&dataPackets==4&&emptyPackets==0);
+        EXPECT(t.state.ipReceived==unsigned(keepalive?0:4)&&t.state.ecnOuter==3);
+        EXPECT(u.state.ipReceived==4&&u.state.ecnOuter==unsigned(keepalive?0:3));
+        for(auto* s:{&t.state,&u.state}){
+            EXPECT(s->pendingDs.empty()&&!s->drops);
+            EXPECT(!s->ecnRejected&&!s->ecnRelayed);
+        }
+        return;
+    }
+    if(start==StartTraffic::FullQueue){
+        // At the BoringTun queue limit, an additional datagram is discarded.
+        // Neither the confirmation nor the dropped packet consumes an ECN tag.
+        std::vector<uint8_t> expected,marks;
+        for(int i=0;i<256;++i){
+            auto packet=make(i%4);
+            expected.push_back(packet[1]);
+            if(packet[1]&3)marks.push_back(packet[1]&3);
+            l.tunnelSend(t,std::move(packet));
+        }
+        EXPECT(t.state.pendingDs.size()==256&&!t.state.drops);
+        l.tunnelSend(t,make(3));
+        EXPECT(t.state.drops==1&&t.state.pendingDs.size()==256);
+        EXPECT(lab.e.runUntil(lab.e.now()+SEC,100000));
+        EXPECT(t.state.pendingDs.empty()&&dataPackets==256&&emptyPackets==0);
+        EXPECT(out==marks&&in==expected&&u.state.ipReceived==256);
+        l.tunnelSend(t,make(1));
+        EXPECT(lab.e.runUntil(lab.e.now()+SEC,100000));
+        EXPECT(t.state.drops==1&&dataPackets==257&&u.state.ipReceived==257&&!out.empty()&&out.back()==1);
+        return;
+    }
     for(int i:{2,0,1,3})l.tunnelSend(t,make(i));
+    if(kind==vpn::Kind::WireGuard)EXPECT(t.state.pendingDs.size()==4);
     EXPECT(lab.e.runUntil(lab.e.now()+SEC,100000));
+    if(kind==vpn::Kind::WireGuard)EXPECT(dataPackets==4&&emptyPackets==0);
     EXPECT(t.state.ecnOuter==3&&t.state.pendingDs.empty()&&u.state.ipReceived==4);
     if(!c.diffserv())EXPECT(out==std::vector<uint8_t>({2,1,3}));
     else if(outer==-1)EXPECT(out==std::vector<uint8_t>({114,184,149,79}));
@@ -373,6 +480,10 @@ int main(){
     greLiveness();greProtection();greCli();greTrafficClass();greV6(false);greV6(true);
     table();marking(vpn::Kind::Gre,false);marking(vpn::Kind::Gre,false,0);marking(vpn::Kind::Gre,false,46);
     if(vpn::wireAvailable){
+        marking(vpn::Kind::WireGuard,false,-1,StartTraffic::FullQueue);
+        marking(vpn::Kind::WireGuard,false,-1,StartTraffic::BothWays);
+        marking(vpn::Kind::WireGuard,false,-1,StartTraffic::DataFirst);
+        marking(vpn::Kind::WireGuard,false,-1,StartTraffic::KeepaliveFirst);
         marking(vpn::Kind::Ipsec,true,0);marking(vpn::Kind::Ipsec,false,34);
         for(auto kind:{vpn::Kind::WireGuard,vpn::Kind::AwgModel,vpn::Kind::Ipsec})marking(kind,false);
         for(auto kind:{vpn::Kind::WireGuard,vpn::Kind::Ipsec})marking(kind,true);

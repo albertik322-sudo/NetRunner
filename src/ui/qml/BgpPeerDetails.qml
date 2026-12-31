@@ -15,6 +15,7 @@ Column {
             "\nСообщения   ↓ "+details.peer.in+"    ↑ "+details.peer.out+
             "\nПрефиксы   "+(details.peer.received+(details.peer.vpnReceived||0)+(details.peer.received6||0))+" из "+details.peer.maximum+
             (details.peer.filtered?"   ·   Фильтр "+details.peer.filtered:"")+
+            "\nНомера AS   "+(details.peer.as4?"4 байта":"2 байта · режим совместимости")+
             "\nRoute Refresh   "+(details.peer.refresh?"↓ "+details.peer.answered+"    ↑ "+details.peer.asked:"не поддерживается")}
     Para {
         small:true;visible:details.online&&!!details.peer.ipv6&&(!details.peer.family6||!!details.peer.missing6)

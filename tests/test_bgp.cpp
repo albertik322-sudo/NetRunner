@@ -25,7 +25,7 @@ struct Lab {
         return a.pings.at(id).received==1;
     }
 };
-static void session(bool internal){
+static void session(bool internal,bool classic=false){
     Lab lab;Host a,b;Router l,m,r;
     lab.pc(a,"10.0.0.5","10.0.0.1");lab.pc(b,"10.0.3.5","10.0.3.1");
     lab.router(l,"10.0.0.1","10.0.1.1");lab.router(m,"10.0.1.2","10.0.2.1");lab.router(r,"10.0.2.2","10.0.3.1");
@@ -35,6 +35,12 @@ static void session(bool internal){
     l.bgpNetworks.insert(keyA);r.bgpNetworks.insert(keyB);
     l.bgpSetPeer(m.ifaces[0].ip,m.bgpAs);m.bgpSetPeer(l.ifaces[1].ip,l.bgpAs);
     m.bgpSetPeer(r.ifaces[0].ip,r.bgpAs);r.bgpSetPeer(m.ifaces[1].ip,m.bgpAs);
+    Cli cli;
+    if(classic){
+        setupRouterCli(cli,m);cli.execute("enable");cli.execute("conf t");cli.execute("router bgp 65002");
+        EXPECT(cli.execute("neighbor 10.0.2.2 dont-capability-negotiate").empty());
+        cli.execute("end");
+    }
     auto advance=[&](int seconds=1){auto end=lab.e.now()+seconds*SEC;lab.e.runUntil(end,100000);EXPECT(lab.e.now()==end);};
     for(auto p:{&l,&r,&m}){p->bgpHold=9;p->bgpKeep=3;}
     advance(2);
@@ -42,7 +48,9 @@ static void session(bool internal){
         EXPECT(p->bgpTcp.segsOut>=5);
         for(auto& [addr,peer]:p->bgpPeers){
             EXPECT(peer.session.state==bgp::Established);
-            EXPECT(peer.session.as4);
+            const bool narrow=classic&&(p==&r||(p==&m&&addr.ip==r.ifaces[0].ip));
+            EXPECT(peer.session.as4==!narrow);
+            if(narrow)EXPECT(!peer.session.refresh&&!peer.session.ipv6&&!peer.session.vpnv4);
             EXPECT(peer.session.hold==9);
         }
     }
@@ -53,6 +61,10 @@ static void session(bool internal){
         advance(2);
     }
     EXPECT(l.bgpTable.size()==2&&r.bgpTable.size()==2);
+    if(classic){
+        EXPECT(r.bgpTable.count(keyA)&&r.bgpTable.at(keyA).path.as==std::vector<uint32_t>({m.bgpAs,l.bgpAs}));
+        EXPECT(!m.bgpRefresh(r.ifaces[0].ip,true));
+    }
     if(l.bgpTable.count(keyB)){
         auto& learned=l.bgpTable.at(keyB);
         EXPECT(learned.path.as.size()==(internal?1u:2u));
@@ -310,6 +322,7 @@ static void updates(){
     a.bgpNetworks.clear();run(2);
     EXPECT(remote.received.empty()&&session.updateCount==7&&session.sent.empty());
 }
+#include "BgpExport.inc"
 static void sharedNext(){
     Lab l;Router a,b,c;Host x;SwitchL2 sw;sw.eng=&l.e;sw.stpEnabled=false;
     l.pc(x,"10.0.1.3");l.router(a,"10.0.0.1","10.0.1.1");l.router(b,"10.0.0.2","10.0.2.1");l.router(c,"10.0.0.3","10.0.3.1");
@@ -324,6 +337,7 @@ static void sharedNext(){
     EXPECT(c.lookup(x.ip,out)&&out.nextHop==a.ifaces[0].ip);
     b.bgpPeers.at(c.ifaces[0].ip).nextHopSelf=true;
     EXPECT(l.e.runUntil(7*SEC,100000));EXPECT(c.lookup(x.ip,out)&&out.nextHop==b.ifaces[0].ip);
+    nextHopLoop(l,a,b,c,k);
     auto& peer=c.bgpPeers.at(b.ifaces[0].ip);
     bgp::Path path;path.as={b.bgpAs};path.next=ip("10.0.3.17");
     auto data=bgp::announce(k,path,false);
@@ -690,7 +704,9 @@ static void sessionClock(Ns phase,bool idle=false){
     run(expires+12*SEC);
     EXPECT(a.bgpPeers.at(right).session.state==bgp::Established&&a.bgpTable.count(key));
 }
+#include "BgpAs4.inc"
 int main(){
+    compatibilityPaths();compatibilityCli();session(false,true);
     sessionClock(239*MS);sessionClock(757*MS);sessionClock(539*MS,true);
     equalProviders(false);equalProviders(true);equalProviders(true,true);
     stableEcmp(false);stableEcmp(true);

@@ -27,7 +27,7 @@ void Ospf6::send(int i,int type,const Bytes& body,Address dst){
 }
 void Ospf6::hello(int i){
     auto& line=lines.at(i);auto& cfg=line.cfg;
-    Bytes b;add32(b,interfaceId(i));add32(b,(uint32_t(cfg.priority)<<24)|options);
+    Bytes b;add32(b,interfaceId(i));add32(b,(uint32_t(cfg.priority)<<24)|areaOptions(cfg.area));
     add16(b,uint16_t(cfg.hello));add16(b,uint16_t(cfg.dead));add32(b,line.dr);add32(b,line.bdr);
     for(auto& [key,peer]:neighbors)if(key.first==i)add32(b,key.second);
     send(i,1,b);line.hello=ip.now()+cfg.hello*SEC;wake(line.hello);
@@ -54,7 +54,12 @@ void Ospf6::receive(int i,const Header& h,const uint8_t* p,size_t n){
     Peer key{i,id};
     ip.node.decision=std::string("OSPFv3 · ")+messageName(type)+" от "+Ipv4(id).str()+".";
     if(type==1){
-        if(n<20||(n%4)||!(p[7]&2)){++stats.bad;return;}
+        if(n<20||(n%4)){++stats.bad;return;}
+        // The E/N bits distinguish normal, stub and NSSA Hellos. NSSA
+        // is not supported and must never be treated as ordinary stub.
+        if((p[7]&0x0a)!=(areaOptions(l.cfg.area)&0x0a)){
+            ++stats.badArea;note(i,"Согласуйте тип области OSPFv3 (stub) на обоих концах линии.");return;
+        }
         if(rd16(p+8)!=l.cfg.hello||rd16(p+10)!=l.cfg.dead){
             ++stats.badTime;note(i,"Согласуйте интервалы Hello и Dead на обоих концах линии.");return;
         }

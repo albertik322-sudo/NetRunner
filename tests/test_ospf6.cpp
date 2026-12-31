@@ -493,8 +493,11 @@ static void jumboHello(){
     EXPECT(l.ip6[1]->reassembled==4&&l.proc(1).neighbors.at({0,1}).state==O::TwoWay);
 }
 #include "External6.inc"
+#include "Ospf6Stub.inc"
 int main(){
+    stubBackbone();stubRedundancy();stubFloodScope();stubRoleChanges();
     extensionCodec();externalBackbone();externalChoices();externalForwarding();
+    externalUnnumberedLan();externalIntraBeforeSummary();externalRouterFragments();
     codec();minArrival();sequenceRollover(false);sequenceRollover(true);
     jumboHello();ring();triangle();unnumbered();parallel();backbone();lan();faults();
     std::cout<<checks<<" OSPFv3 checks, "<<failures<<" failures\n";return failures?1:0;

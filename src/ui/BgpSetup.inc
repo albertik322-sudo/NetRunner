@@ -49,6 +49,7 @@ Map bgpState(Router& r,int family=0,int page=0){
                    {"updates",qulonglong(s.updateCount)},{"maximum",p.maxPrefixes},{"limitReached",p.limitReached},{"capabilityBlocked",p.capabilityBlocked},
                    {"tag",p.tag?qs(bgp::communityText(*p.tag)):QString{}},{"inList",qs(p.inbound)},{"outList",qs(p.outbound)},
                    {"filtered",blocked},{"rejected",qulonglong(s.rejected)},{"lastReject",qs(s.lastReject)},
+                   {"classic",p.noCapabilities},{"as4",s.as4},
                    {"refresh",s.refresh},{"asked",qulonglong(s.refreshOut)},{"answered",qulonglong(s.refreshIn)},
                    {"uptime",s.state==bgp::Established?(now-s.since)/SEC:0},
                    {"holdLeft",s.state==bgp::Established&&s.hold?qMax(0,int(s.hold)-int((now-s.lastRead)/SEC)):0},
@@ -109,6 +110,8 @@ QString configureBgp(Router& r,const Map& v){
         if(!str(v,"id").isEmpty()&&!id.v)return "Укажите Router ID в виде четырёх чисел через точку. Например, 192.0.2.1. У каждого узла своей AS должен быть свой номер.";
         if(!bgp::validTimers(keep,hold))return "Укажите Keepalive от 1 с и Hold от 3 до 65535 с, больше Keepalive. Два нуля отключают оба таймера.";
         for(auto& [addr,p]:r.bgpPeers){
+            if(p.noCapabilities&&asn>65535)return "В настройках соседа "+ipText(addr)+" откройте «Подключение к соседу» и снимите «BGP без расширений».";
+            if(p.vpnv4&&asn!=p.asn)return "В этой модели для VPNv4 нужны соседи одной AS. Сначала отключите VPNv4 у соседа "+ipText(addr)+".";
             if(p.client&&asn!=p.asn)return "Сначала уберите роль клиента отражателя для "+ipText(addr)+".";
             if((p.multihop||p.gtsm||p.skipConnected)&&asn==p.asn)return "Сначала уберите настройки переходов eBGP для "+ipText(addr)+".";
         }
@@ -188,6 +191,9 @@ QString configureBgp(Router& r,const Map& v){
         }
         bool client=v.contains("client")?flag(v,"client"):old&&old->client;
         bool vpn=v.contains("vpnv4")?flag(v,"vpnv4"):old&&old->vpnv4;
+        bool classic=v.contains("classic")?flag(v,"classic"):old&&old->asn==asn&&old->noCapabilities;
+        if(classic&&(ip6||vpn||r.bgpAs>65535||asn>65535))
+            return "BGP без расширений доступен только для IPv4 с двухбайтовыми номерами обеих AS. Снимите отметку в разделе «Подключение к соседу».";
         if(addr.native()&&(vpn||!in.empty()||!out.empty()||flag(v,"self")))
             return "Для этого сеанса доступны маршруты и фильтры IPv6. Для IPv4 и VPNv4 укажите IPv4 соседа.";
         if(vpn&&r.bgpAs!=asn)return "Для VPNv4 выберите соседа в своей AS.";
@@ -210,6 +216,7 @@ QString configureBgp(Router& r,const Map& v){
         if(hops&&gtsm)return "Выберите один режим. TTL Security и eBGP Multihop несовместимы.";
         if((hops||gtsm||skip)&&r.bgpAs==asn)return "Число переходов задаётся для внешнего соседа eBGP.";
         r.bgpSetPeer(addr,asn);auto& p=r.bgpPeers[addr];p.interval=unsigned(interval);
+        r.bgpClassic(p,classic);
         r.bgpTransport(p,unsigned(hops),unsigned(gtsm),skip,passive,from);
         r.vpnActivate(p,vpn);
         p.self6=self6;p.inbound6=in6;p.outbound6=out6;

@@ -39,6 +39,24 @@ int main(int argc,char** argv){
         }
     }
     EXPECT(sawNonce);
+    bool sawOffer=false,sawRequest=false;
+    for(auto raw:b.events("DHCPv6",0)){
+        for(auto layer:b.details(raw.toMap()["serial"].toULongLong())["layers"].toList()){
+            const auto part=layer.toMap();
+            if(!str(part,"name").contains("DHCPv6"))continue;
+            auto fields=str(part,"fields");
+            EXPECT(fields.contains("IA_NA")&&!fields.contains("IA_PD"));
+            EXPECT(!fields.contains("Статус")&&!fields.contains("отозван"));
+            if(fields.contains("Advertise")||fields.contains("Reply")){
+                sawOffer=true;
+                EXPECT(fields.contains("T1 ")&&fields.contains("T2 ")&&fields.contains("Адрес действует"));
+            }else if(fields.contains("Request")){
+                sawRequest=true;
+                EXPECT(!fields.contains("Адрес действует")&&!fields.contains("T1 "));
+            }
+        }
+    }
+    EXPECT(sawOffer&&sawRequest);
     b.execute(1,"ping -6 "+addr(2));b.advance(SEC);EXPECT(flag(status(1),"ok"));
     b.execute(1,"ping -6 -Q 0xB8 "+addr(2));b.advance(SEC);
     EXPECT(flag(status(1),"ok")&&num(status(1),"traffic",-1)==184);
@@ -433,6 +451,58 @@ int main(int argc,char** argv){
         ls<<QString(line);set["entries"]=ls;sets=List{set};v6["filters"]=sets;rt["ipv6"]=v6;ds[2]=rt;invalid["devices"]=ds;
         EXPECT(!b.load(invalid));EXPECT(b.snapshot()==relayState);
     }
+    // Area 10 has R3 (branch) and R4 (border). R4's other links stay
+    // normal, so the synthetic ::/0 must not appear in areas 0 and 20.
+    EXPECT(b.openPreset("31-ospf6"));
+    auto branchState=b.snapshot();b.advance(15*SEC);
+    auto areas=[&](int id){return process(id)["stubs"].toMap();};
+    auto areaConfig=[&](int id,const Map& stubs){
+        return apply(id,{{"action","ospf"},{"scope","process"},{"stubs",stubs}});
+    };
+    auto branchCost=[&](int id){
+        for(auto raw:table(id)){
+            auto route=raw.toMap();
+            if(str(route,"origin")=="I"&&num(route,"prefix")==0)return num(route,"metric");
+        }
+        return -1;
+    };
+    for(Map malformed:{Map{{"0",1}},Map{{"10",0}},Map{{"10",16777215}},Map{{"4294967296",10}},Map{{"10","?"}}}){
+        EXPECT(!areaConfig(4,malformed));EXPECT(b.snapshot()==branchState);
+    }
+    EXPECT(areaConfig(4,{{"10",17}}));
+    b.advance(12*SEC);
+    EXPECT(num(process(3),"full")==0&&branchCost(3)<0);
+    b.execute(3,"enable\nconf t\nipv6 router ospf 1\narea 10 stub\nend");
+    auto stubState=b.snapshot();
+    EXPECT(num(areas(4),"10")==17&&num(areas(3),"10")==1);
+    // A branch with active redistribution must retain a non-stub area.
+    // Edits from the IPv6 and OSPF pages must enforce the same rule.
+    EXPECT(apply(3,{{"action","ospf"},{"scope","port"},{"index",1},{"area","0"}}));
+    b.execute(3,"conf t\nipv6 router ospf 1\ndefault-information originate always\nend");
+    EXPECT(flag(process(3)["exports"].toMap()["default"].toMap(),"always"));
+    bad(3,{{"action","interface"},{"index",1},{"mode",0}});
+    bad(3,{{"action","ospf"},{"scope","port"},{"index",1},{"remove",true}});
+    bad(3,{{"action","ospf"},{"scope","port"},{"index",1},{"area","10"}});
+    EXPECT(b.load(stubState));
+    EXPECT(b.save(url)&&b.open(url)&&b.snapshot()==stubState);
+    b.advance(25*SEC);
+    EXPECT(num(process(3),"full")==1&&branchCost(3)==19);
+    EXPECT(branchCost(5)<0&&branchCost(6)<0);
+    bool stubHello=false,normalHello=false,stubDefault=false;
+    for(auto raw:b.events("OSPFv3",0)){
+        for(auto layer:b.details(num(raw.toMap(),"serial"))["layers"].toList()){
+            auto text=str(layer.toMap(),"fields");
+            if(text.contains("Hello")&&text.contains("Область 10 "))stubHello|=text.contains("E = 0");
+            if(text.contains("Hello")&&text.contains("Область 0 "))normalHello|=text.contains("E = 1");
+            if(text.contains("Inter-Area-Prefix")&&text.contains("::/0   Стоимость 17"))stubDefault=true;
+        }
+    }
+    EXPECT(stubHello&&normalHello&&stubDefault);
+    b.execute(4,"enable\nconf t\nipv6 router ospf 1\narea 10 default-cost 41\nend");
+    b.advance(9*SEC);EXPECT(branchCost(3)==43);
+    EXPECT(areaConfig(3,{}));EXPECT(areaConfig(4,{}));
+    b.advance(20*SEC);EXPECT(branchCost(3)<0&&num(process(3),"full")==1);
+    EXPECT(b.snapshot()==branchState);
     std::cout<<checks<<" dual stack checks, "<<failures<<" failures\n";
     return failures?1:0;
 }

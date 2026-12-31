@@ -19,6 +19,16 @@ struct EigrpNeighbor {
     Ns srtt=0,variation=0,rto=SEC;
     uint64_t retries=0;
     std::deque<EigrpMessage> pending;
+    std::set<Prefix> dueProbes,dueAnswers;
+    // Reserve a position in the reliable stream without adding a packet
+    // to a possibly full queue. Only a matching ACK advances the position.
+    uint32_t siaSequence=0;
+    unsigned beforeSia=0;
+    bool preferProbe=false;
+    void releaseUnusedSlot(){
+        if(dueProbes.empty()&&dueAnswers.empty()){siaSequence=0;beforeSia=0;}
+    }
+    void clearProbes(){dueProbes.clear();releaseUnusedSlot();}
     std::map<Prefix,eigrp::Metric> sent;
     bool ready()const{return hold&&receivedInit&&ackedInit;}
     void measure(Ns elapsed){
@@ -65,7 +75,7 @@ uint32_t eigrpSequence=0;
 uint64_t eigrpQueries=0,eigrpReplies=0,eigrpRetransmits=0;
 uint64_t eigrpSiaQueries=0,eigrpSiaReplies=0,eigrpSiaResets=0,eigrpRetryResets=0;
 std::map<int,Ns> eigrpNextHello;
-Ns eigrpWake=0;
+Ns eigrpWake=0,eigrpSiaWake=0;
 bool eigrpLink(int i)const{
     return eigrpAs&&areaFor(i,eigrpNetworks).has_value()&&!ifaces[i].loopback&&!passiveEigrp.count(i);
 }
@@ -94,6 +104,72 @@ void eigrpSchedule(Ns due){
         if(eng&&powered&&eigrpAs)eigrpReliable();
     });
 }
+// A query can become active between two routing ticks. Schedule the earliest
+// outstanding half-time, then recheck its watches (the route may be gone).
+void eigrpScheduleSia(Ns due){
+    if(!eng||!eigrpActiveMinutes||due<=eng->now()||(eigrpSiaWake&&eigrpSiaWake<=due))return;
+    eigrpSiaWake=due;
+    eng->scheduleFor(this,due-eng->now(),[this,due](){
+        if(eigrpSiaWake!=due)return;
+        eigrpSiaWake=0;
+        if(eng&&powered&&eigrpAs&&eigrpActiveMinutes)eigrpCheckSia();
+    });
+}
+uint32_t eigrpNextSequence(){
+    if(++eigrpSequence==0)++eigrpSequence;
+    return eigrpSequence;
+}
+// A single outage can affect the entire 4096-entry topology table. Keep
+// one mark per active destination in each direction. Losing a single
+// SIA-REPLY can block all subsequent replies for one RTO while queries
+// keep arriving. Only materialize a packet when it can be transmitted.
+bool eigrpNextSia(EigrpKey key,EigrpNeighbor& peer){
+    if(peer.dueProbes.empty()&&peer.dueAnswers.empty())return false;
+    if(!peer.receivedInit){
+        peer.dueAnswers.clear();
+        peer.clearProbes();return false;
+    }
+    // The link may recover before the deferred routing refresh. Keep
+    // unsent work on this adjacency until that refresh retries or removes it.
+    if(!eigrpLink(key.first))return false;
+    // Disabling our timer does not suppress answers to the remote timer.
+    if(!eigrpActiveMinutes||!peer.ready()||peer.stub)peer.clearProbes();
+    if(peer.dueProbes.empty()&&peer.dueAnswers.empty())return false;
+    if(!peer.siaSequence){
+        peer.siaSequence=eigrpNextSequence();
+        peer.beforeSia=unsigned(peer.pending.size());
+    }
+    if(peer.beforeSia)return false;
+    // Either the queue was empty or an ACK just freed a slot. Recheck
+    // DUAL before sending. Queue time never consumes the reply deadline.
+    auto sequence=peer.siaSequence;peer.siaSequence=0;
+    while(!peer.dueProbes.empty()||!peer.dueAnswers.empty()){
+        // Alternate when both ends are waiting for progress.
+        bool answer=!peer.dueAnswers.empty()&&(!peer.preferProbe||peer.dueProbes.empty());
+        auto& due=answer?peer.dueAnswers:peer.dueProbes;
+        auto dest=*due.begin();
+        due.erase(due.begin());
+        auto route=eigrpTable.find(dest);
+        if(route==eigrpTable.end()||!route->second.active)continue;
+        auto& t=route->second;
+        if(answer)++eigrpSiaReplies;
+        else{
+            auto it=t.sia.find(key);
+            if(it==t.sia.end()||!t.awaiting.count(key))continue;
+            auto& watch=it->second;
+            if(watch.pending||watch.due>eng->now())continue;
+            ++eigrpSiaQueries;++watch.probes;watch.pending=true;
+            watch.due=eng->now()+eigrpActiveMinutes*30*SEC;
+            eigrpScheduleSia(watch.due);
+        }
+        peer.preferProbe=answer;
+        eigrp::Packet p;p.asn=eigrpAs;p.opcode=answer?eigrp::siaReply:eigrp::siaQuery;p.sequence=sequence;
+        p.routes.push_back({dest,t.best,eigrp::active});
+        peer.pending.push_front({sequence,false,p.encode()});
+        return true;
+    }
+    return false;
+}
 void eigrpTransmit(EigrpKey key,EigrpNeighbor& peer){
     if(peer.pending.empty()||!eigrpLink(key.first))return;
     auto& first=peer.pending.front();
@@ -118,7 +194,9 @@ void eigrpReliable(){
         // RFC 7868 §5.3.1. Hold runs from the last packet, even if the
         // retransmission queue is empty. A stale wake-up rechecks peer.seen.
         eigrpSchedule(peer.seen+peer.hold*SEC);
-        if(peer.pending.empty())continue;
+        // A probe that fell due during a brief outage has no RTP ACK
+        // to restart it when the ordinary queue is empty.
+        if(peer.pending.empty()&&!eigrpNextSia(key,peer))continue;
         auto& current=peer.pending.front();
         if(current.transmissions>=17&&current.due<=now){
             auto deadline=current.started+peer.hold*SEC;
@@ -138,7 +216,9 @@ void eigrpSend(EigrpKey key,uint8_t op,const std::vector<eigrp::Advertisement>& 
     if(p.parameters){p.hold=eigrpTimers(key.first).hold;p.stub=eigrpStub;}
     // Many destinations can be queried on the same link failure.
     // Append TLVs only to an unsent datagram, never mutate an in-flight packet.
-    if(!flags&&!peer.pending.empty()&&!routes.empty()){
+    // RFC 7868 §4.4.1.1 uses per-destination SIA probes. The reliable
+    // queue must not turn simultaneous probes into an ordinary batch.
+    if(!flags&&op!=eigrp::siaQuery&&op!=eigrp::siaReply&&!peer.pending.empty()&&!routes.empty()){
         auto& tail=peer.pending.back();
         if(!tail.transmissions&&!tail.initial&&tail.bytes[1]==op&&!rd32(tail.bytes.data()+4)){
             auto data=p.encode();
@@ -151,8 +231,7 @@ void eigrpSend(EigrpKey key,uint8_t op,const std::vector<eigrp::Advertisement>& 
         }
     }
     if(peer.pending.size()>=1024){peer.hold=0;return;}
-    if(++eigrpSequence==0)++eigrpSequence;
-    p.sequence=eigrpSequence;
+    p.sequence=eigrpNextSequence();
     peer.pending.push_back({p.sequence,p.parameters,p.encode()});
     if(op==eigrp::query)++eigrpQueries;
     if(op==eigrp::reply)++eigrpReplies;
@@ -226,7 +305,14 @@ void eigrpChoose(Prefix dest,EigrpTopology& t,std::optional<EigrpKey> requester=
     }
     if(requester)t.owe.insert(*requester);
     bool finished=t.active;t.active=false;
-    if(finished)t.fd=eigrp::infinity;
+    if(finished){
+        t.fd=eigrp::infinity;
+        // Do not send an obsolete ACTIVE status after a final REPLY.
+        for(auto& [_,peer]:eigrpPeers){
+            peer.dueAnswers.erase(dest);peer.dueProbes.erase(dest);
+            peer.releaseUnusedSlot();
+        }
+    }
     eigrp::Metric winner;
     EigrpKey via{-1,{}};
     uint32_t reported=0;
@@ -249,6 +335,7 @@ void eigrpChoose(Prefix dest,EigrpTopology& t,std::optional<EigrpKey> requester=
             for(auto& [key,peer]:eigrpPeers)if(peer.ready()&&!peer.stub&&!t.owe.count(key)){
                 t.awaiting.insert(key);
                 t.sia[key].due=eng->now()+eigrpActiveMinutes*30*SEC;
+                eigrpScheduleSia(t.sia[key].due);
                 peer.sent.erase(dest);
                 eigrpSend(key,eigrp::query,{{dest,{},eigrp::active}});
             }
@@ -313,6 +400,9 @@ void receiveEigrp(int i,Ipv4 src,Ipv4 dst,const uint8_t* data,size_t n){
     if(p.parameters&&!p.standardWeights()){decision="EIGRP. Коэффициенты метрики различаются.";return;}
     if(dst.v==eigrp::allRouters&&p.ack)return;
     auto found=eigrpPeers.find(key);
+    // An overflow discarded a reliable vector. Until the scheduled
+    // neighbour removal, neither a late ACK nor HELLO may revive that stream.
+    if(found!=eigrpPeers.end()&&!found->second.hold)return;
     if(p.opcode==eigrp::hello&&!p.ack){
         if(!p.hold)return;
         if(found==eigrpPeers.end()){
@@ -336,21 +426,37 @@ void receiveEigrp(int i,Ipv4 src,Ipv4 dst,const uint8_t* data,size_t n){
     if(found==eigrpPeers.end())return;
     auto& peer=found->second;
     peer.seen=eng->now();
+    const bool initial=p.opcode==eigrp::update&&(p.flags&eigrp::init);
+    const bool duplicate=p.sequence==peer.received||(!initial&&peer.received&&int32_t(p.sequence-peer.received)<=0);
     if(p.ack&&!peer.pending.empty()&&peer.pending.front().seq==p.ack){
         auto& sent=peer.pending.front();
         if(sent.transmissions==1)peer.measure(eng->now()-sent.started);
         bool start=sent.initial;
-        peer.pending.pop_front();eigrpTransmit(key,peer);
+        peer.pending.pop_front();
+        if(peer.beforeSia)--peer.beforeSia;
+        // A unicast REPLY can also ACK the last datagram ahead of a
+        // probe. Cancel only destinations answered by this fresh REPLY.
+        // A piggybacked SIA-REPLY cannot answer an as-yet unsent probe.
+        if(!duplicate&&peer.receivedInit){
+            if(initial){peer.dueAnswers.clear();peer.clearProbes();}
+            else if(p.opcode==eigrp::reply&&!peer.dueProbes.empty()){
+                for(auto& ad:p.routes)peer.dueProbes.erase(ad.prefix);
+                peer.releaseUnusedSlot();
+            }else if(p.opcode==eigrp::siaReply&&!peer.dueProbes.empty()){
+                auto unsent=[&](const auto& ad){return peer.dueProbes.count(ad.prefix);};
+                p.routes.erase(std::remove_if(p.routes.begin(),p.routes.end(),unsent),p.routes.end());
+            }
+        }
+        eigrpNextSia(key,peer);eigrpTransmit(key,peer);
         if(start){
             peer.ackedInit=true;
             if(peer.ready())eigrpRescan();
         }
     }
     if(p.opcode==eigrp::hello){decision="EIGRP. Подтверждение пакета "+std::to_string(p.ack)+".";return;}
-    bool initial=p.opcode==eigrp::update&&(p.flags&eigrp::init);
     if(!initial&&!peer.receivedInit)return;
     eigrpAck(key,p.sequence);
-    if(p.sequence==peer.received||(!initial&&peer.received&&int32_t(p.sequence-peer.received)<=0)){
+    if(duplicate){
         decision="EIGRP. Повторный пакет подтверждён без переустановки маршрутов.";return;
     }
     if(initial&&peer.receivedInit){
@@ -366,6 +472,7 @@ void receiveEigrp(int i,Ipv4 src,Ipv4 dst,const uint8_t* data,size_t n){
     }
     peer.received=p.sequence;
     if(initial)peer.receivedInit=true;
+    bool changed=false;
     decision="EIGRP "+p.name()+" от "+src.str()+". Сетей "+std::to_string(p.routes.size())+".";
     for(auto& ad:p.routes){
         auto net=ad.prefix;
@@ -386,24 +493,28 @@ void receiveEigrp(int i,Ipv4 src,Ipv4 dst,const uint8_t* data,size_t n){
                 // satisfy the original QUERY while the path is active.
                 watch->second.pending=false;
                 watch->second.due=eng->now()+eigrpActiveMinutes*30*SEC;
+                eigrpScheduleSia(watch->second.due);
                 continue;
             }
         }
         if(probe&&t.active){
-            eigrpSend(key,eigrp::siaReply,{{net,t.best,eigrp::active}});
+            peer.dueAnswers.insert(net);
             continue;
         }
         if(!ad.metric.reachable()||(ad.flags&eigrp::active))t.reports.erase(key);
         else t.reports[key]=ad.metric;
         if(reply){t.awaiting.erase(key);t.sia.erase(key);}
         eigrpChoose(net,t,query?std::optional<EigrpKey>(key):std::nullopt);
-        if(probe&&t.active)eigrpSend(key,eigrp::siaReply,{{net,t.best,eigrp::active}});
+        changed=true;
+        if(probe&&t.active)peer.dueAnswers.insert(net);
     }
+    // RFC 7868 §4.4.1.2. Finish processing the entire SIA-QUERY first.
+    if(p.opcode==eigrp::siaQuery&&eigrpNextSia(key,peer))eigrpTransmit(key,peer);
     if(initial&&peer.ready())eigrpRescan();
-    else if(!p.routes.empty())eigrpPublish();
+    else if(changed)eigrpPublish();
 }
 void eigrpStop(){
-    eigrpPeers.clear();eigrpTable.clear();eigrpNextHello.clear();eigrpWake=0;
+    eigrpPeers.clear();eigrpTable.clear();eigrpNextHello.clear();eigrpWake=eigrpSiaWake=0;
     learned.erase(std::remove_if(learned.begin(),learned.end(),[](auto& r){return r.origin=='D';}),learned.end());
 }
 void eigrpGoodbye(){
@@ -412,9 +523,12 @@ void eigrpGoodbye(){
 void eigrpSetActive(unsigned minutes){
     if(minutes==eigrpActiveMinutes)return;
     eigrpActiveMinutes=minutes;
+    eigrpSiaWake=0;
+    for(auto& [key,peer]:eigrpPeers)peer.clearProbes();
     auto now=eng?eng->now():0;
     for(auto& [dest,t]:eigrpTable)if(t.active){
         for(auto& [key,watch]:t.sia)watch={now+minutes*30*SEC,0,false};
+        if(!t.sia.empty())eigrpScheduleSia(now+minutes*30*SEC);
     }
 }
 void eigrpDisable(){
@@ -423,26 +537,30 @@ void eigrpDisable(){
     eigrpActiveMinutes=3;eigrpPaths=4;eigrpVariance=1;
     eigrpNetworks.clear();passiveEigrp.clear();
 }
-void eigrpTick(bool restart){
+void eigrpCheckSia(){
     auto now=eng->now();
-    eigrpReliable();
     std::set<EigrpKey> departed;
-    if(eigrpActiveMinutes)for(auto& [dest,t]:eigrpTable)if(t.active){
+    for(auto& [dest,t]:eigrpTable)if(t.active){
         for(auto& [key,watch]:t.sia){
-            if(now<watch.due)continue;
+            if(now<watch.due){eigrpScheduleSia(watch.due);continue;}
             if(watch.pending||watch.probes>=3){
                 departed.insert(key);continue;
             }
-            eigrpSend(key,eigrp::siaQuery,{{dest,t.best,eigrp::active}});
-            ++watch.probes;watch.pending=true;
-            watch.due=now+eigrpActiveMinutes*30*SEC;
+            auto peer=eigrpPeers.find(key);
+            if(peer!=eigrpPeers.end())peer->second.dueProbes.insert(dest);
         }
     }
     for(auto key:departed){
         ++eigrpSiaResets;eigrpRemove(key);
         if(log)log("EIGRP · сосед "+key.second.str()+" не завершил расчёт маршрута (SIA).");
     }
-    if(restart||!departed.empty()||eigrpNextHello.empty())eigrpRescan();
+    if(!departed.empty())eigrpRescan();
+    for(auto& [key,peer]:eigrpPeers)if(eigrpNextSia(key,peer))eigrpTransmit(key,peer);
+}
+void eigrpTick(bool restart){
+    auto now=eng->now();
+    eigrpReliable();
+    if(restart||eigrpNextHello.empty())eigrpRescan();
     for(int i=0;i<int(ifaces.size());++i){
         if(!eigrpLink(i)){eigrpNextHello.erase(i);continue;}
         if(restart||eigrpNextHello[i]<=now){
