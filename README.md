@@ -11,25 +11,49 @@
   </picture>
 </a>
 
-## Три опыта для начала
+## Как ping добирается до сервера
 
-**Что происходит с Wi-Fi за стеной?**
+ПК1 в аудитории отправляет запрос на сервер в медиатеке. Жёлтым показан поиск MAC-адресов через ARP, голубым — запрос и ответ ICMP. Нажимайте <kbd>F8</kbd> в пошаговом режиме и следите, что меняется на маршрутизаторе R4.
 
-Откройте «Готовые сети» → «Дом и кабинет» → «Открыть рельеф». Включите «Импульс», остановите волну у стены и нажмите «Пути». [Разобрать отражения](docs/WAVES.md)
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="https://raw.githubusercontent.com/albertik322-sudo/NetRunner/main/docs/images/network.png">
+  <img src="https://raw.githubusercontent.com/albertik322-sudo/NetRunner/main/docs/images/packets.gif" alt="Пакет проходит от ПК1 через SW3, R4 и SW5 до сервера и возвращается." width="100%">
+</picture>
 
-**Почему прерывается звонок, когда скачивается файл?**
+## Что будет, если выдернуть кабель?
 
-В схеме «Звонок во время загрузки» нажмите «Звонок с передачей», затем выберите «Пропустить голос вперёд». Сравните, сколько голосовых пакетов опоздало до и после переключения. [Повторить эксперимент](docs/GUIDE.md#как-испытать-сеть-под-нагрузкой)
+Сначала пакеты идут через верхний коммутатор SW5. Когда слева появляется красный крестик, RSTP открывает запасной путь по нижнему кабелю. На своей схеме выберите кабель и нажмите «Проверить резерв».
 
-**Чей MAC-адрес ищет компьютер?**
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="https://raw.githubusercontent.com/albertik322-sudo/NetRunner/main/docs/images/failover-still.webp">
+  <img src="https://raw.githubusercontent.com/albertik322-sudo/NetRunner/main/docs/images/failover.gif" alt="После обрыва линии между SW3 и SW5 трафик переходит на прямое соединение SW3 и SW4." width="100%">
+</picture>
 
-Нажмите «Проследить путь пакета по шагам». Продвигайтесь по одному кадру клавишей <kbd>F8</kbd> и сравните адреса до и после маршрутизатора. [Открыть руководство](docs/GUIDE.md)
+## Один сигнал приходит несколько раз
 
-![Путь пакета от ПК к серверу через два коммутатора и маршрутизатор](docs/images/network.png)
+В точку у дальней стены сигнал попадает и напрямую, и после отражений. На графике справа видно, на сколько наносекунд запаздывает каждая копия в модели.
+
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="https://raw.githubusercontent.com/albertik322-sudo/NetRunner/main/docs/images/paths-still.webp">
+  <img src="https://raw.githubusercontent.com/albertik322-sudo/NetRunner/main/docs/images/signal-paths.webp" alt="Облёт квартиры в 3D. Линии показывают пути сигнала от AP1 до приёмника, справа видны задержки." width="100%">
+</picture>
+
+В схеме «Дом и кабинет» включите «Покрытие» → «Волны» → «Рельеф». Выберите AP1, щёлкните на полу в кабинете и откройте «Пути». [Как читать график](docs/WAVES.md)
+
+## Зачем компьютеру знать MAC-адрес?
+
+В какой ящик положить записку для Лены? Спросите весь класс, и Лена назовёт номер своего ящика. По тому же принципу компьютер ищет соседа в локальной сети. В конце урока сравните два запуска ping и посмотрите, куда исчезли два кадра.
+
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="https://raw.githubusercontent.com/albertik322-sudo/NetRunner/main/docs/images/arp-still.webp">
+  <img src="https://raw.githubusercontent.com/albertik322-sudo/NetRunner/main/docs/images/arp.gif" alt="Урок про ARP. При первом ping видны четыре кадра, при повторном — два." width="100%">
+</picture>
 
 ## Практикум
 
 Начните с двух компьютеров и одного кабеля. Если встретите незнакомый термин, наведите на него курсор и нажмите <kbd>F1</kbd>. На экзамене симулятор проверит работу сети на копии вашей схемы. Можно решить задачу своим способом.
+
+Попробуйте [звонок во время загрузки файла](docs/GUIDE.md#как-испытать-сеть-под-нагрузкой). Включите «Пропустить голос вперёд» и сравните, сколько голосовых пакетов опоздало.
 
 [Программа курса](docs/COURSE.md) · [Протоколы и ограничения](docs/COVERAGE.md) · [Радиомодель](docs/RADIO.md) · [Сверка с измерениями](docs/RADIO-MEASUREMENTS.md)
 
