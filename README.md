@@ -4,7 +4,12 @@
 
 Соберите сеть, проследите путь пакета и посмотрите в 3D, как сигнал Wi-Fi проходит сквозь стены. Внутри **50 уроков и 3 экзамена** на русском языке. Бесплатно, для занятий интернет не нужен.
 
-[![Две точки доступа в квартире. Справа показаны пути сигнала и задержка отражений](docs/images/wifi.png)](docs/WAVES.md)
+<a href="docs/WAVES.md">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="docs/images/wifi.png">
+    <img src="https://raw.githubusercontent.com/albertik322-sudo/NetRunner/main/docs/images/wifi-waves.webp" alt="Волны Wi-Fi от двух точек доступа на 2,4 и 5 ГГц в одной квартире. Вид в 3D и сверху." width="100%">
+  </picture>
+</a>
 
 ## Три опыта для начала
 
